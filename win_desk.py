@@ -53,6 +53,8 @@ THEMES = {
         "DN": "#3dcc8a",
         "GOLD": "#e6b15a",
         "TEAL": "#3ecfb2",
+        "SCROLL": "#10161e",
+        "SCROLL_THUMB": "#3a4554",
     },
     "light": {
         "BG": "#e8edf3",
@@ -71,6 +73,8 @@ THEMES = {
         "DN": "#079455",
         "GOLD": "#b54708",
         "TEAL": "#0f8f86",
+        "SCROLL": "#f7f9fb",
+        "SCROLL_THUMB": "#d5dbe3",
     },
 }
 
@@ -136,6 +140,83 @@ def risk_tone(value: float) -> str:
     return INK
 
 
+class HBar(tk.Canvas):
+    """Horizontal thumb drawn by us, so it stays long and parks where it is released."""
+
+    def __init__(self, master, command):
+        super().__init__(master, height=8, bg=SCROLL, highlightthickness=0, bd=0)
+        self._command = command
+        self._first = 0.0
+        self._span = 1.0
+        self._grab = None
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<ButtonRelease-1>", self._release)
+
+    def set(self, first, last) -> None:
+        self._first = min(max(float(first), 0.0), 1.0)
+        self._span = min(max(float(last) - float(first), 0.0), 1.0)
+        if self._grab is None:
+            self.redraw()
+
+    def _thumb_px(self, width: int) -> int:
+        if self._span >= 0.999 or self._span <= 0 or width <= 1:
+            return 0
+        # A short handle. The free track is what lets it stop in the middle.
+        return min(max(int(width * self._span), 72), 110)
+
+    def _layout(self, width: int) -> tuple[int, int]:
+        thumb = self._thumb_px(width)
+        if thumb <= 0:
+            return 0, 0
+        travel = max(width - thumb, 1)
+        left = int(self._first / max(1.0 - self._span, 1e-6) * travel)
+        return min(max(left, 0), travel), thumb
+
+    def _paint_at(self, left: int, thumb: int) -> None:
+        self.delete("thumb")
+        if thumb <= 0:
+            return
+        height = max(self.winfo_height(), 1)
+        self.create_rectangle(left, 2, left + thumb, height - 2, fill=SCROLL_THUMB, outline=SCROLL_THUMB, tags="thumb")
+
+    def redraw(self) -> None:
+        if self._grab is not None:
+            return
+        self.configure(bg=SCROLL)
+        width = max(self.winfo_width(), 1)
+        left, thumb = self._layout(width)
+        self._paint_at(left, thumb)
+
+    def _press(self, event) -> None:
+        width = max(self.winfo_width(), 1)
+        left, thumb = self._layout(width)
+        if thumb <= 0:
+            return
+        if left <= event.x <= left + thumb:
+            self._grab = event.x - left
+            self.configure(cursor="sb_h_double_arrow")
+            return
+        self._command("scroll", -1 if event.x < left else 1, "pages")
+
+    def _drag(self, event) -> None:
+        if self._grab is None:
+            return
+        width = max(self.winfo_width(), 1)
+        thumb = self._thumb_px(width)
+        travel = max(width - thumb, 1)
+        left = min(max(event.x - self._grab, 0), travel)
+        self._paint_at(left, thumb)
+        self._command("moveto", (left / travel) * max(1.0 - self._span, 0.0))
+        self._paint_at(left, thumb)
+
+    def _release(self, _event) -> None:
+        self._grab = None
+        self.configure(cursor="")
+        self.redraw()
+
+
 class Sheet(tk.Frame):
     """Dark grid with a frozen header, a frozen total row, and per-cell colors."""
 
@@ -160,8 +241,10 @@ class Sheet(tk.Frame):
         self.body = tk.Canvas(self, bg=PANEL, highlightthickness=0, bd=0)
         self.foot = tk.Canvas(self, height=RH, bg=TOTAL_BG, highlightthickness=0, bd=0)
         self._cell: dict[tuple, int] = {}
+        self._true_first = 0.0
+        self._true_span = 1.0
         self.vsb = tk.Scrollbar(self, orient="vertical", command=self._yscroll)
-        self.hsb = tk.Scrollbar(self, orient="horizontal", command=self._xview)
+        self.hsb = HBar(self, command=self._xview)
         self.head.grid(row=0, column=0, sticky="ew")
         self.body.grid(row=1, column=0, sticky="nsew")
         self.foot.grid(row=2, column=0, sticky="ew")
@@ -169,7 +252,8 @@ class Sheet(tk.Frame):
         self.hsb.grid(row=3, column=0, sticky="ew")
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
-        self.body.configure(yscrollcommand=self.vsb.set)
+        self.body.configure(xscrollcommand=self._hsb_set, yscrollcommand=self._vsb_set)
+        self.vsb.bind("<Configure>", self._vsb_configure)
         self.head.configure(width=width)
         self.body.bind("<Button-1>", self._click)
         self.body.bind("<MouseWheel>", self._wheel)
@@ -189,13 +273,65 @@ class Sheet(tk.Frame):
         self._view = size
         self._draw()
 
-    def _xview(self, *args) -> None:
+    def _sync_x(self, *args) -> None:
         self.body.xview(*args)
         self.head.xview(*args)
         self.foot.xview(*args)
 
+    def _trough_px(self) -> int:
+        height = max(self.vsb.winfo_height(), 1)
+        arrow = max(self.vsb.winfo_width(), 16)
+        return max(height - 2 * arrow, 1)
+
+    def _long_span(self, span: float, trough: int) -> float:
+        """Draw a long thumb. A wide table otherwise leaves a tiny stub."""
+        if span <= 0 or span >= 1:
+            return 1.0
+        if trough <= 1:
+            return max(span, 0.62)
+        longest = min(0.72, max(0.62, 280 / trough))
+        return max(span, longest)
+
+    def _thumb(self, first: float, span: float, shown: float) -> tuple[float, float]:
+        room_true = 1.0 - span
+        room_shown = 1.0 - shown
+        if room_true <= 1e-6 or room_shown <= 1e-6:
+            disp = 0.0
+        else:
+            disp = min(max(first / room_true * room_shown, 0.0), room_shown)
+        return disp, min(1.0, disp + shown)
+
+    def _from_thumb(self, disp: float, span: float, shown: float) -> float:
+        room_true = 1.0 - span
+        room_shown = 1.0 - shown
+        if room_shown <= 1e-6:
+            return 0.0
+        return min(max(disp / room_shown * room_true, 0.0), max(room_true, 0.0))
+
+    def _vsb_set(self, first, last) -> None:
+        first, last = float(first), float(last)
+        span = max(0.0, last - first)
+        self._true_first = min(max(first, 0.0), 1.0)
+        self._true_span = span
+        shown = self._long_span(span, self._trough_px())
+        self.vsb.set(*self._thumb(self._true_first, span, shown))
+
+    def _hsb_set(self, first, last) -> None:
+        self.hsb.set(first, last)
+
+    def _vsb_configure(self, _event) -> None:
+        self._vsb_set(self._true_first, self._true_first + self._true_span)
+
+    def _xview(self, *args) -> None:
+        self._sync_x(*args)
+
     def _yscroll(self, *args) -> None:
-        self.body.yview(*args)
+        if args and args[0] == "moveto" and len(args) > 1:
+            shown = self._long_span(self._true_span, self._trough_px())
+            first = self._from_thumb(float(args[1]), self._true_span, shown)
+            self.body.yview_moveto(first)
+        else:
+            self.body.yview(*args)
         if not self._drawing:
             self._paint_body()
 
@@ -204,6 +340,7 @@ class Sheet(tk.Frame):
         self._paint_body()
 
     def set_rows(self, rows: list[dict], total: dict | None = None, empty: str = "") -> None:
+        x0 = self.body.xview()[0]
         y0 = self.body.yview()[0] if self.rows else 0
         self.rows = rows
         self.total = total
@@ -211,6 +348,7 @@ class Sheet(tk.Frame):
         if self.selected is not None and not any(row["key"] == self.selected for row in rows):
             self.selected = rows[0]["key"] if rows else None
         self._draw()
+        self._sync_x("moveto", x0)
         if rows:
             self.body.yview_moveto(y0)
             self._paint_body()
@@ -290,6 +428,7 @@ class Sheet(tk.Frame):
             self._drawing = False
 
     def _draw_contents(self) -> None:
+        x0 = self.body.xview()[0]
         width = sum(col[2] for col in self.columns)
         view = max(self.body.winfo_width(), 1)
         width = max(width, view)
@@ -314,7 +453,7 @@ class Sheet(tk.Frame):
         self.body.configure(scrollregion=(0, 0, width, max(len(self.rows) * self.rh, 1)))
         self.head.configure(scrollregion=(0, 0, width, HH))
         self.foot.configure(scrollregion=(0, 0, width, self.rh))
-        self._xview("moveto", self.body.xview()[0])
+        self._sync_x("moveto", x0)
         self._paint_body()
         self._paint_foot()
 
@@ -377,6 +516,7 @@ class Sheet(tk.Frame):
         self.head.configure(bg=HEAD)
         self.body.configure(bg=PANEL)
         self.foot.configure(bg=TOTAL_BG)
+        self.hsb.redraw()
         self._draw()
 
 
@@ -583,27 +723,62 @@ def price_text(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".")
 
 
-def contract_book() -> tuple[dict[str, str], dict[str, float]]:
-    """合约名 and the contract multiplier from the client's instrument master."""
-    path = lp.Path(r"D:\融航期货交易平台风控端\config.dat")
+# Ronghang's 当前持仓 groups a delivery month by exchange in this order.
+_EXCHANGE_ORDER = {
+    "上海期货交易所": 0,
+    "郑州商品交易所": 1,
+    "大连商品交易所": 2,
+    "广州期货交易所": 3,
+    "上海国际能源交易中心": 4,
+    "中国金融交易所": 5,
+}
+
+
+def contract_month(instrument: str) -> int:
+    """YYMM from the contract code. 郑商所 FG701 and 上期所 fu2701 are both 2701."""
+    i = 0
+    while i < len(instrument) and instrument[i].isalpha():
+        i += 1
+    digits = instrument[i:]
+    if len(digits) == 4 and digits.isdigit():
+        return int(digits)
+    if len(digits) == 3 and digits.isdigit():
+        return (20 + int(digits[0])) * 100 + int(digits[1:])
+    return 999999
+
+
+def contract_book() -> tuple[dict[str, str], dict[str, float], dict[str, str], dict[str, int]]:
+    """合约名, multiplier, exchange, and 到期时间 from the client's instrument master."""
     names: dict[str, str] = {}
     mults: dict[str, float] = {}
-    if not path.exists():
-        return names, mults
+    exchanges: dict[str, str] = {}
+    expiries: dict[str, int] = {}
+    paths = (
+        lp.Path(r"D:\融航期货交易平台风控端\config.dat"),
+        lp.Path(r"D:\微信\documents\xwechat_files\shencong3036_2378\msg\file\2026-12\RX风控端绿色包\风控端\config.dat"),
+    )
+    path = next((item for item in paths if item.exists()), None)
+    if path is None:
+        return names, mults, exchanges, expiries
     try:
         con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
         con.text_factory = lambda raw: raw.decode("gbk", "replace") if isinstance(raw, (bytes, bytearray)) else raw
-        for instrument, name, mult in con.execute(
-            "select InstrumentName, InstrumnetNames, volumemul from Instrument"
+        for instrument, name, mult, exch, expiry in con.execute(
+            "select InstrumentName, InstrumnetNames, volumemul, ExchangeID, ExpireDate from Instrument"
         ):
             if instrument and name:
                 names[instrument] = name
             if instrument and mult:
                 mults[instrument] = float(mult)
+            label = lp.FILL_EXCHANGE.get(str(exch or "").encode(), "")
+            if instrument and label:
+                exchanges[instrument] = label
+            if instrument and expiry:
+                expiries[instrument] = int(expiry)
         con.close()
     except sqlite3.Error:
-        return names, mults
-    return names, mults
+        return names, mults, exchanges, expiries
+    return names, mults, exchanges, expiries
 
 
 def position_row(row: dict, equity: float = 0.0) -> dict:
@@ -625,6 +800,8 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
     day_avg = row.get("day_avg") or None
     trade_avg = row.get("trade_avg") or None
     last = row.get("last_price") or None
+    oi = row.get("market_oi") or None
+    share = volume / oi if oi else None
     pnl_ratio = trade_pnl / equity if trade_pnl is not None and equity else None
     margin_ratio = row["margin"] / equity if equity else None
 
@@ -648,8 +825,8 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
         "frozen_vol": cell(qty(row.get("frozen_vol") or 0)),
         "day_avg": cell("" if day_avg is None else price_text(day_avg)),
         "trade_avg": cell("" if trade_avg is None else price_text(trade_avg)),
-        "market_oi": cell(""),
-        "oi_ratio": cell(""),
+        "market_oi": cell("" if not oi else qty(oi)),
+        "oi_ratio": cell("" if share is None else ("<1%" if share < 0.01 else f"{share * 100:.2f}%")),
         "spec": cell(qty(spec)),
         "hedge_vol": cell(qty(hedge_vol)),
         "last_price": cell(blank_money(last)),
@@ -660,7 +837,7 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
         "name": cell(row["instrument"]),
         "cost": cell(blank_money(cost)),
         "pnl_ratio": cell("" if pnl_ratio is None else pct4(pnl_ratio), INK if pnl_ratio is None else tone(pnl_ratio)),
-        "expiry": cell(""),
+        "expiry": cell("" if not row.get("expiry") else str(row["expiry"])),
         "tas": cell(""),
         "margin_ratio": cell("" if margin_ratio is None else pct4(margin_ratio)),
         "margin_mkt": cell(""),
@@ -689,23 +866,24 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
 def fill_row(row: dict, last: float, name: str) -> dict:
     side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
     settle = 0.0 if row["kind"] == "今仓" else row["pre_settle"]
+    settle_text = price_text(settle) if row["kind"] == "今仓" or settle else ""
     cells = {
         "instrument": cell(row["instrument"]),
         "last_price": cell("" if not last else price_text(last)),
         "side": cell(row["side"], side_color),
         "volume": cell(qty(row["volume"])),
-        "open_price": cell(price_text(row["open_price"])),
+        "open_price": cell("" if not row["open_price"] else price_text(row["open_price"])),
         "hedge": cell(row["hedge"]),
         "trade_id": cell(row["trade_id"]),
         "margin": cell(money(row["margin"])),
         "kind": cell(row["kind"]),
         "exchange": cell(row["exchange"]),
-        "pre_settle": cell(price_text(settle)),
+        "pre_settle": cell(settle_text),
         "name": cell(name or row["instrument"]),
         "tas": cell("-"),
     }
     return {
-        "key": (row["account"], row["instrument"], row["trade_id"], row["open_date"]),
+        "key": (row["account"], row["instrument"], row["side"], row["trade_id"] or row.get("hedge") or "", row["open_date"]),
         "cells": cells,
         "raw": row,
         "last_price": last or None,
@@ -814,12 +992,15 @@ class Desk(tk.Tk):
         self.trades: list[dict] = []
         self.orders: list[dict] = []
         self.local_orders: list[dict] = []
-        self.names, self.mults = contract_book()
+        self.names, self.mults, self.exchanges, self.expiries = contract_book()
         self.picked = ""
-        self.sort_key = "equity"
-        self.sort_dir = -1
-        self.pos_sort_key = None
-        self.pos_sort_dir = -1
+        # Ronghang opens 操作账户 in 账号 order, rc01 then rc02.
+        self.sort_key = "account"
+        self.sort_dir = 1
+        # Default order is Ronghang's own book order, not a column sort.
+        # A column click still overrides it.
+        self.pos_sort_key = ""
+        self.pos_sort_dir = 1
         self.detail_sort_key = "instrument"
         self.detail_sort_dir = 1
         self.trade_sort_key = "when"
@@ -928,7 +1109,7 @@ class Desk(tk.Tk):
         teal = tk.Frame(cap, bg=TEAL, width=3)
         teal.pack(side="left", fill="y")
         self._strips.append((teal, "TEAL"))
-        self.pos_caption = tk.Label(cap, text="当前持仓", bg=BAR, fg=INK, font=("Microsoft YaHei UI", 10))
+        self.pos_caption = tk.Label(cap, text="成交明细", bg=BAR, fg=INK, font=("Microsoft YaHei UI", 10))
         self.pos_caption.pack(side="left", padx=10, pady=6)
         self._bars.append(self.pos_caption)
         self._inks.append(self.pos_caption)
@@ -947,21 +1128,13 @@ class Desk(tk.Tk):
         self.trade_sheet = Sheet(stage, TRADE_COLS, on_sort=self._sort_trades)
         self.blot_sheet = Sheet(stage, BLOT_COLS, on_sort=self._sort_orders)
         self.local_sheet = Sheet(stage, LOCAL_COLS, on_sort=self._sort_local)
-        self.blank_sheets = []
         pages = [
-            ("当前持仓", self.pos_sheet),
-            ("持仓明细", self.detail_sheet),
             ("成交明细", self.trade_sheet),
+            ("持仓明细", self.detail_sheet),
             ("所有报单", self.blot_sheet),
+            ("当前持仓", self.pos_sheet),
             ("本地报单", self.local_sheet),
         ]
-        for title, cols in (
-            ("显示账户持仓", POS_COLS),
-            ("交易账单", ACCT_COLS),
-        ):
-            sheet = Sheet(stage, cols)
-            self.blank_sheets.append(sheet)
-            pages.append((title, sheet))
         self._tab_buttons = []
         for title, sheet in pages:
             button = tk.Label(
@@ -973,7 +1146,7 @@ class Desk(tk.Tk):
             self._tab_buttons.append((button, sheet))
             self._sheets.append(sheet)
         self._page_stage = stage
-        self._show_page(self.pos_sheet, self._tab_buttons[0][0])
+        self._show_page(self.trade_sheet, self._tab_buttons[0][0])
 
         right = tk.Frame(middle, bg=PANEL)
         middle.add(right, stretch="always", minsize=240)
@@ -1120,6 +1293,17 @@ class Desk(tk.Tk):
         sheet.place(in_=self._page_stage, relx=0, rely=0, relwidth=1, relheight=1)
         sheet.lift()
         self._caption()
+        # Rows may have arrived while this page was covered. Paint them now.
+        if sheet is self.trade_sheet:
+            self._draw_trades()
+        elif sheet is self.blot_sheet:
+            self._draw_orders()
+        elif sheet is self.local_sheet:
+            self._draw_local()
+        elif sheet is self.detail_sheet:
+            self._draw_fills()
+        elif sheet is self.pos_sheet:
+            self._draw_positions()
 
     def _show_all(self) -> None:
         self.all_var.set(True)
@@ -1133,7 +1317,7 @@ class Desk(tk.Tk):
             self.pos_sort_dir *= -1
         else:
             self.pos_sort_key = key
-            self.pos_sort_dir = 1 if key in ("account", "instrument", "side", "hedge", "name") else -1
+            self.pos_sort_dir = 1 if key in ("account", "instrument", "side", "hedge", "name", "expiry") else -1
         self._draw_positions()
         self.pos_sheet.body.yview_moveto(0)
 
@@ -1199,12 +1383,34 @@ class Desk(tk.Tk):
         if key == "pre_settle":
             return row["settle"]
         if key == "trade_id":
-            return int(raw["trade_id"])
-        if key in ("volume", "open_price", "margin"):
+            text = raw.get("trade_id") or ""
+            return int(text) if text.isdigit() else ""
+        if key == "open_price":
+            price = raw[key]
+            return price if price else ""
+        if key in ("volume", "margin"):
             return raw[key]
         if key == "name":
             return row["cells"]["name"][0]
         return raw.get(key) or ""
+
+    def _book_key(self, row: dict) -> tuple:
+        """Ronghang's unsaved 当前持仓 order.
+
+        Contract month first (郑商所 FG701 and 上期所 fu2701 share January),
+        then 上期所, 郑商所, 大商所, 广期所, 能源所. 中金所 follows the
+        commodity months. 到期时间 stays the master ExpireDate either way.
+        """
+        raw = row["raw"]
+        inst = raw.get("instrument") or ""
+        exch = raw.get("exchange") or self.exchanges.get(inst) or ""
+        return (
+            1 if exch == "中国金融交易所" else 0,
+            contract_month(inst),
+            _EXCHANGE_ORDER.get(exch, 9),
+            inst.lower(),
+            raw.get("side") or "",
+        )
 
     def _position_value(self, row: dict, key: str):
         raw = row["raw"]
@@ -1218,14 +1424,18 @@ class Desk(tk.Tk):
             return raw["volume"]
         if key == "margin":
             return raw["margin"]
-        if key in ("day_avg", "trade_avg", "last_price"):
+        if key == "expiry":
+            return raw.get("expiry") or None
+        if key in ("day_avg", "trade_avg", "last_price", "market_oi"):
             return raw.get(key) or None
         return row.get(key)
 
     def _order_positions(self, rows: list[dict]) -> list[dict]:
         key = self.pos_sort_key
         if not key:
-            return rows
+            ordered = list(rows)
+            ordered.sort(key=self._book_key)
+            return ordered
 
         def missing(row: dict) -> bool:
             value = self._position_value(row, key)
@@ -1242,6 +1452,8 @@ class Desk(tk.Tk):
         else:
             self.sort_key = key
             self.sort_dir = -1 if key != "account" else 1
+        self.accounts_sheet.sort_key = self.sort_key
+        self.accounts_sheet.sort_dir = self.sort_dir
         self._draw_accounts()
 
     def _visible_accounts(self) -> list[dict]:
@@ -1268,6 +1480,8 @@ class Desk(tk.Tk):
         if rows and (not self.picked or not any(row["key"] == self.picked for row in rows)):
             self.picked = rows[0]["key"]
         self.accounts_sheet.selected = self.picked
+        self.accounts_sheet.sort_key = self.sort_key
+        self.accounts_sheet.sort_dir = self.sort_dir
         total = sum_accounts(rows) if rows else None
         self.accounts_sheet.set_rows(rows, total, empty="" if rows else "正在读取融航…")
         self._draw_positions()
@@ -1294,12 +1508,12 @@ class Desk(tk.Tk):
 
     def _caption(self) -> None:
         account = "全部账户" if self.all_var.get() else self.picked
-        prefix = "当前持仓"
+        prefix = "成交明细"
         for button, sheet in self._tab_buttons:
             if button is self._active_tab and sheet is self.detail_sheet:
                 prefix = "持仓明细"
-            elif button is self._active_tab and sheet is self.trade_sheet:
-                prefix = "成交明细"
+            elif button is self._active_tab and sheet is self.pos_sheet:
+                prefix = "当前持仓"
             elif button is self._active_tab and sheet is self.blot_sheet:
                 prefix = "所有报单"
             elif button is self._active_tab and sheet is self.local_sheet:
@@ -1326,13 +1540,82 @@ class Desk(tk.Tk):
         return prices
 
     def _visible_fills(self) -> list[dict]:
+        # The risk client only keeps per-fill 持仓明细 for the account it last
+        # queried. Other accounts still have a 当前持仓 row; show that rather
+        # than an empty detail grid.
+        covered = {row["account"] for row in self.fills}
         if self.all_var.get():
-            raws = self.fills
+            raws = list(self.fills)
+            raws.extend(
+                self._fill_from_position(row)
+                for row in self.positions
+                if row["account"] not in covered
+            )
         else:
             raws = [row for row in self.fills if row["account"] == self.picked]
+            if not raws:
+                raws = [
+                    self._fill_from_position(row)
+                    for row in self.positions
+                    if row["account"] == self.picked
+                ]
         prices = self._last_prices()
-        rows = [fill_row(row, prices.get(row["instrument"], 0.0), self.names.get(row["instrument"], "")) for row in raws]
+        rows = [
+            fill_row(
+                row,
+                prices.get(row["instrument"], 0.0) or row.get("last_price") or 0.0,
+                self.names.get(row["instrument"], ""),
+            )
+            for row in raws
+        ]
         return self._order_fills(rows)
+
+    def _fill_from_position(self, pos: dict) -> dict:
+        volume = pos["volume"]
+        today = pos["today"] if pos.get("today_known") else None
+        if today == volume:
+            kind = "今仓"
+        elif today == 0:
+            kind = "昨仓"
+        else:
+            kind = ""
+
+        def real(price) -> float:
+            if isinstance(price, (int, float)) and 0.01 <= price < 1e7:
+                return float(price)
+            return 0.0
+
+        open_price = real(pos.get("day_avg")) or real(pos.get("trade_avg")) or real(pos.get("avg_price"))
+        return {
+            "account": pos["account"],
+            "instrument": pos["instrument"],
+            "side": pos["side"],
+            "hedge": pos.get("hedge") or "",
+            "volume": volume,
+            "open_price": open_price,
+            "trade_id": "",
+            "margin": pos["margin"],
+            "open_date": "",
+            "kind": kind,
+            "exchange": self.exchanges.get(pos["instrument"], ""),
+            "pre_settle": 0.0,
+            "last_price": real(pos.get("last_price")),
+        }
+
+    def _merge_fills(self, fills: list[dict]) -> None:
+        """Keep 持仓明细 for accounts this scan did not refresh.
+
+        An empty scan means the client has not queried that book, not that
+        the previous rows disappeared. A scan that names an account replaces
+        that account's rows.
+        """
+        if fills:
+            fresh = {row["account"] for row in fills}
+            self.fills = [row for row in self.fills if row["account"] not in fresh]
+            self.fills.extend(fills)
+        held = {row["account"] for row in self.positions}
+        seen = {row["account"] for row in fills}
+        self.fills = [row for row in self.fills if row["account"] in held or row["account"] in seen]
 
     def _order_fills(self, rows: list[dict]) -> list[dict]:
         key = self.detail_sort_key
@@ -1383,8 +1666,10 @@ class Desk(tk.Tk):
 
     def _position_total(self, rows: list[dict]) -> dict:
         def summed(key: str):
-            values = [row[key] for row in rows]
-            if any(value is None for value in values):
+            # One row without 今仓 used to blank the whole total. Add the rows
+            # that have a number; 0 is a real 今仓.
+            values = [row[key] for row in rows if row[key] is not None]
+            if not values:
                 return None
             return sum(values)
 
@@ -1610,6 +1895,12 @@ class Desk(tk.Tk):
             },
         }
 
+    def _stamp_expiry(self, positions: list[dict]) -> None:
+        for row in positions:
+            inst = row.get("instrument") or ""
+            row["expiry"] = self.expiries.get(inst) or None
+            row["exchange"] = self.exchanges.get(inst) or ""
+
     def _apply(self, accounts: list[dict], positions: list[dict], elapsed: float, fills: list[dict] | None = None, trades: list[dict] | None = None, orders: list[dict] | None = None, local_orders: list[dict] | None = None) -> None:
         now = time.time()
         if elapsed >= 1 or now - self._logged > 5:
@@ -1618,16 +1909,22 @@ class Desk(tk.Tk):
                 "paint %s accounts %s positions %s fills %.3fs",
                 len(accounts), len(positions), len(self.fills if fills is None else fills), elapsed,
             )
-        if fills is not None:
-            self.fills = fills
         if trades is not None:
             self.trades = trades
         if orders is not None:
             self.orders = orders
         if local_orders is not None:
             self.local_orders = local_orders
-        if self._same_book(accounts, positions):
+        self._stamp_expiry(positions)
+        same = self._same_book(accounts, positions)
+        if same:
             self._merge_book(accounts, positions)
+        else:
+            self.accounts = [account_row(row) for row in accounts]
+            self.positions = positions
+        if fills is not None:
+            self._merge_fills(fills)
+        if same:
             self._redraw_fast()
             if trades is not None:
                 self._draw_trades()
@@ -1636,8 +1933,6 @@ class Desk(tk.Tk):
             if local_orders is not None:
                 self._draw_local()
         else:
-            self.accounts = [account_row(row) for row in accounts]
-            self.positions = positions
             self._draw_accounts()
         stamp = time.strftime("%H:%M:%S")
         took = f"{elapsed:.2f}s" if elapsed < 1 else f"{elapsed:.1f}s"
@@ -1904,16 +2199,37 @@ def scan_once() -> None:
                 lp.restore_prices(positions, kept)
             current_accounts = accounts
             current_positions = positions
+            counted: dict[str, int] = {}
+            for row in trades:
+                counted[row["account"]] = counted.get(row["account"], 0) + 1
             logging.info(
-                "located %s fills %s trades %s orders %s local",
-                len(fills), len(trades), len(orders), len(local_orders),
+                "located %s fills %s trades %s orders %s local %s",
+                len(fills), len(trades), len(orders), len(local_orders), counted,
             )
             # The scan image is seconds old. Reread stored P&L before the first paint.
             lp.retick(handle, accounts, positions)
             _emit(accounts, positions, time.perf_counter() - started, fills, trades, orders, local_orders)
             deadline = time.perf_counter() + 60
+            # The client loads 成交明细 only when that account is queried. Look
+            # again during the pause so those rows are not stuck behind it.
+            deals_at = time.perf_counter() + 8
             moved = False
             while time.perf_counter() < deadline:
+                if time.perf_counter() >= deals_at:
+                    deals_at = deadline
+                    started = time.perf_counter()
+                    trades, orders, local_orders = lp.deal_book(
+                        handle, pump=pump, live_accounts=accounts,
+                    )
+                    counted = {}
+                    for row in trades:
+                        counted[row["account"]] = counted.get(row["account"], 0) + 1
+                    logging.info("deals %s trades %s orders %s", len(trades), len(orders), counted)
+                    _emit(
+                        accounts, positions, time.perf_counter() - started,
+                        None, trades, orders, local_orders,
+                    )
+                    continue
                 started = time.perf_counter()
                 if not lp.retick(handle, accounts, positions):
                     moved = True

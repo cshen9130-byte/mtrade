@@ -209,9 +209,12 @@ def money(blob: bytes, at: int) -> dict | None:
     if abs(equity - (pre + deposit - cash_out + pos + close - fee + premium)) > 0.05:
         return None
     floating = pos if pos > 0 else 0.0
-    # rx376's stored 可用 is 12 yuan under this formula while 动态权益 matches
-    # to the cent. A 0.05 cutoff dropped the whole account (~5.02M equity).
-    if abs(available - (equity - margin - floating - frozen_m - frozen_f)) > 20:
+    # rx376's stored 可用 sits under this formula (12 yuan, later 73) while
+    # 动态权益 still matches to the cent. A fixed 20 yuan cutoff dropped the
+    # whole account, about 5.02M of equity. The equity identity above is the
+    # real check; 可用 may drift by a small fraction of equity.
+    avail_limit = max(20.0, equity * 1e-4)
+    if abs(available - (equity - margin - floating - frozen_m - frozen_f)) > avail_limit:
         return None
     if not (0 <= warn < 1e12 and 0 <= force < 1e12):
         return None
@@ -240,7 +243,8 @@ def cstr(raw: bytes) -> bytes:
 def parse_position(blob: bytes, off: int) -> dict | None:
     if off < 0 or off + 128 > len(blob):
         return None
-    if blob[off + 86] not in b"01" or blob[off + 87] not in b"123":
+    # Hedge byte 0 still carries the two open prices. It is not a grid row.
+    if blob[off + 86] not in b"01" or blob[off + 87] not in b"0123":
         return None
     account = cstr(blob[off : off + 13])
     broker = cstr(blob[off + 13 : off + 24])
@@ -255,14 +259,18 @@ def parse_position(blob: bytes, off: int) -> dict | None:
     margin, avg_price, last_price = struct.unpack_from("<ddd", blob, off + 96)
     if not (0 < volume <= 100000 and 0 <= today <= 100000):
         return None
-    if not (0 <= margin < 1e12 and 0 < avg_price < 1e7 and 0 < last_price < 1e7):
+    # A denormal double is > 0 and used to pass as an open price.
+    if not (0.01 <= avg_price < 1e7):
+        avg_price = 0.0
+    if not (0 <= margin < 1e12 and 0.01 <= last_price < 1e7):
         return None
     return {
         "account": account.decode("ascii"),
         "broker": broker.decode("ascii", "replace"),
         "instrument": inst.decode("ascii"),
         "side": SIDE.get(chr(blob[off + 86]), "?"),
-        "hedge": HEDGE.get(chr(blob[off + 87]), "?"),
+        "hedge": HEDGE.get(chr(blob[off + 87]), "投机"),
+        "_price_only": blob[off + 87] == ord("0"),
         "volume": volume,
         "today": today,
         "today_known": True,
@@ -273,19 +281,48 @@ def parse_position(blob: bytes, off: int) -> dict | None:
     }
 
 
+def _apply_open_prices(pos: dict, src: dict, replace_hedge: bool = True) -> None:
+    """Copy 逐笔开仓均价, 逐日开仓均价 and 今仓 off an inline position.
+
+    In that record the first price is 逐笔 and the second is 逐日. The quote,
+    not this record, supplies 最新价.
+    """
+    trade = src.get("avg_price") or 0.0
+    day = src.get("last_price") or 0.0
+    if trade:
+        pos["trade_avg"] = trade
+    if day:
+        pos["day_avg"] = day
+        pos["avg_price"] = day
+    today = src.get("today")
+    if src.get("today_known") and today is not None and 0 <= today <= pos["volume"]:
+        pos["today"] = today
+        pos["today_known"] = True
+    if replace_hedge:
+        if src.get("hedge") and src["hedge"] != "?":
+            pos["hedge"] = src["hedge"]
+        if src.get("broker"):
+            pos["broker"] = src["broker"]
+
+
 def parse_detail(data: bytes, off: int, handle=None) -> dict | None:
     """持仓明细 record: two averages, two floating P&Ls, market value, and cost.
 
-    Offsets are from the margin double. The P&L has to match the price move
-    implied by 持仓市值 and 持仓成本, so a random run of doubles is rejected.
+    Offsets are from the margin double. Volume sits 4 bytes before that double,
+    and 今仓 is the int at +0x10. 持仓成本 is 逐笔均价 times the contract unit, so
+    the multiplier check divides by 逐笔开仓均价. The P&L has to match the price
+    move implied by 持仓市值, so a random run of doubles is rejected.
     """
-    if off < 0 or off + 0xA8 > len(data):
+    if off < 8 or off + 0xA8 > len(data):
         return None
     margin = struct.unpack_from("<d", data, off)[0]
     if not (1 <= margin < 1e12):
         return None
-    volume, gap_v, today, gap_t = struct.unpack_from("<iiii", data, off + 0x10)
-    if gap_v or gap_t or not (0 < volume <= 100000 and 0 <= today <= volume):
+    volume = struct.unpack_from("<i", data, off - 4)[0]
+    today, gap_v, repeat, gap_t = struct.unpack_from("<iiii", data, off + 0x10)
+    if gap_v or gap_t or repeat != volume:
+        return None
+    if not (0 < volume <= 100000 and 0 <= today <= volume):
         return None
     day_avg, gap_a, trade_avg = struct.unpack_from("<ddd", data, off + 0x20)
     if not (0 < day_avg < 1e7 and abs(gap_a) < 1e-4 and 0 < trade_avg < 1e7):
@@ -299,7 +336,7 @@ def parse_detail(data: bytes, off: int, handle=None) -> dict | None:
     cost = struct.unpack_from("<d", data, off + 0xA0)[0]
     if not (0 < value < 1e12 and 0 < cost < 1e12):
         return None
-    unit = cost / day_avg
+    unit = cost / trade_avg
     multiple = unit / volume
     nearest = round(multiple)
     if not (1 <= nearest <= 100000 and abs(multiple - nearest) < 0.02):
@@ -309,7 +346,7 @@ def parse_detail(data: bytes, off: int, handle=None) -> dict | None:
         return None
     long_pnl = (last - day_avg) * unit
     short_pnl = -long_pnl
-    trade_move = (last - trade_avg) * (cost / trade_avg)
+    trade_move = (last - trade_avg) * unit
     # The live row writes profit a moment before market value, so the two
     # disagree while a price is moving. A named row is still that position.
     pnl_matches = (
@@ -323,6 +360,7 @@ def parse_detail(data: bytes, off: int, handle=None) -> dict | None:
         inst_ptr = struct.unpack_from("<I", data, off - 0x34)[0]
         if _owner_text(handle, acct_ptr, inst_ptr) == ("", ""):
             return None
+    side_b = data[off - 8]
     return {
         "volume": volume,
         "today": today,
@@ -334,6 +372,9 @@ def parse_detail(data: bytes, off: int, handle=None) -> dict | None:
         "market_value": value,
         "cost": cost,
         "last": last,
+        "side": SIDE.get(chr(side_b), "") if side_b in (ord("0"), ord("1")) else "",
+        "mult": nearest,
+        "unit": unit,
     }
 
 
@@ -367,6 +408,89 @@ def product_of(instrument: str) -> str:
     return instrument[:end]
 
 
+_MULT_BY_INST: dict[str, float] | None = None
+
+
+def multiplier(instrument: str) -> float | None:
+    """Contract multiplier. The client master wins; the table above fills gaps."""
+    global _MULT_BY_INST
+    if _MULT_BY_INST is None:
+        found: dict[str, float] = {}
+        path = Path(r"D:\融航期货交易平台风控端\config.dat")
+        try:
+            import sqlite3
+
+            con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+            for name, mult in con.execute("select InstrumentName, volumemul from Instrument"):
+                if isinstance(name, bytes):
+                    name = name.decode("gbk", "replace")
+                if name and mult:
+                    found[str(name)] = float(mult)
+            con.close()
+        except (OSError, sqlite3.Error):
+            found = {}
+        _MULT_BY_INST = found
+    looked = _MULT_BY_INST.get(instrument)
+    if looked:
+        return looked
+    return MULTIPLIER.get(product_of(instrument))
+
+
+_QUOTE_CLOCK = re.compile(rb"^[0-2][0-9]:[0-5][0-9]:[0-5][0-9]$")
+
+
+def parse_quote(data: bytes, at: int) -> dict | None:
+    """One market quote. Offsets are from the contract id.
+
+    最新价 is at +71 and 市场持仓量 is the double at +143. The update clock
+    sits at +199. Several copies stay in memory; the caller keeps the newest.
+    """
+    if at < 0 or at + 208 > len(data):
+        return None
+    if data[at + 31 : at + 34] != b"\x00\x00\x00":
+        return None
+    instrument = cstr(data[at : at + 31])
+    if not INST.fullmatch(instrument):
+        return None
+    clock = data[at + 199 : at + 207]
+    if _QUOTE_CLOCK.fullmatch(clock) is None or data[at + 207] != 0:
+        return None
+    last = struct.unpack_from("<d", data, at + 71)[0]
+    pre = struct.unpack_from("<d", data, at + 79)[0]
+    high = struct.unpack_from("<d", data, at + 111)[0]
+    low = struct.unpack_from("<d", data, at + 119)[0]
+    oi = struct.unpack_from("<d", data, at + 143)[0]
+    traded = struct.unpack_from("<i", data, at + 127)[0]
+
+    def price(value: float) -> bool:
+        return value == value and 0.5 < value < 1e7
+
+    if not (price(last) and price(pre) and price(high) and price(low)):
+        return None
+    if not (oi == oi and 0 <= oi < 1e8 and abs(oi - round(oi)) < 0.05 and traded >= 0):
+        return None
+    return {
+        "instrument": instrument.decode(),
+        "last": last,
+        "pre_settle": pre,
+        "oi": int(round(oi)),
+        "volume": traded,
+        "clock": clock.decode(),
+    }
+
+
+def _quote_rank(clock: str) -> int:
+    """Prefer the quote whose clock is closest to now. Higher is newer."""
+    hour, minute, second = (int(part) for part in clock.split(":"))
+    stamp = hour * 3600 + minute * 60 + second
+    now = time.localtime()
+    now_s = now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec
+    age = now_s - stamp
+    if age < -120:
+        age += 86400
+    return -max(age, 0)
+
+
 def parse_virtual(image: Image, data: bytes, off: int, inst: str, account: str, side_ch: str) -> dict | None:
     """One 当前持仓 row. `off` is the map node's key string (pointer, size, capacity)."""
     if off + 0x3C > len(data):
@@ -393,10 +517,9 @@ def parse_virtual(image: Image, data: bytes, off: int, inst: str, account: str, 
     margin = margin_cell[1]
     if not (0 < volume <= 100000 and 0 <= margin < 1e12):
         return None
+    # The pointer at string+0x28 is not 今仓. Leave it unknown until the
+    # detail record, which stores 今仓 at a fixed offset, is bound.
     today = 0
-    today_cell = cell_value(image, struct.unpack_from("<I", data, off + 0x28)[0])
-    if today_cell is not None and 0 <= today_cell[0] <= volume:
-        today = today_cell[0]
     last = 0.0
     market_value = 0.0
     multiple = MULTIPLIER.get(product_of(inst))
@@ -414,11 +537,14 @@ def parse_virtual(image: Image, data: bytes, off: int, inst: str, account: str, 
         "hedge": "投机",
         "volume": volume,
         "today": today,
-        "today_known": today_cell is not None and 0 <= today_cell[0] <= volume,
+        "today_known": False,
         "margin": margin,
         "avg_price": 0.0,
         "last_price": last,
         "market_value": market_value,
+        # The grid cell is the 持仓市值 Ronghang sums. A quote pointer goes
+        # stale within a minute and must not replace it.
+        "_cell_mv": market_value,
         "_vol_cell": vol_ptr,
         "_mar_cell": mar_ptr,
         "_val_cell": val_ptr,
@@ -485,36 +611,52 @@ def _from_fills(pos: dict, fills: dict) -> dict | None:
 
 
 def reprice(pos: dict) -> None:
-    """Fill 最新价 and 持仓成本 from the live market value.
+    """Fill 最新价, 持仓市值 and the two floating profits.
 
-    逐日浮盈 and 逐笔浮盈 stay as Ronghang stored them when this row has a
-    detail address. The grid's market-value cell lags those two fields.
+    持仓市值 is the grid cell, which is the number Ronghang adds up. 逐日浮盈
+    and 逐笔浮盈 use 最新价, and that quote runs a few ticks away from the
+    cell. A quote far from the cell is a reused address, so it is ignored.
     """
-    mult = MULTIPLIER.get(product_of(pos["instrument"]))
+    mult = pos.get("mult") or multiplier(pos["instrument"])
     vol = pos.get("volume") or 0
+    cell = pos.get("_cell_mv") or 0.0
+    quoted = pos.get("quote_last") or 0.0
     value = pos.get("market_value") or 0.0
-    last = pos.get("last_price") or 0.0
-    if value and mult and vol:
+    last = 0.0
+    if cell and mult and vol:
+        price = (cell / vol) / mult
+        if 0 < price < 1e7:
+            last = price
+            pos["market_value"] = cell
+    elif value and mult and vol:
         price = (value / vol) / mult
         if 0 < price < 1e7:
-            last = round(price, 4)
-            pos["last_price"] = last
+            last = price
+    # 最新价 within 2% of the cell is the live tick. Anything further belongs
+    # to a different contract that reused the quote's memory.
+    pnl_price = last
+    if quoted and 0 < quoted < 1e7 and (not last or abs(quoted - last) <= last * 0.02):
+        pnl_price = quoted
+    if not cell and pnl_price and mult and vol:
+        pos["market_value"] = pnl_price * mult * vol
+    if 0 < pnl_price < 1e7:
+        pos["last_price"] = pnl_price
     day = pos.get("day_avg") or 0.0
     trade = pos.get("trade_avg") or 0.0
-    if pos.get("_detail"):
-        if day and mult and vol:
-            pos["cost"] = day * mult * vol
-        return
-    if not (last and mult and vol and day):
-        pos["day_pnl"] = (pos.get("day_pnl") if day else None)
+    if not (pnl_price and mult and vol and (day or trade)):
+        if not day:
+            pos["day_pnl"] = None
         if not trade:
             pos["trade_pnl"] = None
         return
     sign = 1 if pos["side"] == "买" else -1
-    pos["market_value"] = last * mult * vol
-    pos["cost"] = day * mult * vol
-    pos["day_pnl"] = (last - day) * sign * mult * vol
-    pos["trade_pnl"] = (last - trade) * sign * mult * vol if trade else None
+    # 持仓成本 follows 逐笔开仓均价. Both floating profits follow 最新价.
+    if trade:
+        pos["cost"] = trade * mult * vol
+    elif day:
+        pos["cost"] = day * mult * vol
+    pos["day_pnl"] = (pnl_price - day) * sign * mult * vol if day else None
+    pos["trade_pnl"] = (pnl_price - trade) * sign * mult * vol if trade else None
 
 
 # Investor position detail, offsets from the contract id. Exchange id sits at 0x98.
@@ -556,7 +698,7 @@ def parse_fill(data: bytes, off: int) -> dict | None:
     open_price = struct.unpack_from("<d", data, off + 96)[0]
     margin = struct.unpack_from("<d", data, off + 200)[0]
     pre_settle = struct.unpack_from("<d", data, off + 232)[0]
-    if not (0 < volume <= 100000 and 0 < open_price < 1e7 and 0 <= margin < 1e12):
+    if not (0 < volume <= 100000 and 0.01 <= open_price < 1e7 and 0 <= margin < 1e12):
         return None
     if not (pre_settle == pre_settle and 0 <= pre_settle < 1e7):
         return None
@@ -711,6 +853,58 @@ def parse_order(data: bytes, tm: int) -> dict | None:
     }
 
 
+def deal_book(handle, pump=None, live_accounts: list | None = None) -> tuple[list[dict], list[dict], list[dict]]:
+    """成交明细, 所有报单, and 本地报单, without the position-detail walk.
+
+    The client only keeps the fills for the account it last queried. A full
+    snapshot spends a long time on 持仓明细 after this book is already known,
+    so the desk can publish these rows on their own.
+    """
+    trades: dict[tuple, dict] = {}
+    orders: dict[tuple, dict] = {}
+    local_orders: dict[tuple, dict] = {}
+    next_pump = time.perf_counter()
+    for base, size in regions(handle):
+        if pump is not None and live_accounts and time.perf_counter() >= next_pump:
+            pump(live_accounts)
+            next_pump = time.perf_counter() + 0.05
+        data = read(handle, base, size)
+        if len(data) < 220:
+            continue
+        for match in _TRADE_TIME.finditer(data):
+            at = match.start(1)
+            trade = parse_trade(data, at)
+            if trade is not None:
+                trade["_addr"] = base + at
+                ident = (trade["account"], trade["instrument"], trade["trade_id"], trade["when"])
+                prev_trade = trades.get(ident)
+                if prev_trade is None or trade["_addr"] > prev_trade["_addr"]:
+                    trades[ident] = trade
+            order = parse_order(data, at)
+            if order is None:
+                continue
+            order["_addr"] = base + at
+            order_ident = (
+                order["account"], order["instrument"], order["order_id"],
+                order["order_ref"], order["when"], order["price"],
+            )
+            prev_order = orders.get(order_ident)
+            if order["listed"] and (prev_order is None or order["_addr"] > prev_order["_addr"]):
+                orders[order_ident] = order
+            if order["local"]:
+                prev_local = local_orders.get(order_ident)
+                if prev_local is None or order["_addr"] > prev_local["_addr"]:
+                    local_orders[order_ident] = order
+    _order_averages(orders, trades)
+    trade_rows = list(trades.values())
+    trade_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
+    order_rows = list(orders.values())
+    order_rows.sort(key=lambda row: (row["account"], row["instrument"], row["when"], row["order_id"]))
+    local_rows = list(local_orders.values())
+    local_rows.sort(key=lambda row: (row["account"], row["order_id"]))
+    return trade_rows, order_rows, local_rows
+
+
 def _order_averages(orders: dict, trades: dict) -> None:
     """成交均价 is the volume-weighted price of the trades under that 报单编号."""
     dealt: dict[tuple, tuple[float, int]] = {}
@@ -753,6 +947,7 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
     held: dict[tuple, tuple[int, dict]] = {}
     virtual: dict[tuple, tuple[tuple, dict]] = {}
     fills: dict[tuple, dict] = {}
+    quotes: dict[str, tuple] = {}
     trades: dict[tuple, dict] = {}
     orders: dict[tuple, dict] = {}
     local_orders: dict[tuple, dict] = {}
@@ -810,6 +1005,13 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             continue
         for match in _TRADE_TIME.finditer(data):
             at = match.start(1)
+            quote = parse_quote(data, at - 199)
+            if quote is not None:
+                quote["_addr"] = base + at - 199
+                rank = (_quote_rank(quote["clock"]), quote["volume"])
+                prev_quote = quotes.get(quote["instrument"])
+                if prev_quote is None or rank >= prev_quote[0]:
+                    quotes[quote["instrument"]] = (rank, quote)
             trade = parse_trade(data, at)
             if trade is not None:
                 trade["_addr"] = base + at
@@ -887,10 +1089,16 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
                 live_addrs.add(addr)
     known = {row["account"] for row in rows}
     inline_match: dict[tuple, list[dict]] = {}
+    # Hedge byte 0 keeps the open prices but the side byte does not match the
+    # grid, so these never become their own 当前持仓 row.
+    loose_price: dict[tuple, dict] = {}
     chosen: dict[tuple, dict] = {}
     for item in held.values():
         pos = item[1]
         if pos["account"] not in known:
+            continue
+        if pos.get("_price_only"):
+            loose_price[(pos["account"], pos["instrument"], round(pos["margin"], 2), pos["volume"])] = pos
             continue
         ident = (pos["account"], pos["instrument"], pos["side"])
         chosen[(*ident, pos["hedge"])] = pos
@@ -902,9 +1110,11 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
         same = inline_match.get(ident)
         if same:
             best_inline = min(same, key=lambda old: abs(old["margin"] - pos["margin"]))
-            pos["avg_price"] = best_inline["avg_price"]
-            pos["hedge"] = best_inline["hedge"]
-            pos["broker"] = best_inline["broker"]
+            _apply_open_prices(pos, best_inline)
+        else:
+            loose = loose_price.get((pos["account"], pos["instrument"], round(pos["margin"], 2), pos["volume"]))
+            if loose is not None:
+                _apply_open_prices(pos, loose, replace_hedge=False)
         for old in same or ():
             chosen.pop((*ident, old["hedge"]), None)
         chosen[(*ident, pos["hedge"])] = pos
@@ -921,11 +1131,13 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             if abs(item["margin"] - pos["margin"]) < 1
         ]
         detail = None
-        mult = MULTIPLIER.get(product_of(pos["instrument"]))
+        mult = pos.get("mult") or multiplier(pos["instrument"])
         if found and mult:
             priced = []
             for item in found:
-                unit = item["cost"] / item["day_avg"] if item["day_avg"] else 0.0
+                if item.get("side") and item["side"] != pos["side"]:
+                    continue
+                unit = item.get("unit") or 0.0
                 if abs(unit - pos["volume"] * mult) < 0.5:
                     priced.append(item)
             movers = [item for item in priced if item["_addr"] in live_addrs]
@@ -955,6 +1167,13 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             elif priced:
                 detail = priced[0]
                 detail["_frozen"] = True
+        quote = quotes.get(pos["instrument"])
+        if quote is not None:
+            chosen_quote = quote[1]
+            pos["market_oi"] = chosen_quote["oi"]
+            pos["quote_last"] = chosen_quote["last"]
+            pos["pre_settle"] = chosen_quote["pre_settle"]
+            pos["_quote"] = chosen_quote["_addr"]
         if detail is not None:
             pos["today"] = detail["today"]
             pos["today_known"] = True
@@ -962,10 +1181,11 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             pos["day_avg"] = detail["day_avg"]
             pos["trade_avg"] = detail["trade_avg"]
             pos["cost"] = detail["cost"]
+            if detail.get("mult"):
+                pos["mult"] = detail["mult"]
             if not detail.get("_frozen") and pos.get("market_value"):
-                pos["day_pnl"] = detail["day_pnl"]
-                pos["trade_pnl"] = detail["trade_pnl"]
-                pos["market_value"] = detail["market_value"]
+                # Averages come from this record. Profit and 持仓市值 are
+                # recomputed from the quote so a stale copy cannot shrink them.
                 pos["_detail"] = detail["_addr"]
             elif not pos.get("last_price"):
                 pos["last_price"] = round(detail["last"], 4)
@@ -1006,6 +1226,15 @@ def _read_cell(handle, ptr: int):
     if len(blob) < 0xB0 or struct.unpack_from("<I", blob, 0)[0] != CELL_VT:
         return None
     return struct.unpack_from("<i", blob, 0x5C)[0], struct.unpack_from("<d", blob, 0xA8)[0]
+
+
+def _read_quote(handle, addr: int) -> dict | None:
+    if not addr:
+        return None
+    blob = read(handle, addr, 210)
+    if len(blob) < 210:
+        return None
+    return parse_quote(blob, 0)
 
 
 def _read_stored_pnl(handle, pos: dict):
@@ -1060,10 +1289,18 @@ def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
             pos["margin"] = mar[1]
             if val is not None and val[1] > 0:
                 cell_value = val[1]
+        quote = _read_quote(handle, pos.get("_quote") or 0)
+        if quote is not None and quote["instrument"] == pos["instrument"]:
+            pos["market_oi"] = quote["oi"]
+            pos["quote_last"] = quote["last"]
+            pos["pre_settle"] = quote["pre_settle"]
+        elif quote is not None:
+            # The quote block was freed and now holds a different contract.
+            pos["quote_last"] = 0.0
         stored = _read_stored_pnl(handle, pos)
-        if stored is not None:
-            pos["day_pnl"], pos["trade_pnl"], pos["market_value"] = stored
-        elif pos.get("_detail"):
+        if stored is not None and not (pos.get("day_avg") or pos.get("trade_avg")):
+            pos["day_pnl"], pos["trade_pnl"] = stored[0], stored[1]
+        elif pos.get("_detail") and not (pos.get("day_avg") or pos.get("trade_avg")):
             bad_pos += 1
             continue
         elif cell_value:
@@ -1071,6 +1308,7 @@ def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
             vol = pos.get("volume") or 0
             if vol and (not mult or 0 < (cell_value / vol) / mult < 1e7):
                 pos["market_value"] = cell_value
+                pos["_cell_mv"] = cell_value
         reprice(pos)
     if watched and bad_pos > max(8, watched // 5):
         return False

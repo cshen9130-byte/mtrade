@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>操作账户</title>
+<style>
+  :root {
+    --bg: #d7d7d7;
+    --panel: #f4f4f4;
+    --line: #b7b7b7;
+    --head: #ececec;
+    --yellow: #fff6bf;
+    --yellow-hot: #ffe98a;
+    --pick: #c5ddf7;
+    --up: #d10000;
+    --dn: #0b7a20;
+    --ink: #1a1a1a;
+    --muted: #5c5c5c;
+    --bar: #3d6f9c;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font: 12px/1.35 "Microsoft YaHei", "Segoe UI", sans-serif;
+    display: flex;
+    flex-direction: column;
+    min-width: 960px;
+  }
+  header {
+    background: var(--bar);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 6px 10px;
+    flex: none;
+  }
+  header b { font-size: 14px; font-weight: 650; letter-spacing: 0.02em; }
+  header .sub { opacity: 0.85; }
+  header input {
+    margin-left: auto;
+    width: 160px;
+    border: 0;
+    border-radius: 2px;
+    padding: 3px 8px;
+    font: inherit;
+  }
+  .status { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 6px;
+    gap: 0;
+  }
+  section {
+    background: #fff;
+    border: 1px solid #9a9a9a;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  #accounts { flex: 1.35; }
+  #positions { flex: 1; }
+  .split {
+    height: 6px;
+    cursor: row-resize;
+    flex: none;
+  }
+  .pane-bar {
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    padding: 4px 8px;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex: none;
+  }
+  .pane-bar b { font-size: 13px; }
+  .pane-bar .meta { color: var(--muted); }
+  .scroll { overflow: auto; flex: 1; min-height: 0; }
+  table { border-collapse: collapse; width: max-content; min-width: 100%; }
+  th, td {
+    border-right: 1px solid #e3e3e3;
+    border-bottom: 1px solid #eee;
+    padding: 2px 7px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--head);
+    font-weight: 650;
+    text-align: right;
+    cursor: pointer;
+    user-select: none;
+    border-bottom: 1px solid var(--line);
+  }
+  th.left, td.left { text-align: left; }
+  th.name, td.name {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    text-align: left;
+    font-weight: 650;
+  }
+  th.name { z-index: 3; background: var(--head); }
+  tbody td { background: var(--yellow); }
+  tbody tr:hover td { background: var(--yellow-hot); }
+  tbody tr.on td { background: var(--pick); }
+  tbody tr.danger td { box-shadow: inset 3px 0 0 var(--up); }
+  tbody tr.warn td { box-shadow: inset 3px 0 0 #e0a100; }
+  td.num { text-align: right; }
+  .up { color: var(--up); }
+  .dn { color: var(--dn); }
+  .risk-hot { color: var(--up); font-weight: 700; }
+  .risk-mid { color: #b35c00; font-weight: 700; }
+  tr.total td {
+    position: sticky;
+    bottom: 0;
+    background: #f7f7f7;
+    font-weight: 700;
+    border-top: 1px solid #888;
+    z-index: 1;
+  }
+  tr.total td.name { background: #f7f7f7; z-index: 2; }
+  .buy { color: var(--up); font-weight: 700; }
+  .sell { color: var(--dn); font-weight: 700; }
+  #empty, #pos-empty {
+    color: var(--muted);
+    padding: 18px 10px;
+  }
+  footer {
+    flex: none;
+    background: #efefef;
+    border-top: 1px solid #b0b0b0;
+    padding: 3px 10px;
+    color: var(--muted);
+    display: flex;
+    gap: 16px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <b>操作账户</b>
+  <span class="sub">融航</span>
+  <span class="status" id="clock"></span>
+  <input id="q" type="search" placeholder="账号" autocomplete="off">
+</header>
+<main>
+  <section id="accounts">
+    <div class="pane-bar">
+      <b>操作账户</b>
+      <span class="meta" id="acct-meta"></span>
+    </div>
+    <div class="scroll" id="acct-scroll">
+      <table id="acct-table">
+        <thead>
+          <tr>
+            <th class="name" data-k="account">账号</th>
+            <th data-k="equity">动态权益</th>
+            <th data-k="margin">保证金</th>
+            <th data-k="pos">持盈</th>
+            <th data-k="close">平盈</th>
+            <th data-k="fee">手续费</th>
+            <th data-k="frozen_m">冻结保证金</th>
+            <th data-k="frozen_f">冻结手续费</th>
+            <th data-k="available">可用</th>
+            <th data-k="warn">追保风险度</th>
+            <th data-k="force">强平风险度</th>
+            <th data-k="pre">上日结存</th>
+            <th data-k="risk">风险度</th>
+            <th data-k="ratio">持盈比例</th>
+            <th data-k="net">净盈利</th>
+          </tr>
+        </thead>
+        <tbody id="acct-body"></tbody>
+      </table>
+      <div id="empty" hidden>正在读取融航内存…</div>
+    </div>
+  </section>
+  <div class="split" id="split"></div>
+  <section id="positions">
+    <div class="pane-bar">
+      <b id="pos-title">持仓明细</b>
+      <span class="meta" id="pos-meta"></span>
+      <label class="meta"><input type="checkbox" id="all-pos"> 全部账户</label>
+    </div>
+    <div class="scroll" id="pos-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th class="left name">账号</th>
+            <th class="left">合约</th>
+            <th class="left">买卖</th>
+            <th class="left">投保</th>
+            <th>持仓</th>
+            <th>今仓</th>
+            <th>保证金</th>
+            <th>均价</th>
+            <th>最新价</th>
+          </tr>
+        </thead>
+        <tbody id="pos-body"></tbody>
+      </table>
+      <div id="pos-empty" hidden>无持仓</div>
+    </div>
+  </section>
+</main>
+<footer>
+  <span id="foot-eq"></span>
+  <span id="foot-risk"></span>
+  <span>红为盈，绿为亏</span>
+</footer>
+<script>
+const money = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const qty = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
+const acctBody = document.getElementById("acct-body");
+const posBody = document.getElementById("pos-body");
+const q = document.getElementById("q");
+let book = { accounts: [], positions: [] };
+let picked = "";
+let sortKey = "equity";
+let sortDir = -1;
+let seen = 0;
+
+function n(v) { return money.format(v || 0); }
+function sign(v) { return v > 0.005 ? "up" : v < -0.005 ? "dn" : ""; }
+function riskOf(a) {
+  return a.equity ? (a.margin + a.frozen_m) / a.equity : 0;
+}
+function ratioOf(a) {
+  return a.margin ? a.pos / a.margin : 0;
+}
+function pct(v) { return (v * 100).toFixed(2) + "%"; }
+function riskClass(v) {
+  if (v >= 0.5) return "risk-hot";
+  if (v >= 0.2) return "risk-mid";
+  return "";
+}
+function rowClass(a) {
+  if (a.force > 0 && a.equity <= a.force) return "danger";
+  if (a.warn > 0 && a.equity <= a.warn) return "warn";
+  return "";
+}
+function cell(v, colored) {
+  return `<td class="num ${colored ? sign(v) : ""}">${n(v)}</td>`;
+}
+
+function viewAccounts() {
+  const text = q.value.trim().toLowerCase();
+  let rows = book.accounts.filter(a => !text || a.account.toLowerCase().includes(text));
+  rows = rows.map(a => ({ ...a, risk: riskOf(a), ratio: ratioOf(a) }));
+  rows.sort((a, b) => {
+    const av = a[sortKey], bv = b[sortKey];
+    if (typeof av === "string") return av.localeCompare(bv) * sortDir;
+    return (av - bv) * sortDir;
+  });
+  return rows;
+}
+
+function drawAccounts() {
+  const rows = viewAccounts();
+  const scroll = document.getElementById("acct-scroll");
+  const top = scroll.scrollTop;
+  if (!book.accounts.length) {
+    acctBody.innerHTML = "";
+    document.getElementById("empty").hidden = false;
+    document.getElementById("acct-meta").textContent = "";
+    return;
+  }
+  document.getElementById("empty").hidden = true;
+  if (!picked || !rows.some(a => a.account === picked)) {
+    picked = rows.length ? rows[0].account : picked;
+  }
+  const tot = rows.reduce((s, a) => {
+    s.equity += a.equity; s.margin += a.margin; s.pos += a.pos; s.close += a.close;
+    s.fee += a.fee; s.frozen_m += a.frozen_m; s.frozen_f += a.frozen_f;
+    s.available += a.available; s.pre += a.pre; s.net += a.net;
+    return s;
+  }, { equity: 0, margin: 0, pos: 0, close: 0, fee: 0, frozen_m: 0, frozen_f: 0, available: 0, pre: 0, net: 0 });
+  const totRisk = tot.equity ? (tot.margin + tot.frozen_m) / tot.equity : 0;
+  const totRatio = tot.margin ? tot.pos / tot.margin : 0;
+  const body = rows.map(a => `
+    <tr data-id="${a.account}" class="${rowClass(a)}${a.account === picked ? " on" : ""}">
+      <td class="name">${a.account}</td>
+      ${cell(a.equity)}
+      ${cell(a.margin)}
+      ${cell(a.pos, true)}
+      ${cell(a.close, true)}
+      ${cell(a.fee)}
+      ${cell(a.frozen_m)}
+      ${cell(a.frozen_f)}
+      ${cell(a.available)}
+      ${cell(a.warn)}
+      ${cell(a.force)}
+      ${cell(a.pre)}
+      <td class="num ${riskClass(a.risk)}">${pct(a.risk)}</td>
+      <td class="num ${sign(a.ratio)}">${pct(a.ratio)}</td>
+      ${cell(a.net, true)}
+    </tr>`).join("");
+  const total = `
+    <tr class="total">
+      <td class="name">合计 ${rows.length}</td>
+      ${cell(tot.equity)}
+      ${cell(tot.margin)}
+      ${cell(tot.pos, true)}
+      ${cell(tot.close, true)}
+      ${cell(tot.fee)}
+      ${cell(tot.frozen_m)}
+      ${cell(tot.frozen_f)}
+      ${cell(tot.available)}
+      <td></td><td></td>
+      ${cell(tot.pre)}
+      <td class="num ${riskClass(totRisk)}">${pct(totRisk)}</td>
+      <td class="num ${sign(totRatio)}">${pct(totRatio)}</td>
+      ${cell(tot.net, true)}
+    </tr>`;
+  acctBody.innerHTML = body + total;
+  scroll.scrollTop = top;
+  document.getElementById("acct-meta").textContent = `${rows.length} 户`;
+  document.getElementById("foot-eq").textContent = `动态权益 ${n(tot.equity)}　保证金 ${n(tot.margin)}　持盈 ${n(tot.pos)}　平盈 ${n(tot.close)}`;
+  document.getElementById("foot-risk").textContent = `风险度 ${pct(totRisk)}`;
+  drawPositions();
+}
+
+function drawPositions() {
+  const all = document.getElementById("all-pos").checked;
+  const rows = book.positions.filter(p => all || p.account === picked);
+  const scroll = document.getElementById("pos-scroll");
+  const top = scroll.scrollTop;
+  document.getElementById("pos-title").textContent = all ? "持仓汇总" : `持仓明细　${picked || ""}`;
+  const margin = rows.reduce((s, p) => s + p.margin, 0);
+  const volume = rows.reduce((s, p) => s + p.volume, 0);
+  document.getElementById("pos-meta").textContent = rows.length ? `${rows.length} 笔　持仓 ${qty.format(volume)}　保证金 ${n(margin)}` : "";
+  document.getElementById("pos-empty").hidden = rows.length > 0;
+  posBody.innerHTML = rows.map(p => `
+    <tr>
+      <td class="name">${p.account}</td>
+      <td class="left">${p.instrument}</td>
+      <td class="left ${p.side === "买" ? "buy" : "sell"}">${p.side}</td>
+      <td class="left">${p.hedge}</td>
+      <td class="num">${qty.format(p.volume)}</td>
+      <td class="num">${qty.format(p.today)}</td>
+      <td class="num">${n(p.margin)}</td>
+      <td class="num">${p.avg_price ? n(p.avg_price) : ""}</td>
+      <td class="num">${p.last_price ? n(p.last_price) : ""}</td>
+    </tr>`).join("");
+  scroll.scrollTop = top;
+}
+
+acctBody.addEventListener("click", (event) => {
+  const tr = event.target.closest("tr[data-id]");
+  if (!tr) return;
+  picked = tr.dataset.id;
+  document.getElementById("all-pos").checked = false;
+  drawAccounts();
+});
+document.getElementById("all-pos").addEventListener("change", drawPositions);
+q.addEventListener("input", drawAccounts);
+document.querySelectorAll("#acct-table th").forEach(th => {
+  th.addEventListener("click", () => {
+    const key = th.dataset.k;
+    if (sortKey === key) sortDir *= -1;
+    else { sortKey = key; sortDir = key === "account" ? 1 : -1; }
+    drawAccounts();
+  });
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.target === q) return;
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  const rows = viewAccounts();
+  const i = rows.findIndex(a => a.account === picked);
+  const next = event.key === "ArrowDown" ? Math.min(rows.length - 1, i + 1) : Math.max(0, i - 1);
+  if (rows[next]) {
+    picked = rows[next].account;
+    drawAccounts();
+    const node = acctBody.querySelector(`tr[data-id="${picked}"]`);
+    if (node) node.scrollIntoView({ block: "nearest" });
+  }
+  event.preventDefault();
+});
+
+const split = document.getElementById("split");
+split.addEventListener("mousedown", (event) => {
+  event.preventDefault();
+  const main = document.querySelector("main");
+  const topPane = document.getElementById("accounts");
+  const move = (ev) => {
+    const rect = main.getBoundingClientRect();
+    const y = Math.min(Math.max(ev.clientY - rect.top, 120), rect.height - 120);
+    topPane.style.flex = "none";
+    topPane.style.height = y + "px";
+  };
+  const up = () => {
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+});
+
+async function poll() {
+  try {
+    const res = await fetch("/api/book", { cache: "no-store" });
+    const data = await res.json();
+    document.getElementById("clock").textContent = data.ok
+      ? `${data.stamp}　扫描 ${data.elapsed.toFixed(1)}s`
+      : (data.error || "无数据");
+    if (!data.ok) {
+      document.getElementById("empty").hidden = false;
+      document.getElementById("empty").textContent = data.error || "无数据";
+      return;
+    }
+    if (data.scanned_at && data.scanned_at !== seen) {
+      seen = data.scanned_at;
+      book = data;
+      drawAccounts();
+    }
+  } catch (err) {
+    document.getElementById("clock").textContent = "连接中断";
+  }
+}
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>

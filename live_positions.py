@@ -1,0 +1,1207 @@
+"""Live 操作账户 rows from the running Rohon risk client's memory.
+
+The grid is account money, not contract positions. Each account record
+keeps 上日结存 at a fixed offset after the pointer to the account id.
+This process must be allowed to read the client (Run as administrator).
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import csv
+import ctypes
+import re
+import struct
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+OUT = Path(__file__).with_name("holdings_live.csv")
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.OpenProcess.restype = wintypes.HANDLE
+
+MEM_COMMIT = 0x1000
+PAGE_READWRITE = 0x04
+PAGE_GUARD = 0x100
+ACCT = re.compile(rb"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,11})\x00")
+ACCT_ID = re.compile(rb"^[A-Za-z][A-Za-z0-9]{1,11}$")
+INST = re.compile(rb"^[A-Za-z]{1,3}\d{3,4}$")
+SIDE = {"0": "买", "1": "卖"}
+HEDGE = {"1": "投机", "2": "套利", "3": "套保"}
+# 当前持仓 is a std::map keyed by "合约+账号+方向". Its row object points at
+# grid cells: volume int at cell +0x5c, margin and price*multiplier at +0xa8.
+CELL_VT = 0x00735478
+VKEY = re.compile(
+    rb"(?<![A-Za-z0-9+])([A-Za-z]{1,3}\d{3,4})\+([A-Za-z][A-Za-z0-9]{1,11})\+([01])\x00"
+)
+# Contract multiplier, so 最新价 = 持仓市值 / 持仓 / 乘数. Case matches the feed.
+MULTIPLIER = {
+    "AP": 10, "CF": 5, "CJ": 5, "CY": 5, "FG": 20, "JR": 20, "LR": 20, "MA": 10,
+    "OI": 10, "PF": 5, "PK": 5, "PM": 10, "RI": 20, "RM": 10, "RS": 10, "SA": 20,
+    "SF": 5, "SH": 30, "SM": 5, "SR": 10, "TA": 5, "UR": 20, "WH": 20, "ZC": 100,
+    "PX": 5,
+    "a": 10, "b": 10, "c": 10, "cs": 10, "eb": 5, "eg": 10, "i": 100, "j": 100,
+    "jm": 60, "l": 5, "lh": 16, "m": 10, "p": 10, "pg": 20, "pp": 5, "rr": 10,
+    "v": 5, "y": 10,
+    "ag": 15, "al": 5, "ao": 20, "au": 1000, "bc": 5, "br": 5, "bu": 10, "cu": 5,
+    "fu": 10, "hc": 10, "ni": 1, "pb": 5, "rb": 10, "ru": 10, "sn": 1, "sp": 10,
+    "ss": 5, "zn": 5,
+    "lu": 10, "nr": 10, "sc": 1000,
+    "IC": 200, "IF": 300, "IH": 300, "IM": 200, "T": 10000, "TF": 10000,
+    "TL": 10000, "TS": 20000,
+}
+
+# Doubles start at the 上日结存 field. The account-id pointer is 0x78 before it.
+PRE = 0x00
+MARGIN = 0x08
+POS_PNL = 0x10
+CLOSE_PNL = 0x38
+FEE = 0x30
+AVAILABLE = 0x40
+WITHDRAW = 0x48
+DEPOSIT = 0x50
+CASH_OUT = 0x58
+FROZEN_MARGIN = 0x88
+FROZEN_FEE = 0x90
+WARN_LINE = 0xA8
+FORCE_LINE = 0xB0
+CASH_FLOW = 0xB8
+NET_COST = 0x150
+PREMIUM = 0x128
+PTR_BACK = 0x78
+SPAN = NET_COST + 8
+
+COLUMNS = [
+    "账号",
+    "动态权益",
+    "保证金",
+    "持盈",
+    "平盈",
+    "手续费",
+    "冻结保证金",
+    "冻结手续费",
+    "可用",
+    "追保风险度",
+    "强平风险度",
+    "上日结存",
+    "风险度",
+    "持盈比例",
+    "可取",
+    "总出入金",
+    "净持仓成本",
+]
+
+
+class MBI(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress", ctypes.c_uint64),
+        ("AllocationBase", ctypes.c_uint64),
+        ("AllocationProtect", wintypes.DWORD),
+        ("_pad1", wintypes.DWORD),
+        ("RegionSize", ctypes.c_uint64),
+        ("State", wintypes.DWORD),
+        ("Protect", wintypes.DWORD),
+        ("Type", wintypes.DWORD),
+        ("_pad2", wintypes.DWORD),
+    ]
+
+
+def find_pid() -> int:
+    class PE32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_char * 260),
+        ]
+
+    snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)
+    entry = PE32()
+    entry.dwSize = ctypes.sizeof(PE32)
+    pid = 0
+    ok = kernel32.Process32First(snap, ctypes.byref(entry))
+    while ok:
+        if entry.szExeFile.lower() == b"rohonserverriskcontrol.exe":
+            pid = entry.th32ProcessID
+            break
+        ok = kernel32.Process32Next(snap, ctypes.byref(entry))
+    kernel32.CloseHandle(snap)
+    if not pid:
+        raise SystemExit("RohonServerRiskControl.exe is not running")
+    return pid
+
+
+def read(handle, address: int, size: int) -> bytes:
+    buf = (ctypes.c_char * size)()
+    n = ctypes.c_size_t(0)
+    ok = kernel32.ReadProcessMemory(
+        handle, ctypes.c_void_p(address), buf, size, ctypes.byref(n)
+    )
+    if not ok:
+        return b""
+    return bytes(buf[: n.value])
+
+
+def regions(handle):
+    address = 0
+    info = MBI()
+    while address < 0x100000000:
+        if not kernel32.VirtualQueryEx(
+            handle, ctypes.c_void_p(address), ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            break
+        base, size = info.BaseAddress, info.RegionSize
+        if size == 0:
+            break
+        prot = info.Protect & 0xFF
+        if (
+            info.State == MEM_COMMIT
+            and prot == PAGE_READWRITE
+            and not (info.Protect & PAGE_GUARD)
+            and 0 < size <= 64 * 1024 * 1024
+        ):
+            yield base, size
+        nxt = base + size
+        if nxt <= address:
+            break
+        address = nxt
+
+
+def snap(value: float) -> float:
+    return 0.0 if abs(value) < 1e-4 else value
+
+
+def money(blob: bytes, at: int) -> dict | None:
+    if at < 0 or at + SPAN > len(blob):
+        return None
+    pre, margin, pos = struct.unpack_from("<ddd", blob, at + PRE)
+    fee = struct.unpack_from("<d", blob, at + FEE)[0]
+    close = struct.unpack_from("<d", blob, at + CLOSE_PNL)[0]
+    equity = struct.unpack_from("<d", blob, at + 0x20)[0]
+    available = struct.unpack_from("<d", blob, at + AVAILABLE)[0]
+    withdraw = struct.unpack_from("<d", blob, at + WITHDRAW)[0]
+    frozen_m = struct.unpack_from("<d", blob, at + FROZEN_MARGIN)[0]
+    frozen_f = struct.unpack_from("<d", blob, at + FROZEN_FEE)[0]
+    warn = struct.unpack_from("<d", blob, at + WARN_LINE)[0]
+    force = struct.unpack_from("<d", blob, at + FORCE_LINE)[0]
+    cash = struct.unpack_from("<d", blob, at + CASH_FLOW)[0]
+    cost = struct.unpack_from("<d", blob, at + NET_COST)[0]
+    premium = snap(struct.unpack_from("<d", blob, at + PREMIUM)[0])
+    deposit = snap(struct.unpack_from("<d", blob, at + DEPOSIT)[0])
+    cash_out = snap(struct.unpack_from("<d", blob, at + CASH_OUT)[0])
+    frozen_m = snap(frozen_m)
+    frozen_f = snap(frozen_f)
+    if not (0 <= pre < 1e12 and 0 <= margin < 1e12 and 100 <= equity < 1e12):
+        return None
+    if not (-1e9 < pos < 1e9 and -1e9 < close < 1e9 and 0 <= fee < 1e9):
+        return None
+    if not (-1e9 < premium < 1e9 and 0 <= deposit < 1e12 and 0 <= cash_out < 1e12):
+        return None
+    if not (0 <= frozen_m < 1e12 and 0 <= frozen_f < 1e9):
+        return None
+    if abs(equity - (pre + deposit - cash_out + pos + close - fee + premium)) > 0.05:
+        return None
+    floating = pos if pos > 0 else 0.0
+    # rx376's stored 可用 is 12 yuan under this formula while 动态权益 matches
+    # to the cent. A 0.05 cutoff dropped the whole account (~5.02M equity).
+    if abs(available - (equity - margin - floating - frozen_m - frozen_f)) > 20:
+        return None
+    if not (0 <= warn < 1e12 and 0 <= force < 1e12):
+        return None
+    return {
+        "pre": pre,
+        "margin": margin,
+        "pos": pos,
+        "close": close,
+        "fee": fee,
+        "equity": equity,
+        "available": available,
+        "withdraw": withdraw,
+        "frozen_m": frozen_m,
+        "frozen_f": frozen_f,
+        "warn": warn,
+        "force": force,
+        "cash": cash,
+        "cost": cost,
+    }
+
+
+def cstr(raw: bytes) -> bytes:
+    return raw.split(b"\x00", 1)[0]
+
+
+def parse_position(blob: bytes, off: int) -> dict | None:
+    if off < 0 or off + 128 > len(blob):
+        return None
+    if blob[off + 86] not in b"01" or blob[off + 87] not in b"123":
+        return None
+    account = cstr(blob[off : off + 13])
+    broker = cstr(blob[off + 13 : off + 24])
+    product = cstr(blob[off + 24 : off + 55])
+    inst = cstr(blob[off + 55 : off + 86])
+    if not ACCT_ID.match(account) or not INST.match(inst):
+        return None
+    if product and not inst.lower().startswith(product.lower()):
+        return None
+    volume = struct.unpack_from("<i", blob, off + 88)[0]
+    today = struct.unpack_from("<i", blob, off + 120)[0]
+    margin, avg_price, last_price = struct.unpack_from("<ddd", blob, off + 96)
+    if not (0 < volume <= 100000 and 0 <= today <= 100000):
+        return None
+    if not (0 <= margin < 1e12 and 0 < avg_price < 1e7 and 0 < last_price < 1e7):
+        return None
+    return {
+        "account": account.decode("ascii"),
+        "broker": broker.decode("ascii", "replace"),
+        "instrument": inst.decode("ascii"),
+        "side": SIDE.get(chr(blob[off + 86]), "?"),
+        "hedge": HEDGE.get(chr(blob[off + 87]), "?"),
+        "volume": volume,
+        "today": today,
+        "today_known": True,
+        "margin": margin,
+        "avg_price": avg_price,
+        "last_price": last_price,
+        "market_value": 0.0,
+    }
+
+
+def parse_detail(data: bytes, off: int, handle=None) -> dict | None:
+    """持仓明细 record: two averages, two floating P&Ls, market value, and cost.
+
+    Offsets are from the margin double. The P&L has to match the price move
+    implied by 持仓市值 and 持仓成本, so a random run of doubles is rejected.
+    """
+    if off < 0 or off + 0xA8 > len(data):
+        return None
+    margin = struct.unpack_from("<d", data, off)[0]
+    if not (1 <= margin < 1e12):
+        return None
+    volume, gap_v, today, gap_t = struct.unpack_from("<iiii", data, off + 0x10)
+    if gap_v or gap_t or not (0 < volume <= 100000 and 0 <= today <= volume):
+        return None
+    day_avg, gap_a, trade_avg = struct.unpack_from("<ddd", data, off + 0x20)
+    if not (0 < day_avg < 1e7 and abs(gap_a) < 1e-4 and 0 < trade_avg < 1e7):
+        return None
+    if abs(struct.unpack_from("<d", data, off + 0x08)[0]) > 1e-4:
+        return None
+    day_pnl, trade_pnl = struct.unpack_from("<dd", data, off + 0x48)
+    if not (-1e9 < day_pnl < 1e9 and -1e9 < trade_pnl < 1e9):
+        return None
+    value = struct.unpack_from("<d", data, off + 0x68)[0]
+    cost = struct.unpack_from("<d", data, off + 0xA0)[0]
+    if not (0 < value < 1e12 and 0 < cost < 1e12):
+        return None
+    unit = cost / day_avg
+    multiple = unit / volume
+    nearest = round(multiple)
+    if not (1 <= nearest <= 100000 and abs(multiple - nearest) < 0.02):
+        return None
+    last = value / unit
+    if not (0 < last < 1e7):
+        return None
+    long_pnl = (last - day_avg) * unit
+    short_pnl = -long_pnl
+    trade_move = (last - trade_avg) * (cost / trade_avg)
+    # The live row writes profit a moment before market value, so the two
+    # disagree while a price is moving. A named row is still that position.
+    pnl_matches = (
+        min(abs(day_pnl - long_pnl), abs(day_pnl - short_pnl)) <= 1
+        and min(abs(trade_pnl - trade_move), abs(trade_pnl + trade_move)) <= 1
+    )
+    if not pnl_matches:
+        if handle is None or off < 0x54:
+            return None
+        acct_ptr = struct.unpack_from("<I", data, off - 0x54)[0]
+        inst_ptr = struct.unpack_from("<I", data, off - 0x34)[0]
+        if _owner_text(handle, acct_ptr, inst_ptr) == ("", ""):
+            return None
+    return {
+        "volume": volume,
+        "today": today,
+        "margin": margin,
+        "day_avg": day_avg,
+        "trade_avg": trade_avg,
+        "day_pnl": day_pnl,
+        "trade_pnl": trade_pnl,
+        "market_value": value,
+        "cost": cost,
+        "last": last,
+    }
+
+
+class Image:
+    def __init__(self, blobs: list[tuple[int, bytes]]):
+        self.blobs = sorted(blobs, key=lambda item: item[0])
+        self.bases = [item[0] for item in self.blobs]
+
+    def read(self, addr: int, size: int) -> bytes:
+        index = bisect.bisect_right(self.bases, addr) - 1
+        if index < 0:
+            return b""
+        base, data = self.blobs[index]
+        if addr < base or addr >= base + len(data):
+            return b""
+        off = addr - base
+        return data[off : off + size]
+
+
+def cell_value(image: Image, ptr: int) -> tuple[int, float] | None:
+    blob = image.read(ptr, 0xB0)
+    if len(blob) < 0xB0 or struct.unpack_from("<I", blob, 0)[0] != CELL_VT:
+        return None
+    return struct.unpack_from("<i", blob, 0x5C)[0], struct.unpack_from("<d", blob, 0xA8)[0]
+
+
+def product_of(instrument: str) -> str:
+    end = 0
+    while end < len(instrument) and instrument[end].isalpha():
+        end += 1
+    return instrument[:end]
+
+
+def parse_virtual(image: Image, data: bytes, off: int, inst: str, account: str, side_ch: str) -> dict | None:
+    """One 当前持仓 row. `off` is the map node's key string (pointer, size, capacity)."""
+    if off + 0x3C > len(data):
+        return None
+    size_s, cap = struct.unpack_from("<II", data, off + 4)
+    expect = len(inst) + len(account) + 3
+    if size_s != expect or not expect <= cap <= 64:
+        return None
+    row = image.read(struct.unpack_from("<I", data, off + 0x0C)[0], 0x30)
+    if len(row) < 0x30:
+        return None
+    slots = image.read(struct.unpack_from("<I", row, 0x2C)[0], 28)
+    if len(slots) < 28:
+        return None
+    vol_ptr = struct.unpack_from("<I", slots, 8)[0]
+    mar_ptr = struct.unpack_from("<I", slots, 20)[0]
+    val_ptr = struct.unpack_from("<I", slots, 24)[0]
+    volume_cell = cell_value(image, vol_ptr)
+    margin_cell = cell_value(image, mar_ptr)
+    value_cell = cell_value(image, val_ptr)
+    if volume_cell is None or margin_cell is None:
+        return None
+    volume = volume_cell[0]
+    margin = margin_cell[1]
+    if not (0 < volume <= 100000 and 0 <= margin < 1e12):
+        return None
+    today = 0
+    today_cell = cell_value(image, struct.unpack_from("<I", data, off + 0x28)[0])
+    if today_cell is not None and 0 <= today_cell[0] <= volume:
+        today = today_cell[0]
+    last = 0.0
+    market_value = 0.0
+    multiple = MULTIPLIER.get(product_of(inst))
+    if value_cell is not None and value_cell[1] > 0:
+        market_value = value_cell[1]
+        if multiple:
+            price = (value_cell[1] / volume) / multiple
+            if 0 < price < 1e7:
+                last = round(price, 4)
+    return {
+        "account": account,
+        "broker": "",
+        "instrument": inst,
+        "side": SIDE.get(side_ch, "?"),
+        "hedge": "投机",
+        "volume": volume,
+        "today": today,
+        "today_known": today_cell is not None and 0 <= today_cell[0] <= volume,
+        "margin": margin,
+        "avg_price": 0.0,
+        "last_price": last,
+        "market_value": market_value,
+        "_vol_cell": vol_ptr,
+        "_mar_cell": mar_ptr,
+        "_val_cell": val_ptr,
+    }
+
+
+def _owner_text(handle, acct_ptr: int, inst_ptr: int) -> tuple[str, str]:
+    """Account and contract named by the live 持仓明细 row."""
+    def text(ptr: int) -> str:
+        if ptr < 0x10000:
+            return ""
+        blob = read(handle, ptr, 24)
+        cut = blob.find(b"\x00")
+        if not (0 < cut <= 16):
+            return ""
+        try:
+            return blob[:cut].decode("ascii")
+        except UnicodeDecodeError:
+            return ""
+
+    account, inst = text(acct_ptr), text(inst_ptr)
+    if ACCT_ID.fullmatch(account.encode()) and INST.fullmatch(inst.encode()):
+        return account, inst
+    return "", ""
+
+
+def _from_fills(pos: dict, fills: dict) -> dict | None:
+    """今仓, 昨仓 and the two open prices, from the open fills of one position.
+
+    逐笔 is the volume-weighted trade price. 逐日 uses that price for lots
+    opened today and 昨结算 for lots carried overnight. Ronghang's 当前持仓
+    is that pair, so the floating profit follows from the latest price.
+    """
+    hedge = pos.get("hedge") or ""
+    rows = [
+        fill
+        for fill in fills.values()
+        if fill["account"] == pos["account"]
+        and fill["instrument"] == pos["instrument"]
+        and fill["side"] == pos["side"]
+        and (not hedge or hedge == "?" or fill["hedge"] == hedge)
+    ]
+    if not rows:
+        return None
+    volume = sum(fill["volume"] for fill in rows)
+    if volume != pos["volume"]:
+        return None
+    today = sum(fill["volume"] for fill in rows if fill["kind"] == "今仓")
+    covered = {"today": today, "today_known": True}
+    if any(fill["kind"] != "今仓" and not (fill["pre_settle"] > 0) for fill in rows):
+        return covered
+    trade_cash = 0.0
+    day_cash = 0.0
+    for fill in rows:
+        trade_cash += fill["open_price"] * fill["volume"]
+        if fill["kind"] == "今仓":
+            day_cash += fill["open_price"] * fill["volume"]
+        else:
+            day_cash += fill["pre_settle"] * fill["volume"]
+    covered["trade_avg"] = trade_cash / volume
+    covered["day_avg"] = day_cash / volume
+    covered["avg_price"] = covered["day_avg"]
+    return covered
+
+
+def reprice(pos: dict) -> None:
+    """Fill 最新价 and 持仓成本 from the live market value.
+
+    逐日浮盈 and 逐笔浮盈 stay as Ronghang stored them when this row has a
+    detail address. The grid's market-value cell lags those two fields.
+    """
+    mult = MULTIPLIER.get(product_of(pos["instrument"]))
+    vol = pos.get("volume") or 0
+    value = pos.get("market_value") or 0.0
+    last = pos.get("last_price") or 0.0
+    if value and mult and vol:
+        price = (value / vol) / mult
+        if 0 < price < 1e7:
+            last = round(price, 4)
+            pos["last_price"] = last
+    day = pos.get("day_avg") or 0.0
+    trade = pos.get("trade_avg") or 0.0
+    if pos.get("_detail"):
+        if day and mult and vol:
+            pos["cost"] = day * mult * vol
+        return
+    if not (last and mult and vol and day):
+        pos["day_pnl"] = (pos.get("day_pnl") if day else None)
+        if not trade:
+            pos["trade_pnl"] = None
+        return
+    sign = 1 if pos["side"] == "买" else -1
+    pos["market_value"] = last * mult * vol
+    pos["cost"] = day * mult * vol
+    pos["day_pnl"] = (last - day) * sign * mult * vol
+    pos["trade_pnl"] = (last - trade) * sign * mult * vol if trade else None
+
+
+# Investor position detail, offsets from the contract id. Exchange id sits at 0x98.
+FILL_SPAN = 0xF0
+FILL_EXCHANGE = {
+    b"SHFE": "上海期货交易所",
+    b"DCE": "大连商品交易所",
+    b"CZCE": "郑州商品交易所",
+    b"CFFEX": "中国金融交易所",
+    b"INE": "上海国际能源交易中心",
+    b"GFEX": "广州期货交易所",
+}
+_FILL_MARKS = tuple(code + b"\x00" for code in FILL_EXCHANGE)
+
+
+def parse_fill(data: bytes, off: int) -> dict | None:
+    """One 持仓明细 row: a single open fill, not the summed 当前持仓."""
+    if off < 0 or off + FILL_SPAN > len(data):
+        return None
+    if not (65 <= data[off] <= 122):
+        return None
+    exchange = cstr(data[off + 0x98 : off + 0xA1])
+    if exchange not in FILL_EXCHANGE:
+        return None
+    instrument = cstr(data[off : off + 31])
+    account = cstr(data[off + 42 : off + 55])
+    if not (INST.fullmatch(instrument) and ACCT_ID.fullmatch(account)):
+        return None
+    hedge, direction = data[off + 55], data[off + 56]
+    if hedge not in (ord("1"), ord("2"), ord("3")) or direction not in (ord("0"), ord("1")):
+        return None
+    opened, trading_day = data[off + 57 : off + 65], data[off + 104 : off + 112]
+    if not (opened.isdigit() and trading_day.isdigit() and data[off + 86] == 0):
+        return None
+    trade_id = cstr(data[off + 66 : off + 87]).decode("ascii", "ignore").strip()
+    if not trade_id.isdigit():
+        return None
+    volume = struct.unpack_from("<i", data, off + 88)[0]
+    open_price = struct.unpack_from("<d", data, off + 96)[0]
+    margin = struct.unpack_from("<d", data, off + 200)[0]
+    pre_settle = struct.unpack_from("<d", data, off + 232)[0]
+    if not (0 < volume <= 100000 and 0 < open_price < 1e7 and 0 <= margin < 1e12):
+        return None
+    if not (pre_settle == pre_settle and 0 <= pre_settle < 1e7):
+        return None
+    return {
+        "account": account.decode(),
+        "instrument": instrument.decode(),
+        "side": SIDE.get(chr(direction), "?"),
+        "hedge": HEDGE.get(chr(hedge), ""),
+        "volume": volume,
+        "open_price": open_price,
+        "trade_id": trade_id,
+        "margin": margin,
+        "open_date": opened.decode(),
+        "trading_day": trading_day.decode(),
+        "kind": "今仓" if opened == trading_day else "昨仓",
+        "exchange": FILL_EXCHANGE[exchange],
+        "pre_settle": pre_settle,
+    }
+
+
+# 成交明细. Offsets are from the HH:MM:SS field of one trade record.
+_TRADE_TIME = re.compile(rb"(?<![0-9])([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\x00")
+_TRADE_OFFSET = {
+    ord("0"): "开仓",
+    ord("1"): "平仓",
+    ord("2"): "强平",
+    ord("3"): "平今",
+    ord("4"): "平昨",
+}
+
+
+def parse_trade(data: bytes, tm: int) -> dict | None:
+    """One 成交明细 row. `tm` is the trade clock HH:MM:SS."""
+    if tm < 210 or tm + 9 > len(data):
+        return None
+    traded = data[tm - 9 : tm - 1]
+    if not (len(traded) == 8 and traded.isdigit() and traded.startswith(b"20")):
+        return None
+    volume = struct.unpack_from("<i", data, tm - 13)[0]
+    price = struct.unpack_from("<d", data, tm - 21)[0]
+    offset, hedge = data[tm - 23], data[tm - 22]
+    direction = data[tm - 99]
+    if offset not in _TRADE_OFFSET or chr(hedge) not in HEDGE or direction not in (ord("0"), ord("1")):
+        return None
+    if not (0 < volume <= 100000 and price == price and 0.01 <= price < 1e7):
+        return None
+    trade_id = cstr(data[tm - 120 : tm - 99]).decode("ascii", "ignore").strip()
+    order_id = cstr(data[tm - 98 : tm - 77]).decode("ascii", "ignore").strip()
+    instrument = cstr(data[tm - 189 : tm - 158])
+    account = cstr(data[tm - 202 : tm - 189])
+    if not (trade_id.isdigit() and order_id.isdigit()):
+        return None
+    if not (INST.fullmatch(instrument) and ACCT_ID.fullmatch(account)):
+        return None
+    return {
+        "account": account.decode(),
+        "instrument": instrument.decode(),
+        "side": SIDE.get(chr(direction), "?"),
+        "offset": _TRADE_OFFSET[offset],
+        "price": price,
+        "volume": volume,
+        "hedge": HEDGE[chr(hedge)],
+        "trade_id": trade_id,
+        "order_id": order_id,
+        "when": data[tm : tm + 8].decode(),
+    }
+
+
+# 所有报单. Offsets are from the insert clock. Update time is 27 bytes later:
+# insert, an empty active time, an empty suspend time, then the update time.
+_ORDER_STATUS = {
+    ord("0"): "全部成交",
+    ord("1"): "部分成交还在队列",
+    ord("2"): "部分成交不在队列",
+    ord("3"): "未成交还在队列",
+    ord("4"): "未成交不在队列",
+    ord("5"): "撤单",
+}
+# 本地报单 uses the client's longer labels. A force-close order this terminal
+# submitted carries status 'd', and that grid shows it as 全部成交.
+_LOCAL_STATUS = {
+    ord("0"): "全部成交",
+    ord("1"): "部分成交还在队列中",
+    ord("2"): "部分成交不在队列中",
+    ord("3"): "未成交还在队列中",
+    ord("4"): "未成交不在队列中",
+    ord("5"): "撤单",
+    ord("a"): "未知",
+    ord("b"): "尚未触发",
+    ord("c"): "已触发",
+    ord("d"): "全部成交",
+}
+_ORDER_CLOCK = re.compile(rb"^[0-2][0-9]:[0-5][0-9]:[0-5][0-9]$")
+
+
+def parse_order(data: bytes, tm: int) -> dict | None:
+    """One 所有报单 row. `tm` is the insert clock HH:MM:SS."""
+    if tm < 326 or tm + 36 > len(data):
+        return None
+    updated = data[tm + 27 : tm + 35]
+    if data[tm + 35] != 0 or _ORDER_CLOCK.fullmatch(updated) is None:
+        return None
+    traded = struct.unpack_from("<i", data, tm - 17)[0]
+    remain = struct.unpack_from("<i", data, tm - 13)[0]
+    original = struct.unpack_from("<i", data, tm - 233)[0]
+    if not (0 < original <= 100000 and traded >= 0 and remain >= 0 and traded + remain == original):
+        return None
+    source = data[tm - 20]
+    status = data[tm - 19]
+    local = source == ord("3")
+    if status not in _ORDER_STATUS and not (local and status in _LOCAL_STATUS):
+        return None
+    price = struct.unpack_from("<d", data, tm - 241)[0]
+    if not (price == price and 0.01 <= price < 1e7):
+        return None
+    direction, offset, hedge = data[tm - 252], data[tm - 251], data[tm - 246]
+    if direction not in (ord("0"), ord("1")) or offset not in _TRADE_OFFSET or chr(hedge) not in HEDGE:
+        return None
+    order_id = cstr(data[tm - 41 : tm - 20]).decode("ascii", "ignore").strip()
+    if order_id != "-1" and not order_id.isdigit():
+        return None
+    instrument = cstr(data[tm - 313 : tm - 282])
+    account = cstr(data[tm - 326 : tm - 313])
+    exchange = cstr(data[tm - 152 : tm - 143])
+    if exchange not in FILL_EXCHANGE:
+        return None
+    if not (INST.fullmatch(instrument) and ACCT_ID.fullmatch(account)):
+        return None
+    opened = data[tm - 9 : tm - 1]
+    if not (opened.isdigit() and opened.startswith(b"20")):
+        return None
+    return {
+        "account": account.decode(),
+        "instrument": instrument.decode(),
+        "side": SIDE[chr(direction)],
+        "offset": _TRADE_OFFSET[offset],
+        "price": price,
+        "hedge": HEDGE[chr(hedge)],
+        "traded": traded,
+        "order_id": order_id,
+        "status": _ORDER_STATUS[status] if status in _ORDER_STATUS else _LOCAL_STATUS[status],
+        "local_status": _LOCAL_STATUS.get(status, ""),
+        "listed": status in _ORDER_STATUS,
+        "local": local,
+        "kind": "强平报单" if offset == ord("2") else "第三方报单",
+        "remain": remain,
+        "original": original,
+        "when": data[tm : tm + 8].decode(),
+        "updated": updated.decode(),
+        "exchange": FILL_EXCHANGE[exchange],
+        "order_ref": cstr(data[tm - 282 : tm - 269]).decode("ascii", "ignore").strip(),
+    }
+
+
+def _order_averages(orders: dict, trades: dict) -> None:
+    """成交均价 is the volume-weighted price of the trades under that 报单编号."""
+    dealt: dict[tuple, tuple[float, int]] = {}
+    for trade in trades.values():
+        key = (trade["account"], trade["order_id"])
+        cash, vol = dealt.get(key, (0.0, 0))
+        dealt[key] = (cash + trade["price"] * trade["volume"], vol + trade["volume"])
+    for order in orders.values():
+        if order["traded"] <= 0 or order["order_id"] == "-1":
+            order["avg_price"] = 0.0
+            continue
+        got = dealt.get((order["account"], order["order_id"]))
+        order["avg_price"] = (got[0] / got[1]) if got and got[1] else None
+
+
+def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list | None = None) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict], list[dict]]:
+    blobs: list[tuple[int, bytes]] = []
+    names: dict[int, str] = {}
+    vkeys: dict[int, tuple[str, str, str]] = {}
+    next_pump = time.perf_counter()
+    for base, size in regions(handle):
+        # Keep the account grid live while the rest of memory is being read.
+        if pump is not None and live_accounts and time.perf_counter() >= next_pump:
+            pump(live_accounts)
+            next_pump = time.perf_counter() + 0.05
+        data = read(handle, base, size)
+        if len(data) < SPAN + PTR_BACK:
+            continue
+        blobs.append((base, data))
+        for match in ACCT.finditer(data):
+            names[base + match.start(1)] = match.group(1).decode("ascii")
+        for match in VKEY.finditer(data):
+            vkeys[base + match.start()] = (
+                match.group(1).decode("ascii"),
+                match.group(2).decode("ascii"),
+                match.group(3).decode("ascii"),
+            )
+    image = Image(blobs)
+    best: dict[str, tuple[int, int, dict]] = {}
+    held: dict[tuple, tuple[int, dict]] = {}
+    virtual: dict[tuple, tuple[tuple, dict]] = {}
+    fills: dict[tuple, dict] = {}
+    trades: dict[tuple, dict] = {}
+    orders: dict[tuple, dict] = {}
+    local_orders: dict[tuple, dict] = {}
+    need = PTR_BACK + SPAN
+    for base, data in blobs:
+        limit = len(data) - 4
+        for off in range(0, limit + 1, 4):
+            ptr = struct.unpack_from("<I", data, off)[0]
+            if off + need <= len(data):
+                account = names.get(ptr)
+                if account is not None:
+                    row = money(data, off + PTR_BACK)
+                    if row is not None:
+                        row["account"] = account
+                        row["_addr"] = base + off + PTR_BACK
+                        filled = sum(1 for value in row.values() if isinstance(value, float) and value)
+                        prev = best.get(account)
+                        if prev is None or filled > prev[0] or (filled == prev[0] and base + off > prev[1]):
+                            best[account] = (filled, base + off, row)
+            vkey = vkeys.get(ptr)
+            if vkey is not None:
+                pos = parse_virtual(image, data, off, *vkey)
+                if pos is not None:
+                    ident = (pos["account"], pos["instrument"], pos["side"])
+                    rank = (pos["margin"], base + off)
+                    prev_v = virtual.get(ident)
+                    if prev_v is None or rank > prev_v[0]:
+                        virtual[ident] = (rank, pos)
+            pos = parse_position(data, off)
+            if pos is None:
+                continue
+            key = (pos["account"], pos["broker"], pos["instrument"], pos["side"], pos["hedge"])
+            addr = base + off
+            prev_pos = held.get(key)
+            if prev_pos is None or addr > prev_pos[0]:
+                held[key] = (addr, pos)
+        if len(data) < FILL_SPAN:
+            continue
+        for mark in _FILL_MARKS:
+            start = 0
+            while True:
+                at = data.find(mark, start)
+                if at < 0:
+                    break
+                start = at + 1
+                fill = parse_fill(data, at - 0x98)
+                if fill is None:
+                    continue
+                fill["_addr"] = base + at - 0x98
+                ident = (fill["account"], fill["instrument"], fill["trade_id"], fill["open_date"])
+                prev_fill = fills.get(ident)
+                if prev_fill is None or fill["_addr"] > prev_fill["_addr"]:
+                    fills[ident] = fill
+        if len(data) < 220:
+            continue
+        for match in _TRADE_TIME.finditer(data):
+            at = match.start(1)
+            trade = parse_trade(data, at)
+            if trade is not None:
+                trade["_addr"] = base + at
+                ident = (trade["account"], trade["instrument"], trade["trade_id"], trade["when"])
+                prev_trade = trades.get(ident)
+                if prev_trade is None or trade["_addr"] > prev_trade["_addr"]:
+                    trades[ident] = trade
+            order = parse_order(data, at)
+            if order is None:
+                continue
+            order["_addr"] = base + at
+            order_ident = (
+                order["account"], order["instrument"], order["order_id"],
+                order["order_ref"], order["when"], order["price"],
+            )
+            prev_order = orders.get(order_ident)
+            if order["listed"] and (prev_order is None or order["_addr"] > prev_order["_addr"]):
+                orders[order_ident] = order
+            if order["local"]:
+                prev_local = local_orders.get(order_ident)
+                if prev_local is None or order["_addr"] > prev_local["_addr"]:
+                    local_orders[order_ident] = order
+    rows = [item[2] for item in best.values()]
+    rows.sort(key=lambda row: (-row["equity"], row["account"]))
+    if pump is not None and rows:
+        pump(rows)
+        next_pump = time.perf_counter() + 0.05
+    details: dict[tuple, dict] = {}
+    if with_details:
+        for base, data in blobs:
+            end = len(data) - 0xA8
+            step = 0
+            for off in range(0, end, 8):
+                step += 1
+                if pump is not None and rows and step % 8000 == 0 and time.perf_counter() >= next_pump:
+                    pump(rows)
+                    next_pump = time.perf_counter() + 0.05
+                detail = parse_detail(data, off, handle)
+                if detail is None:
+                    continue
+                detail["_addr"] = base + off
+                acct_ptr = inst_ptr = active = 0
+                if off >= 0x58:
+                    active, acct_ptr = struct.unpack_from("<II", data, off - 0x58)
+                    inst_ptr = struct.unpack_from("<I", data, off - 0x34)[0]
+                detail["_active"] = active > 0x10000
+                if acct_ptr > 0x10000 and inst_ptr > 0x10000:
+                    detail["_account"], detail["_instrument"] = _owner_text(handle, acct_ptr, inst_ptr)
+                else:
+                    detail["_account"], detail["_instrument"] = "", ""
+                key = (
+                    round(detail["margin"], 2),
+                    detail["volume"],
+                    round(detail["market_value"], 2),
+                    detail["_account"],
+                    detail["_instrument"],
+                )
+                prev = details.get(key)
+                if prev is None or (detail["_active"], detail["_addr"]) > (bool(prev.get("_active")), prev["_addr"]):
+                    details[key] = detail
+    # Named copies are the real rows. Watch them once: the live row's profit
+    # changes, and the leftover copies stay put.
+    live_addrs: set[int] = set()
+    named = [item for item in details.values() if item.get("_account")]
+    if named:
+        before = {item["_addr"]: _pnl_pair(handle, item["_addr"]) for item in named}
+        until = time.perf_counter() + 0.45
+        while time.perf_counter() < until:
+            if pump is not None and rows:
+                pump(rows)
+            time.sleep(0.05)
+        for addr, prev in before.items():
+            now = _pnl_pair(handle, addr)
+            if prev is not None and now is not None and now != prev:
+                live_addrs.add(addr)
+    known = {row["account"] for row in rows}
+    inline_match: dict[tuple, list[dict]] = {}
+    chosen: dict[tuple, dict] = {}
+    for item in held.values():
+        pos = item[1]
+        if pos["account"] not in known:
+            continue
+        ident = (pos["account"], pos["instrument"], pos["side"])
+        chosen[(*ident, pos["hedge"])] = pos
+        inline_match.setdefault(ident, []).append(pos)
+    for ident, item in virtual.items():
+        pos = item[1]
+        if pos["account"] not in known:
+            continue
+        same = inline_match.get(ident)
+        if same:
+            best_inline = min(same, key=lambda old: abs(old["margin"] - pos["margin"]))
+            pos["avg_price"] = best_inline["avg_price"]
+            pos["hedge"] = best_inline["hedge"]
+            pos["broker"] = best_inline["broker"]
+        for old in same or ():
+            chosen.pop((*ident, old["hedge"]), None)
+        chosen[(*ident, pos["hedge"])] = pos
+    positions = list(chosen.values())
+    grouped: dict[tuple, list[dict]] = {}
+    for detail in details.values():
+        if not detail.get("_account"):
+            continue
+        grouped.setdefault((detail["_account"], detail["_instrument"], detail["volume"]), []).append(detail)
+    for pos in positions:
+        found = [
+            item
+            for item in grouped.get((pos["account"], pos["instrument"], pos["volume"]), [])
+            if abs(item["margin"] - pos["margin"]) < 1
+        ]
+        detail = None
+        mult = MULTIPLIER.get(product_of(pos["instrument"]))
+        if found and mult:
+            priced = []
+            for item in found:
+                unit = item["cost"] / item["day_avg"] if item["day_avg"] else 0.0
+                if abs(unit - pos["volume"] * mult) < 0.5:
+                    priced.append(item)
+            movers = [item for item in priced if item["_addr"] in live_addrs]
+            active = [item for item in priced if item.get("_active")]
+            # A frozen named copy still has the open price. Only a row Ronghang
+            # is still writing may supply 逐日浮盈 and 逐笔浮盈.
+            pool = active or movers
+            cell = _read_cell(handle, pos.get("_val_cell") or 0)
+            target = cell[1] if cell is not None and cell[1] > 0 else (pos.get("market_value") or 0.0)
+            for item in pool:
+                raw = read(handle, item["_addr"] + 0x68, 8)
+                if len(raw) == 8:
+                    value = struct.unpack("<d", raw)[0]
+                    if value == value and 0 < value < 1e12:
+                        item["market_value"] = value
+                pair = _pnl_pair(handle, item["_addr"])
+                if pair is not None:
+                    item["day_pnl"], item["trade_pnl"] = pair
+            if pool:
+                detail = min(
+                    pool,
+                    key=lambda item: (
+                        abs(item["market_value"] - target) if target > 0 else 0,
+                        -item["_addr"],
+                    ),
+                )
+            elif priced:
+                detail = priced[0]
+                detail["_frozen"] = True
+        if detail is not None:
+            pos["today"] = detail["today"]
+            pos["today_known"] = True
+            pos["avg_price"] = detail["day_avg"]
+            pos["day_avg"] = detail["day_avg"]
+            pos["trade_avg"] = detail["trade_avg"]
+            pos["cost"] = detail["cost"]
+            if not detail.get("_frozen") and pos.get("market_value"):
+                pos["day_pnl"] = detail["day_pnl"]
+                pos["trade_pnl"] = detail["trade_pnl"]
+                pos["market_value"] = detail["market_value"]
+                pos["_detail"] = detail["_addr"]
+            elif not pos.get("last_price"):
+                pos["last_price"] = round(detail["last"], 4)
+        else:
+            covered = _from_fills(pos, fills)
+            if covered:
+                pos.update(covered)
+            if not pos.get("day_avg"):
+                avg = pos.get("avg_price") or 0.0
+                pos["day_avg"] = avg or None
+                # The inline record has one open price. 逐笔 uses that price too.
+                pos["trade_avg"] = pos.get("trade_avg") or avg or None
+        reprice(pos)
+    positions.sort(key=lambda row: (-row["margin"], row["account"], row["instrument"]))
+    fill_rows = list(fills.values())
+    fill_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
+    trade_rows = list(trades.values())
+    trade_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
+    _order_averages(orders, trades)
+    order_rows = list(orders.values())
+    order_rows.sort(key=lambda row: (row["account"], row["instrument"], row["when"], row["order_id"]))
+    local_rows = list(local_orders.values())
+    local_rows.sort(key=lambda row: (row["account"], row["order_id"]))
+    return rows, positions, fill_rows, trade_rows, order_rows, local_rows
+
+
+def _pnl_pair(handle, addr: int):
+    blob = read(handle, addr + 0x48, 16)
+    if len(blob) < 16:
+        return None
+    return struct.unpack("<dd", blob)
+
+
+def _read_cell(handle, ptr: int):
+    if not ptr:
+        return None
+    blob = read(handle, ptr, 0xB0)
+    if len(blob) < 0xB0 or struct.unpack_from("<I", blob, 0)[0] != CELL_VT:
+        return None
+    return struct.unpack_from("<i", blob, 0x5C)[0], struct.unpack_from("<d", blob, 0xA8)[0]
+
+
+def _read_stored_pnl(handle, pos: dict):
+    """Ronghang's 逐日浮盈, 逐笔浮盈, and the market value stored beside them."""
+    addr = pos.get("_detail") or 0
+    if not addr:
+        return None
+    blob = read(handle, addr + 0x48, 0x28)
+    if len(blob) < 0x28:
+        return None
+    day, trade = struct.unpack_from("<dd", blob, 0)
+    value = struct.unpack_from("<d", blob, 0x20)[0]
+    if day != day or trade != trade or value != value:
+        return None
+    if not (-1e9 < day < 1e9 and -1e9 < trade < 1e9 and 0 < value < 1e12):
+        return None
+    return day, trade, value
+
+
+def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
+    """Reread the located account and position records. False means the addresses moved."""
+    bad = 0
+    for row in accounts:
+        addr = row.get("_addr") or 0
+        blob = read(handle, addr, SPAN) if addr else b""
+        parsed = money(blob, 0) if len(blob) >= SPAN else None
+        if parsed is None:
+            bad += 1
+            continue
+        parsed["account"] = row["account"]
+        parsed["_addr"] = addr
+        row.clear()
+        row.update(parsed)
+    if accounts and bad > max(3, len(accounts) // 8):
+        return False
+    bad_pos = 0
+    watched = 0
+    for pos in positions:
+        vol_ptr = pos.get("_vol_cell") or 0
+        if not vol_ptr and not pos.get("_detail"):
+            continue
+        watched += 1
+        cell_value = 0.0
+        if vol_ptr:
+            vol = _read_cell(handle, vol_ptr)
+            mar = _read_cell(handle, pos.get("_mar_cell") or 0)
+            val = _read_cell(handle, pos.get("_val_cell") or 0)
+            if vol is None or mar is None or not (0 < vol[0] <= 100000) or not (0 <= mar[1] < 1e12):
+                bad_pos += 1
+                continue
+            pos["volume"] = vol[0]
+            pos["margin"] = mar[1]
+            if val is not None and val[1] > 0:
+                cell_value = val[1]
+        stored = _read_stored_pnl(handle, pos)
+        if stored is not None:
+            pos["day_pnl"], pos["trade_pnl"], pos["market_value"] = stored
+        elif pos.get("_detail"):
+            bad_pos += 1
+            continue
+        elif cell_value:
+            mult = MULTIPLIER.get(product_of(pos["instrument"]))
+            vol = pos.get("volume") or 0
+            if vol and (not mult or 0 < (cell_value / vol) / mult < 1e7):
+                pos["market_value"] = cell_value
+        reprice(pos)
+    if watched and bad_pos > max(8, watched // 5):
+        return False
+    return True
+
+
+def remember_prices(positions: list[dict]) -> dict:
+    kept = {}
+    for pos in positions:
+        if pos.get("day_avg") or pos.get("_detail"):
+            kept[(pos["account"], pos["instrument"], pos["side"])] = (
+                pos.get("day_avg"),
+                pos.get("trade_avg"),
+                pos.get("today", 0),
+                bool(pos.get("today_known")),
+                pos.get("_detail") or 0,
+            )
+    return kept
+
+
+def restore_prices(positions: list[dict], kept: dict) -> None:
+    for pos in positions:
+        saved = kept.get((pos["account"], pos["instrument"], pos["side"]))
+        if not saved:
+            continue
+        day_avg, trade_avg, today, today_known, detail = saved
+        if not pos.get("day_avg") and day_avg:
+            pos["day_avg"] = day_avg
+            pos["trade_avg"] = trade_avg
+            pos["today"] = today
+            pos["today_known"] = today_known
+            pos["avg_price"] = day_avg or 0.0
+        if detail:
+            pos["_detail"] = detail
+        reprice(pos)
+
+
+def risk_text(row: dict) -> str:
+    ratio = (row["margin"] + row["frozen_m"]) / row["equity"] if row["equity"] else 0.0
+    return f"{ratio * 100:.2f}%"
+
+
+def pos_ratio_text(row: dict) -> str:
+    ratio = row["pos"] / row["margin"] if row["margin"] else 0.0
+    return f"{ratio * 100:.2f}%"
+
+
+def write_csv(rows: list[dict]) -> None:
+    with OUT.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(
+                {
+                    "账号": row["account"],
+                    "动态权益": f"{row['equity']:.2f}",
+                    "保证金": f"{row['margin']:.2f}",
+                    "持盈": f"{row['pos']:.2f}",
+                    "平盈": f"{row['close']:.2f}",
+                    "手续费": f"{row['fee']:.2f}",
+                    "冻结保证金": f"{row['frozen_m']:.2f}",
+                    "冻结手续费": f"{row['frozen_f']:.2f}",
+                    "可用": f"{row['available']:.2f}",
+                    "追保风险度": f"{row['warn']:.2f}",
+                    "强平风险度": f"{row['force']:.2f}",
+                    "上日结存": f"{row['pre']:.2f}",
+                    "风险度": risk_text(row),
+                    "持盈比例": pos_ratio_text(row),
+                    "可取": f"{row['withdraw']:.2f}",
+                    "总出入金": f"{row['cash']:.2f}",
+                    "净持仓成本": f"{row['cost']:.2f}",
+                }
+            )
+
+
+def show(rows: list[dict], elapsed: float) -> None:
+    import os
+
+    os.system("cls")
+    stamp = time.strftime("%H:%M:%S")
+    equity = sum(row["equity"] for row in rows)
+    print(
+        f"{stamp}  操作账户  {len(rows)} accounts  equity {equity:,.0f}  scan {elapsed:.1f}s"
+    )
+    print(
+        f"{'账号':<10}{'动态权益':>16}{'保证金':>14}{'持盈':>12}{'平盈':>12}"
+        f"{'手续费':>10}{'可用':>16}{'风险度':>8}{'上日结存':>16}"
+    )
+    for row in rows[:24]:
+        print(
+            f"{row['account']:<10}{row['equity']:>16,.2f}{row['margin']:>14,.2f}"
+            f"{row['pos']:>12,.2f}{row['close']:>12,.2f}{row['fee']:>10,.2f}"
+            f"{row['available']:>16,.2f}{risk_text(row):>8}{row['pre']:>16,.2f}"
+        )
+    if len(rows) > 24:
+        print(f"... {len(rows) - 24} more in {OUT}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--interval", type=float, default=0.5)
+    args = parser.parse_args()
+    pid = find_pid()
+    handle = kernel32.OpenProcess(0x0410, False, pid)
+    if not handle:
+        raise SystemExit(
+            f"OpenProcess failed ({ctypes.get_last_error()}). Run this script as administrator."
+        )
+    try:
+        while True:
+            started = time.perf_counter()
+            rows, _positions, _fills, _trades, _orders, _local_orders = snapshot(handle)
+            elapsed = time.perf_counter() - started
+            write_csv(rows)
+            if args.once:
+                print(f"accounts {len(rows)} scan {elapsed:.1f}s csv {OUT}")
+                for row in rows:
+                    if row["account"] in {"rx322", "rx330", "rx323", "rx383"}:
+                        print(
+                            f"{row['account']} equity {row['equity']:.2f} margin {row['margin']:.2f} "
+                            f"pos {row['pos']:.2f} close {row['close']:.2f} fee {row['fee']:.2f} "
+                            f"pre {row['pre']:.2f} avail {row['available']:.2f} "
+                            f"warn {row['warn']:.2f} force {row['force']:.2f} cash {row['cash']:.2f}"
+                        )
+                return
+            show(rows, elapsed)
+            time.sleep(args.interval)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+if __name__ == "__main__":
+    main()

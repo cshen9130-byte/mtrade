@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import tkinter.ttk as ttk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 import live_positions as lp
 
@@ -753,11 +753,7 @@ def contract_book() -> tuple[dict[str, str], dict[str, float], dict[str, str], d
     mults: dict[str, float] = {}
     exchanges: dict[str, str] = {}
     expiries: dict[str, int] = {}
-    paths = (
-        lp.Path(r"D:\融航期货交易平台风控端\config.dat"),
-        lp.Path(r"D:\微信\documents\xwechat_files\shencong3036_2378\msg\file\2026-12\RX风控端绿色包\风控端\config.dat"),
-    )
-    path = next((item for item in paths if item.exists()), None)
+    path = lp.config_path()
     if path is None:
         return names, mults, exchanges, expiries
     try:
@@ -781,6 +777,16 @@ def contract_book() -> tuple[dict[str, str], dict[str, float], dict[str, str], d
     return names, mults, exchanges, expiries
 
 
+def _move_pnl(last, avg, side: str, volume: float, mult: float):
+    """(最新价 − 开仓均价) × 方向 × 合约乘数 × 手数."""
+    if not last or not avg or not volume or not mult:
+        return None
+    sign = 1 if side == "买" else -1 if side == "卖" else 0
+    if not sign:
+        return None
+    return (last - avg) * sign * mult * volume
+
+
 def position_row(row: dict, equity: float = 0.0) -> dict:
     side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
     volume = row["volume"]
@@ -790,8 +796,14 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
     spec = volume if hedge == "投机" else 0
     hedge_vol = volume if hedge == "套保" else 0
     arb = volume if hedge == "套利" else 0
+    last = row.get("last_price") or 0.0
+    mult = row.get("mult") or 0.0
     day_pnl = row.get("day_pnl")
     trade_pnl = row.get("trade_pnl")
+    if day_pnl is None:
+        day_pnl = _move_pnl(last, row.get("day_avg"), row["side"], volume, mult)
+    if trade_pnl is None:
+        trade_pnl = _move_pnl(last, row.get("trade_avg"), row["side"], volume, mult)
     market_value = row.get("market_value") or None
     exposure = None
     if market_value:
@@ -977,13 +989,14 @@ def sum_accounts(rows: list[dict]) -> dict:
 class Desk(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("操作账户")
-        self.geometry("1440x900")
-        self.state("zoomed")
-        self.minsize(960, 640)
+        self.withdraw()
         self._theme = load_theme()
         use_theme(self._theme)
         self.configure(bg=BG)
+        self._client = self._ensure_client()
+        self.title("操作账户")
+        self.geometry("1440x900")
+        self.minsize(960, 640)
         self._queue: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self.accounts: list[dict] = []
@@ -1021,8 +1034,141 @@ class Desk(tk.Tk):
         self._active_tab: tk.Label | None = None
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._close)
+        self.deiconify()
+        self.state("zoomed")
         self.after(50, self._pump)
         threading.Thread(target=self._scan, daemon=True).start()
+
+    def _ensure_client(self) -> lp.Path | None:
+        folder = lp.find_client()
+        if folder is None:
+            folder = self._prompt_client(lp.client_candidates())
+        if folder is not None:
+            self._remember_client(folder)
+        return folder
+
+    def _remember_client(self, folder: lp.Path) -> None:
+        try:
+            if lp.saved_client() != folder:
+                lp.save_client(folder)
+        except ValueError:
+            logging.exception("could not save ronghang path")
+        logging.info("ronghang %s", folder)
+
+    def _change_client(self) -> None:
+        choices = lp.client_candidates()
+        if self._client is not None and all(item != self._client for item in choices):
+            choices.insert(0, self._client)
+        picked = self._prompt_client(choices, self._client)
+        if picked is None or picked == self._client:
+            return
+        self._remember_client(picked)
+        self._client = picked
+        self.names, self.mults, self.exchanges, self.expiries = contract_book()
+        if self.accounts:
+            self._draw_accounts()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+    def _prompt_client(self, choices: list[lp.Path], current: lp.Path | None = None) -> lp.Path | None:
+        if not choices:
+            self.deiconify()
+            self.lift()
+            messagebox.showinfo(
+                "融航路径",
+                "没有找到融航风控端。\n请选择安装目录，目录里应有 config.dat。",
+                parent=self,
+            )
+            return self._browse_client()
+        dialog = tk.Toplevel(self)
+        dialog.title("融航路径")
+        dialog.configure(bg=BAR)
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        picked: dict[str, lp.Path | None] = {"path": None}
+        tk.Label(
+            dialog,
+            text="选择融航风控端的安装目录",
+            bg=BAR,
+            fg=INK,
+            font=("Microsoft YaHei UI", 11),
+        ).pack(anchor="w", padx=18, pady=(16, 4))
+        tk.Label(
+            dialog,
+            text="合约名称和乘数从该目录的 config.dat 读取。",
+            bg=BAR,
+            fg=MUTED,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=18, pady=(0, 10))
+        default = str(current or choices[0])
+        var = tk.StringVar(value=default)
+        for path in choices:
+            tk.Radiobutton(
+                dialog,
+                text=str(path),
+                variable=var,
+                value=str(path),
+                anchor="w",
+                bg=BAR,
+                fg=INK,
+                selectcolor=PANEL,
+                activebackground=BAR,
+                activeforeground=INK,
+                font=("Microsoft YaHei UI", 9),
+            ).pack(fill="x", padx=18, pady=2)
+
+        def accept() -> None:
+            folder = lp.client_folder(var.get())
+            if folder is None:
+                messagebox.showerror("融航路径", "这个目录里没有 config.dat。", parent=dialog)
+                return
+            picked["path"] = folder
+            dialog.destroy()
+
+        def browse() -> None:
+            folder = self._browse_client(dialog)
+            if folder is None:
+                return
+            picked["path"] = folder
+            dialog.destroy()
+
+        buttons = tk.Frame(dialog, bg=BAR)
+        buttons.pack(pady=14)
+        for label, command in (("确定", accept), ("浏览…", browse), ("取消", dialog.destroy)):
+            tk.Button(
+                buttons,
+                text=label,
+                command=command,
+                bg=PANEL,
+                fg=INK,
+                activebackground=PICK,
+                activeforeground=INK,
+                relief="flat",
+                padx=14,
+                pady=4,
+            ).pack(side="left", padx=6)
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
+        dialog.update_idletasks()
+        dialog.geometry(f"+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 80}")
+        dialog.lift()
+        self.wait_window(dialog)
+        return picked["path"]
+
+    def _browse_client(self, parent: tk.Misc | None = None) -> lp.Path | None:
+        chosen = filedialog.askdirectory(parent=parent or self, title="选择融航风控端目录")
+        if not chosen:
+            return None
+        folder = lp.client_folder(chosen)
+        if folder is None:
+            messagebox.showerror(
+                "融航路径",
+                "这个目录里没有 config.dat。请选择风控端的安装目录。",
+                parent=parent or self,
+            )
+            return self._browse_client(parent)
+        return folder
 
     def _build(self) -> None:
         self._style = ttk.Style(self)
@@ -1223,6 +1369,8 @@ class Desk(tk.Tk):
         settings.add_radiobutton(
             label="浅色模式", value="light", variable=self._theme_var, command=self._choose_theme,
         )
+        settings.add_separator()
+        settings.add_command(label="融航路径…", command=self._change_client)
         help_menu = tk.Menu(root, tearoff=0)
         help_menu.add_command(label="关于", command=self._about)
         root.add_cascade(label="系统", menu=system)
@@ -1310,7 +1458,11 @@ class Desk(tk.Tk):
         self._draw_positions()
 
     def _about(self) -> None:
-        messagebox.showinfo("关于", "操作账户\n布局对照融航风控端。\n账户和当前持仓读自本机正在运行的风控端。")
+        where = str(self._client) if self._client else "未设置"
+        messagebox.showinfo(
+            "关于",
+            "操作账户\n布局对照融航风控端。\n账户和当前持仓读自本机正在运行的风控端。\n\n融航目录：\n" + where,
+        )
 
     def _sort_positions(self, key: str) -> None:
         if self.pos_sort_key == key:

@@ -11,7 +11,10 @@ import argparse
 import bisect
 import csv
 import ctypes
+import json
+import os
 import re
+import string
 import struct
 import time
 from ctypes import wintypes
@@ -107,35 +110,363 @@ class MBI(ctypes.Structure):
     ]
 
 
-def find_pid() -> int:
-    class PE32(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", ctypes.c_long),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", ctypes.c_char * 260),
-        ]
+_CLIENT_EXES = (b"rohonserverriskcontrol.exe", b"rhfk.exe")
+_CLIENT_EXE_NAMES = ("RohonServerRiskControl.exe", "rhfk.exe")
+CLIENT_FILE = Path(__file__).with_name("ronghang.json")
+_RESOLVED: Path | None | bool = False
 
+
+class _PE32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", ctypes.c_char * 260),
+    ]
+
+
+def _risk_pid() -> int:
     snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)
-    entry = PE32()
-    entry.dwSize = ctypes.sizeof(PE32)
+    entry = _PE32()
+    entry.dwSize = ctypes.sizeof(_PE32)
     pid = 0
     ok = kernel32.Process32First(snap, ctypes.byref(entry))
     while ok:
-        if entry.szExeFile.lower() == b"rohonserverriskcontrol.exe":
+        if entry.szExeFile.lower() in _CLIENT_EXES:
             pid = entry.th32ProcessID
             break
         ok = kernel32.Process32Next(snap, ctypes.byref(entry))
     kernel32.CloseHandle(snap)
+    return pid
+
+
+def find_pid() -> int:
+    pid = _risk_pid()
     if not pid:
         raise SystemExit("RohonServerRiskControl.exe is not running")
     return pid
+
+
+def _has_client_exe(folder: Path) -> bool:
+    return any((folder / name).is_file() for name in _CLIENT_EXE_NAMES)
+
+
+def client_folder(path: Path | str | None, *, require_exe: bool = False) -> Path | None:
+    """Install directory: the folder that contains config.dat."""
+    if not path:
+        return None
+    try:
+        folder = Path(path).expanduser()
+        if folder.is_file():
+            folder = folder.parent
+        folder = folder.resolve()
+    except OSError:
+        return None
+    if (folder / "config.dat").is_file() and (not require_exe or _has_client_exe(folder)):
+        return folder
+    if not folder.is_dir():
+        return None
+    try:
+        children = [item for item in folder.iterdir() if item.is_dir()]
+    except OSError:
+        return None
+    for child in children:
+        if (child / "config.dat").is_file() and (not require_exe or _has_client_exe(child)):
+            return child.resolve()
+    return None
+
+
+def saved_client() -> Path | None:
+    try:
+        data = json.loads(CLIENT_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return None
+    raw = data.get("path") if isinstance(data, dict) else None
+    return client_folder(raw, require_exe=True) if raw else None
+
+
+def save_client(path: Path | str) -> Path:
+    folder = client_folder(path)
+    if folder is None:
+        raise ValueError(f"not a Ronghang client folder: {path}")
+    try:
+        CLIENT_FILE.write_text(
+            json.dumps({"path": str(folder)}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    global _RESOLVED, _MULT_BY_INST
+    _RESOLVED = folder
+    _MULT_BY_INST = None
+    return folder
+
+
+def running_client() -> Path | None:
+    """Directory of the risk client process, when one is open."""
+    pid = _risk_pid()
+    if not pid:
+        return None
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return None
+        return client_folder(buf.value, require_exe=True)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _reg_str(key, name: str) -> str:
+    import winreg
+
+    try:
+        value, kind = winreg.QueryValueEx(key, name)
+    except OSError:
+        return ""
+    if kind != winreg.REG_SZ or not isinstance(value, str):
+        return ""
+    return value
+
+
+def _registry_clients() -> list[Path]:
+    import winreg
+
+    roots = (
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    found: list[Path] = []
+    for hive, key_path in roots:
+        try:
+            root = winreg.OpenKey(hive, key_path)
+        except OSError:
+            continue
+        try:
+            count = winreg.QueryInfoKey(root)[0]
+            for index in range(count):
+                try:
+                    sub = winreg.OpenKey(root, winreg.EnumKey(root, index))
+                except OSError:
+                    continue
+                try:
+                    name = _reg_str(sub, "DisplayName")
+                    lowered = name.lower()
+                    if "融航" not in name and "rohon" not in lowered and "风控端" not in name:
+                        continue
+                    for field in ("InstallLocation", "DisplayIcon"):
+                        raw = _reg_str(sub, field).strip().strip('"')
+                        raw = raw.split(",")[0].strip().strip('"')
+                        folder = client_folder(raw, require_exe=True) if raw else None
+                        if folder is not None:
+                            found.append(folder)
+                            break
+                finally:
+                    winreg.CloseKey(sub)
+        finally:
+            winreg.CloseKey(root)
+    return found
+
+
+def _lnk_exe(path: Path) -> Path | None:
+    try:
+        text = path.read_bytes().decode("utf-16le", "ignore")
+    except OSError:
+        return None
+    for match in re.finditer(r"[A-Za-z]:\\(?:[^\\\x00-\x1f]+\\){0,16}[^\\\x00-\x1f]+\.exe", text, re.I):
+        candidate = Path(match.group(0))
+        if candidate.name.lower() in {name.lower() for name in _CLIENT_EXE_NAMES}:
+            return candidate
+    return None
+
+
+def _shortcut_clients() -> list[Path]:
+    roots: list[Path] = []
+    appdata = os.environ.get("APPDATA")
+    programdata = os.environ.get("ProgramData")
+    if appdata:
+        roots.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    if programdata:
+        roots.append(Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    roots.append(Path.home() / "Desktop")
+    found: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            links = list(root.rglob("*.lnk"))
+        except OSError:
+            continue
+        for link in links:
+            label = link.name
+            if "融航" not in label and "Rohon" not in label and "风控" not in label:
+                continue
+            folder = client_folder(_lnk_exe(link), require_exe=True)
+            if folder is not None:
+                found.append(folder)
+    return found
+
+
+def _fixed_drives() -> list[Path]:
+    kernel32.GetLogicalDrives.restype = wintypes.DWORD
+    kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetDriveTypeW.restype = wintypes.UINT
+    mask = kernel32.GetLogicalDrives()
+    drives: list[Path] = []
+    for index, letter in enumerate(string.ascii_uppercase):
+        if not mask & (1 << index):
+            continue
+        root = f"{letter}:\\"
+        # Fixed and removable only. Network drives can stall on exists().
+        if kernel32.GetDriveTypeW(root) in (2, 3):
+            drives.append(Path(root))
+    return drives
+
+
+def _known_folder_clients() -> list[Path]:
+    roots: list[Path] = []
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        raw = os.environ.get(env)
+        if raw:
+            roots.append(Path(raw))
+    roots.extend(_fixed_drives())
+    found: list[Path] = []
+    for root in roots:
+        folder = client_folder(root / "融航期货交易平台风控端", require_exe=True)
+        if folder is not None:
+            found.append(folder)
+    return found
+
+
+def _wechat_file_clients(base: Path) -> list[Path]:
+    """Green package dropped in a WeChat files folder. Lists directories only."""
+    found: list[Path] = []
+    if not base.is_dir():
+        return found
+    try:
+        accounts = [item for item in base.iterdir() if item.is_dir()]
+    except OSError:
+        return found
+    for account in accounts:
+        file_root = account / "msg" / "file"
+        if not file_root.is_dir():
+            continue
+        try:
+            months = [item for item in file_root.iterdir() if item.is_dir()]
+        except OSError:
+            continue
+        for month in months:
+            try:
+                packs = [item for item in month.iterdir() if item.is_dir()]
+            except OSError:
+                continue
+            for pack in packs:
+                spots = [pack, pack / "风控端"]
+                try:
+                    spots.extend(child for child in pack.iterdir() if child.is_dir())
+                except OSError:
+                    pass
+                for spot in spots:
+                    folder = client_folder(spot, require_exe=True)
+                    if folder is not None:
+                        found.append(folder)
+    return found
+
+
+def _wechat_clients() -> list[Path]:
+    home = Path.home()
+    bases = [
+        home / "Documents" / "xwechat_files",
+        home / "Documents" / "WeChat Files",
+        home / "xwechat_files",
+        home / "WeChat Files",
+    ]
+    for drive in _fixed_drives():
+        bases.append(drive / "微信" / "documents" / "xwechat_files")
+        bases.append(drive / "微信" / "Documents" / "xwechat_files")
+    found: list[Path] = []
+    for base in bases:
+        found.extend(_wechat_file_clients(base))
+    return found
+
+
+def _unique(folders: list[Path]) -> list[Path]:
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for folder in folders:
+        key = str(folder).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(folder)
+    return unique
+
+
+def client_candidates() -> list[Path]:
+    """Every install this machine can see, running copy first."""
+    folders: list[Path] = []
+    running = running_client()
+    if running is not None:
+        folders.append(running)
+    folders.extend(_registry_clients())
+    folders.extend(_shortcut_clients())
+    folders.extend(_known_folder_clients())
+    folders.extend(_wechat_clients())
+    saved = saved_client()
+    if saved is not None:
+        folders.append(saved)
+    return _unique(folders)
+
+
+def find_client() -> Path | None:
+    """The client folder to read config.dat from.
+
+    The open risk client wins. Otherwise the folder saved last time.
+    A single discovered install is used as-is. Several installs, and no
+    saved choice, need the desk to ask.
+    """
+    global _RESOLVED
+    if _RESOLVED is not False:
+        return _RESOLVED
+    running = running_client()
+    if running is not None:
+        _RESOLVED = running
+        return running
+    saved = saved_client()
+    if saved is not None:
+        _RESOLVED = saved
+        return saved
+    found = client_candidates()
+    if len(found) == 1:
+        _RESOLVED = found[0]
+        return found[0]
+    _RESOLVED = None
+    return None
+
+
+def config_path() -> Path | None:
+    folder = find_client()
+    if folder is None:
+        return None
+    path = folder / "config.dat"
+    return path if path.is_file() else None
 
 
 def read(handle, address: int, size: int) -> bytes:
@@ -282,18 +613,22 @@ def parse_position(blob: bytes, off: int) -> dict | None:
 
 
 def _apply_open_prices(pos: dict, src: dict, replace_hedge: bool = True) -> None:
-    """Copy 逐笔开仓均价, 逐日开仓均价 and 今仓 off an inline position.
+    """Copy 逐日开仓均价, 逐笔开仓均价 and 今仓 off a position callback.
 
-    In that record the first price is 逐笔 and the second is 逐日. The quote,
-    not this record, supplies 最新价.
+    The callback stores margin, then priceByvol, then price. priceByvol is
+    逐日开仓均价 and price is 逐笔开仓均价. The quote, not this record,
+    supplies 最新价. Ronghang's 逐笔浮盈 is (最新价 - price) times the
+    contract unit, so a detail record must not replace these two prices.
     """
-    trade = src.get("avg_price") or 0.0
-    day = src.get("last_price") or 0.0
-    if trade:
-        pos["trade_avg"] = trade
+    day = src.get("avg_price") or 0.0
+    trade = src.get("last_price") or 0.0
     if day:
         pos["day_avg"] = day
         pos["avg_price"] = day
+    if trade:
+        pos["trade_avg"] = trade
+    if day and trade:
+        pos["_inline_avg"] = True
     today = src.get("today")
     if src.get("today_known") and today is not None and 0 <= today <= pos["volume"]:
         pos["today"] = today
@@ -416,19 +751,20 @@ def multiplier(instrument: str) -> float | None:
     global _MULT_BY_INST
     if _MULT_BY_INST is None:
         found: dict[str, float] = {}
-        path = Path(r"D:\融航期货交易平台风控端\config.dat")
-        try:
-            import sqlite3
+        path = config_path()
+        if path is not None:
+            try:
+                import sqlite3
 
-            con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-            for name, mult in con.execute("select InstrumentName, volumemul from Instrument"):
-                if isinstance(name, bytes):
-                    name = name.decode("gbk", "replace")
-                if name and mult:
-                    found[str(name)] = float(mult)
-            con.close()
-        except (OSError, sqlite3.Error):
-            found = {}
+                con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+                for name, mult in con.execute("select InstrumentName, volumemul from Instrument"):
+                    if isinstance(name, bytes):
+                        name = name.decode("gbk", "replace")
+                    if name and mult:
+                        found[str(name)] = float(mult)
+                con.close()
+            except (OSError, sqlite3.Error):
+                found = {}
         _MULT_BY_INST = found
     looked = _MULT_BY_INST.get(instrument)
     if looked:
@@ -610,6 +946,114 @@ def _from_fills(pos: dict, fills: dict) -> dict | None:
     return covered
 
 
+_POS_CB = re.compile(
+    rb"OnR(?:tn|spQry)InvestorPosition - "
+    rb"\[(?P<account>[^\[\]]*)\]\[(?P<broker>[^\[\]]*)\]\[(?P<instrument>[^\[\]]*)\], "
+    rb"'(?P<direction>.)', '(?P<hedge>.)', "
+    rb"(?P<volume>-?\d+), (?P<today>-?\d+), (?P<int3>-?\d+), "
+    rb"(?P<margin>-?\d+(?:\.\d+)?), (?P<day>-?\d+(?:\.\d+)?), "
+    rb"(?P<trade>-?\d+(?:\.\d+)?)"
+)
+_LOG_BOOK: dict[tuple, tuple] = {}
+_LOG_STAMP: tuple | None = None
+_LOG_PATHS: list[Path] = []
+_LOG_SCAN = 0.0
+
+
+def _monitor_logs() -> list[Path]:
+    """Every RHMonitor log, oldest first. Scanned at most every few seconds.
+
+    A new day starts a short file. That file only repeats the contracts that
+    just changed, so the newest file alone drops the rest of the open prices
+    and 逐笔浮盈 collapses toward 逐日浮盈.
+    """
+    global _LOG_PATHS, _LOG_SCAN
+    now = time.perf_counter()
+    if _LOG_PATHS and now - _LOG_SCAN < 5 and all(path.is_file() for path in _LOG_PATHS):
+        return _LOG_PATHS
+    _LOG_SCAN = now
+    folder = find_client()
+    if folder is None:
+        _LOG_PATHS = []
+        return []
+    logs = [
+        path
+        for path in (folder / "log_files").rglob("RHMonitor_*.log")
+        if path.is_file() and path.stat().st_size > 0
+    ]
+    logs.sort(key=lambda path: path.stat().st_mtime)
+    _LOG_PATHS = logs
+    return logs
+
+
+def _logged_opens() -> dict[tuple, tuple]:
+    """Latest callback open prices, keyed by account, contract, side, hedge.
+
+    The line is `[account][broker][instrument], direction, hedge, volume,
+    today, int3, margin, priceByvol, price`. priceByvol is 逐日开仓均价 and
+    price is 逐笔开仓均价. A position struct left in memory often keeps the
+    first price and replaces the second with it, so 逐笔浮盈 collapses toward
+    逐日浮盈 and the footer runs high. Later files override earlier ones.
+    """
+    global _LOG_BOOK, _LOG_STAMP
+    paths = _monitor_logs()
+    if not paths:
+        return _LOG_BOOK
+    try:
+        stamp = tuple((str(path), path.stat().st_mtime_ns) for path in paths)
+    except OSError:
+        return _LOG_BOOK
+    if stamp == _LOG_STAMP:
+        return _LOG_BOOK
+    book: dict[tuple, tuple] = {}
+    hedges: dict[tuple, set] = {}
+    for path in paths:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        for match in _POS_CB.finditer(data):
+            account = match.group("account").decode("ascii", "ignore")
+            inst = match.group("instrument").decode("ascii", "ignore")
+            side = SIDE.get(chr(match.group("direction")[0]), "")
+            hedge = HEDGE.get(chr(match.group("hedge")[0]), "")
+            volume = int(match.group("volume"))
+            day = float(match.group("day"))
+            trade = float(match.group("trade"))
+            if not account or not inst or not side or not hedge or volume <= 0:
+                continue
+            if not (0 < day < 1e7 and 0 < trade < 1e7):
+                continue
+            book[(account, inst, side, hedge)] = (day, trade, volume)
+            hedges.setdefault((account, inst, side), set()).add(hedge)
+    if not book:
+        return _LOG_BOOK
+    for (account, inst, side), used in hedges.items():
+        if len(used) == 1:
+            book[(account, inst, side, "")] = book[(account, inst, side, next(iter(used)))]
+    _LOG_BOOK = book
+    _LOG_STAMP = stamp
+    return book
+
+
+def _use_logged_opens(pos: dict) -> None:
+    """Prefer the callback's two open prices when the position size still matches."""
+    book = _logged_opens()
+    if not book:
+        return
+    key = (pos.get("account") or "", pos.get("instrument") or "", pos.get("side") or "", pos.get("hedge") or "")
+    row = book.get(key)
+    if row is None:
+        row = book.get((key[0], key[1], key[2], ""))
+    if row is None or row[2] != pos.get("volume"):
+        return
+    day, trade = row[0], row[1]
+    pos["day_avg"] = day
+    pos["avg_price"] = day
+    pos["trade_avg"] = trade
+    pos["_inline_avg"] = True
+
+
 def reprice(pos: dict) -> None:
     """Fill 最新价, 持仓市值 and the two floating profits.
 
@@ -617,7 +1061,10 @@ def reprice(pos: dict) -> None:
     and 逐笔浮盈 use 最新价, and that quote runs a few ticks away from the
     cell. A quote far from the cell is a reused address, so it is ignored.
     """
+    _use_logged_opens(pos)
     mult = pos.get("mult") or multiplier(pos["instrument"])
+    if mult:
+        pos["mult"] = mult
     vol = pos.get("volume") or 0
     cell = pos.get("_cell_mv") or 0.0
     quoted = pos.get("quote_last") or 0.0
@@ -637,17 +1084,19 @@ def reprice(pos: dict) -> None:
     pnl_price = last
     if quoted and 0 < quoted < 1e7 and (not last or abs(quoted - last) <= last * 0.02):
         pnl_price = quoted
-    if not cell and pnl_price and mult and vol:
+    day = pos.get("day_avg") or 0.0
+    trade = pos.get("trade_avg") or 0.0
+    # A 昨仓 with no quote and no grid price still has 昨结算 in 逐日开仓均价.
+    # Ronghang's footer keeps that contract; leaving the profit blank drops it.
+    if not pnl_price and not pos.get("today") and day:
+        pnl_price = day
+    if not cell and (last or quoted) and pnl_price and mult and vol:
         pos["market_value"] = pnl_price * mult * vol
     if 0 < pnl_price < 1e7:
         pos["last_price"] = pnl_price
-    day = pos.get("day_avg") or 0.0
-    trade = pos.get("trade_avg") or 0.0
     if not (pnl_price and mult and vol and (day or trade)):
-        if not day:
-            pos["day_pnl"] = None
-        if not trade:
-            pos["trade_pnl"] = None
+        # Keep a profit already computed for this row. Blanking it drops the
+        # contract from the footer on the next tick.
         return
     sign = 1 if pos["side"] == "买" else -1
     # 持仓成本 follows 逐笔开仓均价. Both floating profits follow 最新价.
@@ -655,8 +1104,10 @@ def reprice(pos: dict) -> None:
         pos["cost"] = trade * mult * vol
     elif day:
         pos["cost"] = day * mult * vol
-    pos["day_pnl"] = (pnl_price - day) * sign * mult * vol if day else None
-    pos["trade_pnl"] = (pnl_price - trade) * sign * mult * vol if trade else None
+    if day:
+        pos["day_pnl"] = (pnl_price - day) * sign * mult * vol
+    if trade:
+        pos["trade_pnl"] = (pnl_price - trade) * sign * mult * vol
 
 
 # Investor position detail, offsets from the contract id. Exchange id sits at 0x98.
@@ -1174,29 +1625,41 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             pos["quote_last"] = chosen_quote["last"]
             pos["pre_settle"] = chosen_quote["pre_settle"]
             pos["_quote"] = chosen_quote["_addr"]
+        if not pos.get("_inline_avg") and not pos.get("_vol_cell"):
+            # This row is the callback itself. Its last_price field is 逐笔开仓均价.
+            held_day = pos.get("avg_price") or 0.0
+            held_trade = pos.get("last_price") or 0.0
+            if held_day and held_trade:
+                _apply_open_prices(
+                    pos,
+                    {"avg_price": held_day, "last_price": held_trade, "today": pos.get("today"), "today_known": pos.get("today_known")},
+                    replace_hedge=False,
+                )
         if detail is not None:
             pos["today"] = detail["today"]
             pos["today_known"] = True
-            pos["avg_price"] = detail["day_avg"]
-            pos["day_avg"] = detail["day_avg"]
-            pos["trade_avg"] = detail["trade_avg"]
+            # The callback's two averages are what 当前持仓 adds up. The detail
+            # copy's 逐笔均价 is a different number and pulls the total off Ronghang.
+            if not pos.get("_inline_avg"):
+                pos["avg_price"] = detail["day_avg"]
+                pos["day_avg"] = detail["day_avg"]
+                pos["trade_avg"] = detail["trade_avg"]
             pos["cost"] = detail["cost"]
             if detail.get("mult"):
                 pos["mult"] = detail["mult"]
             if not detail.get("_frozen") and pos.get("market_value"):
-                # Averages come from this record. Profit and 持仓市值 are
-                # recomputed from the quote so a stale copy cannot shrink them.
+                # 今仓 and the multiplier come from this record. Floating profit
+                # follows the callback averages and the live quote.
                 pos["_detail"] = detail["_addr"]
             elif not pos.get("last_price"):
                 pos["last_price"] = round(detail["last"], 4)
         else:
             covered = _from_fills(pos, fills)
-            if covered:
+            if covered and not pos.get("_inline_avg"):
                 pos.update(covered)
             if not pos.get("day_avg"):
                 avg = pos.get("avg_price") or 0.0
                 pos["day_avg"] = avg or None
-                # The inline record has one open price. 逐笔 uses that price too.
                 pos["trade_avg"] = pos.get("trade_avg") or avg or None
         reprice(pos)
     positions.sort(key=lambda row: (-row["margin"], row["account"], row["instrument"]))
@@ -1275,6 +1738,8 @@ def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
     for pos in positions:
         vol_ptr = pos.get("_vol_cell") or 0
         if not vol_ptr and not pos.get("_detail"):
+            # No grid cell and no detail. The snapshot price is the only one.
+            reprice(pos)
             continue
         watched += 1
         cell_value = 0.0

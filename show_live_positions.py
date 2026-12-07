@@ -14,9 +14,8 @@ import re
 from collections import OrderedDict
 from pathlib import Path
 
-CLIENT = Path(
-    r"D:\微信\documents\xwechat_files\shencong3036_2378\msg\file\2026-12\RX风控端绿色包\风控端"
-)
+import live_positions as lp
+
 OUT = Path(__file__).with_name("holdings_live.csv")
 
 DIRECTION = {"0": "买", "1": "卖"}
@@ -60,7 +59,10 @@ def snapshot(log_path: Path) -> list[dict]:
 
 
 def main() -> None:
-    log_path = newest_monitor_log(CLIENT)
+    client = lp.find_client()
+    if client is None:
+        raise SystemExit("找不到融航风控端目录。请先打开 win_desk.py，在设置里选择安装目录。")
+    log_path = newest_monitor_log(client)
     rows = snapshot(log_path)
     as_of = max(row["ts"] for row in rows) if rows else ""
     with OUT.open("w", newline="", encoding="utf-8-sig") as handle:

@@ -29,14 +29,14 @@ PAGE_READWRITE = 0x04
 PAGE_GUARD = 0x100
 ACCT = re.compile(rb"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,11})\x00")
 ACCT_ID = re.compile(rb"^[A-Za-z][A-Za-z0-9]{1,11}$")
-INST = re.compile(rb"^[A-Za-z]{1,3}\d{3,4}$")
+INST = re.compile(rb"^[A-Za-z]{1,3}\d{3,4}(?:[CP]\d{1,6}|-[CP]-\d{1,6})?$")
 SIDE = {"0": "买", "1": "卖"}
 HEDGE = {"1": "投机", "2": "套利", "3": "套保"}
 # 当前持仓 is a std::map keyed by "合约+账号+方向". Its row object points at
 # grid cells: volume int at cell +0x5c, margin and price*multiplier at +0xa8.
 CELL_VT = 0x00735478
 VKEY = re.compile(
-    rb"(?<![A-Za-z0-9+])([A-Za-z]{1,3}\d{3,4})\+([A-Za-z][A-Za-z0-9]{1,11})\+([01])\x00"
+    rb"(?<![A-Za-z0-9+])([A-Za-z]{1,3}\d{3,4}(?:[CP]\d{1,6}|-[CP]-\d{1,6})?)\+([A-Za-z][A-Za-z0-9]{1,11})\+([01])\x00"
 )
 # Contract multiplier, so 最新价 = 持仓市值 / 持仓 / 乘数. Case matches the feed.
 MULTIPLIER = {
@@ -202,9 +202,10 @@ def save_client(path: Path | str) -> Path:
         )
     except OSError:
         pass
-    global _RESOLVED, _MULT_BY_INST
+    global _RESOLVED, _MULT_BY_INST, _TICK_BY_INST
     _RESOLVED = folder
     _MULT_BY_INST = None
+    _TICK_BY_INST = None
     return folder
 
 
@@ -736,6 +737,14 @@ def cell_value(image: Image, ptr: int) -> tuple[int, float] | None:
     return struct.unpack_from("<i", blob, 0x5C)[0], struct.unpack_from("<d", blob, 0xA8)[0]
 
 
+_OPTION = re.compile(r"^[A-Za-z]{1,3}\d{3,4}(?:[CP]\d+|-[CP]-\d+)$")
+
+
+def _is_option(instrument: str) -> bool:
+    """True for a call or put such as SF701C6000. A plain future does not match."""
+    return bool(_OPTION.match(instrument or ""))
+
+
 def product_of(instrument: str) -> str:
     end = 0
     while end < len(instrument) and instrument[end].isalpha():
@@ -744,32 +753,107 @@ def product_of(instrument: str) -> str:
 
 
 _MULT_BY_INST: dict[str, float] | None = None
+_TICK_BY_INST: dict[str, float] | None = None
+
+
+def _load_contracts() -> None:
+    """Multiplier and minimum price step from the client instrument master."""
+    global _MULT_BY_INST, _TICK_BY_INST
+    if _MULT_BY_INST is not None and _TICK_BY_INST is not None:
+        return
+    mults: dict[str, float] = {}
+    ticks: dict[str, float] = {}
+    path = config_path()
+    if path is not None:
+        try:
+            import sqlite3
+
+            con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+            for name, mult, tick in con.execute("select InstrumentName, volumemul, PriceTick from Instrument"):
+                if isinstance(name, bytes):
+                    name = name.decode("gbk", "replace")
+                if not name:
+                    continue
+                if mult:
+                    mults[str(name)] = float(mult)
+                if tick:
+                    ticks[str(name)] = float(tick)
+            con.close()
+        except (OSError, sqlite3.Error):
+            mults, ticks = {}, {}
+    _MULT_BY_INST = mults
+    _TICK_BY_INST = ticks
 
 
 def multiplier(instrument: str) -> float | None:
     """Contract multiplier. The client master wins; the table above fills gaps."""
-    global _MULT_BY_INST
-    if _MULT_BY_INST is None:
-        found: dict[str, float] = {}
-        path = config_path()
-        if path is not None:
-            try:
-                import sqlite3
-
-                con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-                for name, mult in con.execute("select InstrumentName, volumemul from Instrument"):
-                    if isinstance(name, bytes):
-                        name = name.decode("gbk", "replace")
-                    if name and mult:
-                        found[str(name)] = float(mult)
-                con.close()
-            except (OSError, sqlite3.Error):
-                found = {}
-        _MULT_BY_INST = found
-    looked = _MULT_BY_INST.get(instrument)
+    _load_contracts()
+    looked = (_MULT_BY_INST or {}).get(instrument)
     if looked:
         return looked
     return MULTIPLIER.get(product_of(instrument))
+
+
+def price_tick(instrument: str) -> float:
+    """Minimum price step. 0 when the master has no row for this contract."""
+    _load_contracts()
+    return (_TICK_BY_INST or {}).get(instrument) or 0.0
+
+
+def _on_tick(price: float, tick: float) -> bool:
+    """True when price lands on the contract's minimum step. 最新价 always does."""
+    if not tick or tick <= 0 or not price:
+        return False
+    stepped = round(price / tick) * tick
+    return abs(price - stepped) <= max(tick * 1e-4, 1e-6)
+
+
+def _near_cell(price: float, cell: float) -> bool:
+    if not price or not (0 < price < 1e7):
+        return False
+    if not cell:
+        return True
+    return abs(price - cell) <= cell * 0.02
+
+
+def _mark_price(cell: float, quote: float, detail: float, tick: float) -> float:
+    """The 最新价 Ronghang multiplies into 逐日浮盈 and 逐笔浮盈.
+
+    That price sits on the contract tick, a few steps from the 持仓市值 cell.
+    A quote off the tick is a reused block: it moves both profit totals by
+    the same amount and must not beat a real tick.
+    """
+    if _near_cell(quote, cell) and _on_tick(quote, tick):
+        return quote
+    if _near_cell(detail, cell) and _on_tick(detail, tick):
+        if not cell or not tick or abs(detail - cell) >= tick * 0.5:
+            return detail
+    if quote and _near_cell(quote, cell):
+        return quote
+    if _near_cell(detail, cell) and _on_tick(detail, tick):
+        return detail
+    return cell
+
+
+def _cents(value: float) -> float:
+    """Round half away from zero to a fen, which is how the footer adds a column."""
+    sign = 1.0 if value >= 0 else -1.0
+    return sign * (int(abs(value) * 100 + 0.5) / 100.0)
+
+
+def _pnl(price: float, avg: float, sign: int, mult: float, vol: float, tick: float) -> float:
+    """Floating profit. Fills trade on the tick, so the result is a multiple of tick × multiplier.
+
+    The monitor log keeps six decimals of the open average. On a bond future that
+    cuts a fen or two off an otherwise whole number.
+    """
+    raw = (price - avg) * sign * mult * vol
+    quantum = (tick or 0.0) * mult
+    if quantum > 0:
+        snapped = round(raw / quantum) * quantum
+        if abs(raw - snapped) <= max(quantum * 0.2, 0.05):
+            return _cents(snapped)
+    return _cents(raw)
 
 
 _QUOTE_CLOCK = re.compile(rb"^[0-2][0-9]:[0-5][0-9]:[0-5][0-9]$")
@@ -813,6 +897,38 @@ def parse_quote(data: bytes, at: int) -> dict | None:
         "volume": traded,
         "clock": clock.decode(),
     }
+
+
+def _keep_quote(quotes: dict, quote: dict) -> None:
+    """Keep the newest on-tick copies. One address goes stale within a second."""
+    aligned = _on_tick(quote["last"], price_tick(quote["instrument"]))
+    rank = (1 if aligned else 0, _quote_rank(quote["clock"]), quote["volume"])
+    bucket = quotes.setdefault(quote["instrument"], [])
+    bucket.append((rank, quote))
+    bucket.sort(key=lambda item: item[0], reverse=True)
+    del bucket[8:]
+
+
+def _freshest_quote(handle, pos: dict) -> dict | None:
+    """The quote copy whose clock is newest and whose last is on the tick."""
+    addrs = list(pos.get("_quote_addrs") or [])
+    single = pos.get("_quote") or 0
+    if single and single not in addrs:
+        addrs.insert(0, single)
+    inst = pos.get("instrument") or ""
+    tick = price_tick(inst)
+    best = None
+    best_rank = None
+    for addr in addrs:
+        quote = _read_quote(handle, addr)
+        if quote is None or quote["instrument"] != inst:
+            continue
+        rank = (1 if _on_tick(quote["last"], tick) else 0, _quote_rank(quote["clock"]), quote["volume"])
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            quote["_addr"] = addr
+            best = quote
+    return best
 
 
 def _quote_rank(clock: str) -> int:
@@ -950,11 +1066,12 @@ _POS_CB = re.compile(
     rb"OnR(?:tn|spQry)InvestorPosition - "
     rb"\[(?P<account>[^\[\]]*)\]\[(?P<broker>[^\[\]]*)\]\[(?P<instrument>[^\[\]]*)\], "
     rb"'(?P<direction>.)', '(?P<hedge>.)', "
-    rb"(?P<volume>-?\d+), (?P<today>-?\d+), (?P<int3>-?\d+), "
+    rb"(?P<volume>-?\d+), (?P<today>-?\d+), (?P<frozen>-?\d+), "
     rb"(?P<margin>-?\d+(?:\.\d+)?), (?P<day>-?\d+(?:\.\d+)?), "
     rb"(?P<trade>-?\d+(?:\.\d+)?)"
 )
 _LOG_BOOK: dict[tuple, tuple] = {}
+_LOG_CLOSED: set[tuple] = set()
 _LOG_STAMP: tuple | None = None
 _LOG_PATHS: list[Path] = []
 _LOG_SCAN = 0.0
@@ -990,12 +1107,13 @@ def _logged_opens() -> dict[tuple, tuple]:
     """Latest callback open prices, keyed by account, contract, side, hedge.
 
     The line is `[account][broker][instrument], direction, hedge, volume,
-    today, int3, margin, priceByvol, price`. priceByvol is 逐日开仓均价 and
-    price is 逐笔开仓均价. A position struct left in memory often keeps the
-    first price and replaces the second with it, so 逐笔浮盈 collapses toward
-    逐日浮盈 and the footer runs high. Later files override earlier ones.
+    today, frozen, margin, 逐日开仓均价, 逐笔开仓均价`. `today` is 今仓 and
+    `frozen` is 冻结持仓. A position
+    struct left in memory often keeps the first price and replaces the second
+    with it, so 逐笔浮盈 collapses toward 逐日浮盈 and the footer runs high.
+    Later files override earlier ones.
     """
-    global _LOG_BOOK, _LOG_STAMP
+    global _LOG_BOOK, _LOG_CLOSED, _LOG_STAMP
     paths = _monitor_logs()
     if not paths:
         return _LOG_BOOK
@@ -1006,6 +1124,7 @@ def _logged_opens() -> dict[tuple, tuple]:
     if stamp == _LOG_STAMP:
         return _LOG_BOOK
     book: dict[tuple, tuple] = {}
+    closed: set[tuple] = set()
     hedges: dict[tuple, set] = {}
     for path in paths:
         try:
@@ -1020,20 +1139,56 @@ def _logged_opens() -> dict[tuple, tuple]:
             volume = int(match.group("volume"))
             day = float(match.group("day"))
             trade = float(match.group("trade"))
-            if not account or not inst or not side or not hedge or volume <= 0:
+            if not account or not inst or not side or not hedge:
+                continue
+            key = (account, inst, side, hedge)
+            # A close prints volume 0 and zero prices. That line has to drop
+            # the contract. Skipping it left the old size in the book, and the
+            # leftover struct still became a 当前持仓 row after VirPosDlg
+            # removed the map record. rx084 pp2705 closed at 10:35 this way.
+            if volume <= 0:
+                book.pop(key, None)
+                closed.add(key)
+                used = hedges.get((account, inst, side))
+                if used is not None:
+                    used.discard(hedge)
                 continue
             if not (0 < day < 1e7 and 0 < trade < 1e7):
                 continue
-            book[(account, inst, side, hedge)] = (day, trade, volume)
+            today = int(match.group("today"))
+            frozen = int(match.group("frozen"))
+            book[key] = (day, trade, volume, today, frozen)
+            closed.discard(key)
             hedges.setdefault((account, inst, side), set()).add(hedge)
     if not book:
         return _LOG_BOOK
     for (account, inst, side), used in hedges.items():
         if len(used) == 1:
-            book[(account, inst, side, "")] = book[(account, inst, side, next(iter(used)))]
+            row = book.get((account, inst, side, next(iter(used))))
+            if row is not None:
+                book[(account, inst, side, "")] = row
     _LOG_BOOK = book
+    _LOG_CLOSED = closed
     _LOG_STAMP = stamp
     return book
+
+
+def _position_closed(pos: dict) -> bool:
+    """True when the latest callback flattened this contract.
+
+    Ronghang drops it from 当前持仓. The old struct can still sit in memory
+    with the previous size, which is the extra product on the desk.
+    """
+    _logged_opens()
+    account = pos.get("account") or ""
+    inst = pos.get("instrument") or ""
+    side = pos.get("side") or ""
+    hedge = pos.get("hedge") or ""
+    if (account, inst, side, hedge) in _LOG_CLOSED:
+        return True
+    open_side = [key for key in _LOG_BOOK if key[0] == account and key[1] == inst and key[2] == side and key[3]]
+    closed_side = [key for key in _LOG_CLOSED if key[0] == account and key[1] == inst and key[2] == side and key[3]]
+    return bool(closed_side) and not open_side
 
 
 def _use_logged_opens(pos: dict) -> None:
@@ -1047,7 +1202,32 @@ def _use_logged_opens(pos: dict) -> None:
         row = book.get((key[0], key[1], key[2], ""))
     if row is None or row[2] != pos.get("volume"):
         return
-    day, trade = row[0], row[1]
+    day, trade, logged_today, frozen = row[0], row[1], row[3], row[4]
+    # 今仓 is this count. A virtual row leaves it unknown, so 今仓 and 昨仓
+    # both stay blank while 持仓量 is filled. 昨仓 is 持仓量 minus 今仓.
+    if 0 <= logged_today <= pos["volume"]:
+        pos["today"] = logged_today
+        pos["today_known"] = True
+    # The third integer on the callback is 冻结持仓. The grid cell does not
+    # carry it, so a row stayed at 0 while Ronghang showed the frozen lots.
+    if 0 <= frozen:
+        pos["frozen_vol"] = frozen
+    # The log prints six decimals. The callback double is exact while it still
+    # holds both prices. A collapsed copy repeats 逐日 in the 逐笔 slot, and
+    # that copy must not replace the log. TF2703's 0.02 comes from this cut.
+    if "_mem_day" not in pos:
+        pos["_mem_day"] = pos.get("day_avg") or 0.0
+        pos["_mem_trade"] = pos.get("trade_avg") or 0.0
+    mem_day = pos.get("_mem_day") or 0.0
+    mem_trade = pos.get("_mem_trade") or 0.0
+    if (
+        mem_day
+        and mem_trade
+        and abs(mem_day - mem_trade) > 1e-8
+        and abs(mem_day - day) < 5e-4
+        and abs(mem_trade - trade) < 5e-4
+    ):
+        day, trade = mem_day, mem_trade
     pos["day_avg"] = day
     pos["avg_price"] = day
     pos["trade_avg"] = trade
@@ -1058,8 +1238,8 @@ def reprice(pos: dict) -> None:
     """Fill 最新价, 持仓市值 and the two floating profits.
 
     持仓市值 is the grid cell, which is the number Ronghang adds up. 逐日浮盈
-    and 逐笔浮盈 use 最新价, and that quote runs a few ticks away from the
-    cell. A quote far from the cell is a reused address, so it is ignored.
+    and 逐笔浮盈 use 最新价. That price is on the contract tick and a few
+    steps from the cell. A quote off the tick is a reused address.
     """
     _use_logged_opens(pos)
     mult = pos.get("mult") or multiplier(pos["instrument"])
@@ -1068,6 +1248,7 @@ def reprice(pos: dict) -> None:
     vol = pos.get("volume") or 0
     cell = pos.get("_cell_mv") or 0.0
     quoted = pos.get("quote_last") or 0.0
+    detail_px = pos.get("_detail_px") or 0.0
     value = pos.get("market_value") or 0.0
     last = 0.0
     if cell and mult and vol:
@@ -1079,13 +1260,30 @@ def reprice(pos: dict) -> None:
         price = (value / vol) / mult
         if 0 < price < 1e7:
             last = price
-    # 最新价 within 2% of the cell is the live tick. Anything further belongs
-    # to a different contract that reused the quote's memory.
-    pnl_price = last
-    if quoted and 0 < quoted < 1e7 and (not last or abs(quoted - last) <= last * 0.02):
-        pnl_price = quoted
+    tick = price_tick(pos["instrument"])
     day = pos.get("day_avg") or 0.0
     trade = pos.get("trade_avg") or 0.0
+    pre = pos.get("pre_settle") or 0.0
+    today = pos.get("today") if pos.get("today_known") else None
+    # An option callback often repeats the premium in both price slots, so
+    # 逐日浮盈 would copy 逐笔浮盈. Rebuild 逐日 from 昨结算 for that case.
+    # A future keeps the callback average even when the two prices match:
+    # eg2701 on rx338 is 5314.25 in both slots against a settle of 5313, and
+    # Ronghang's footer uses 5314.25. Rebuilding it added 37.50.
+    if (
+        _is_option(pos["instrument"])
+        and today is not None
+        and vol
+        and today < vol
+        and day
+        and trade
+        and pre
+        and abs(day - trade) <= 1e-4
+        and _on_tick(pre, tick)
+    ):
+        day = (today * trade + (vol - today) * pre) / vol
+        pos["day_avg"] = day
+    pnl_price = _mark_price(last, quoted, detail_px, tick)
     # A 昨仓 with no quote and no grid price still has 昨结算 in 逐日开仓均价.
     # Ronghang's footer keeps that contract; leaving the profit blank drops it.
     if not pnl_price and not pos.get("today") and day:
@@ -1105,9 +1303,16 @@ def reprice(pos: dict) -> None:
     elif day:
         pos["cost"] = day * mult * vol
     if day:
-        pos["day_pnl"] = (pnl_price - day) * sign * mult * vol
+        # Ronghang leaves 逐日浮盈 at 0 on an option, including one opened
+        # today. The premium move is only in 逐笔浮盈. Counting overnight
+        # options made rx107's footer 600 high. AP705C7000 on rx317 was
+        # opened today and still shows 0 there, which left our footer 90 low.
+        if _is_option(pos["instrument"]):
+            pos["day_pnl"] = 0.0
+        else:
+            pos["day_pnl"] = _pnl(pnl_price, day, sign, mult, vol, tick)
     if trade:
-        pos["trade_pnl"] = (pnl_price - trade) * sign * mult * vol
+        pos["trade_pnl"] = _pnl(pnl_price, trade, sign, mult, vol, tick)
 
 
 # Investor position detail, offsets from the contract id. Exchange id sits at 0x98.
@@ -1346,14 +1551,7 @@ def deal_book(handle, pump=None, live_accounts: list | None = None) -> tuple[lis
                 prev_local = local_orders.get(order_ident)
                 if prev_local is None or order["_addr"] > prev_local["_addr"]:
                     local_orders[order_ident] = order
-    _order_averages(orders, trades)
-    trade_rows = list(trades.values())
-    trade_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
-    order_rows = list(orders.values())
-    order_rows.sort(key=lambda row: (row["account"], row["instrument"], row["when"], row["order_id"]))
-    local_rows = list(local_orders.values())
-    local_rows.sort(key=lambda row: (row["account"], row["order_id"]))
-    return trade_rows, order_rows, local_rows
+    return pack_deals(trades, orders, local_orders)
 
 
 def _order_averages(orders: dict, trades: dict) -> None:
@@ -1371,7 +1569,18 @@ def _order_averages(orders: dict, trades: dict) -> None:
         order["avg_price"] = (got[0] / got[1]) if got and got[1] else None
 
 
-def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list | None = None) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict], list[dict]]:
+def pack_deals(trades: dict, orders: dict, local_orders: dict) -> tuple[list[dict], list[dict], list[dict]]:
+    _order_averages(orders, trades)
+    trade_rows = list(trades.values())
+    trade_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
+    order_rows = list(orders.values())
+    order_rows.sort(key=lambda row: (row["account"], row["instrument"], row["when"], row["order_id"]))
+    local_rows = list(local_orders.values())
+    local_rows.sort(key=lambda row: (row["account"], row["order_id"]))
+    return trade_rows, order_rows, local_rows
+
+
+def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list | None = None, on_deals=None) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict], list[dict]]:
     blobs: list[tuple[int, bytes]] = []
     names: dict[int, str] = {}
     vkeys: dict[int, tuple[str, str, str]] = {}
@@ -1398,7 +1607,7 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
     held: dict[tuple, tuple[int, dict]] = {}
     virtual: dict[tuple, tuple[tuple, dict]] = {}
     fills: dict[tuple, dict] = {}
-    quotes: dict[str, tuple] = {}
+    quotes: dict[str, list] = {}
     trades: dict[tuple, dict] = {}
     orders: dict[tuple, dict] = {}
     local_orders: dict[tuple, dict] = {}
@@ -1459,10 +1668,7 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             quote = parse_quote(data, at - 199)
             if quote is not None:
                 quote["_addr"] = base + at - 199
-                rank = (_quote_rank(quote["clock"]), quote["volume"])
-                prev_quote = quotes.get(quote["instrument"])
-                if prev_quote is None or rank >= prev_quote[0]:
-                    quotes[quote["instrument"]] = (rank, quote)
+                _keep_quote(quotes, quote)
             trade = parse_trade(data, at)
             if trade is not None:
                 trade["_addr"] = base + at
@@ -1490,6 +1696,11 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
     if pump is not None and rows:
         pump(rows)
         next_pump = time.perf_counter() + 0.05
+    # 成交明细 is already in this image. Publish it before the 持仓明细 walk,
+    # which is most of the scan and used to hold these rows back.
+    trade_rows, order_rows, local_rows = pack_deals(trades, orders, local_orders)
+    if on_deals is not None:
+        on_deals(trade_rows, order_rows, local_rows)
     details: dict[tuple, dict] = {}
     if with_details:
         for base, data in blobs:
@@ -1569,7 +1780,7 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
         for old in same or ():
             chosen.pop((*ident, old["hedge"]), None)
         chosen[(*ident, pos["hedge"])] = pos
-    positions = list(chosen.values())
+    positions = [pos for pos in chosen.values() if not _position_closed(pos)]
     grouped: dict[tuple, list[dict]] = {}
     for detail in details.values():
         if not detail.get("_account"):
@@ -1598,15 +1809,40 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             pool = active or movers
             cell = _read_cell(handle, pos.get("_val_cell") or 0)
             target = cell[1] if cell is not None and cell[1] > 0 else (pos.get("market_value") or 0.0)
-            for item in pool:
+            seen: set[int] = set()
+            watch: list[dict] = []
+            for item in active + movers:
+                if item["_addr"] in seen:
+                    continue
+                seen.add(item["_addr"])
+                watch.append(item)
+            for item in watch:
                 raw = read(handle, item["_addr"] + 0x68, 8)
                 if len(raw) == 8:
                     value = struct.unpack("<d", raw)[0]
                     if value == value and 0 < value < 1e12:
                         item["market_value"] = value
+                        unit = item.get("unit") or 0.0
+                        if unit:
+                            item["last"] = value / unit
                 pair = _pnl_pair(handle, item["_addr"])
                 if pair is not None:
                     item["day_pnl"], item["trade_pnl"] = pair
+            tick = price_tick(pos["instrument"])
+            cell_px = (target / pos["volume"]) / mult if target and mult and pos.get("volume") else 0.0
+            # The moving row's price is 最新价. The copy that matches 持仓市值
+            # is the cell itself, a few ticks behind, so it is not the mark.
+            away = [
+                item
+                for item in movers
+                if _on_tick(item.get("last") or 0.0, tick)
+                and _near_cell(item.get("last") or 0.0, cell_px)
+                and (not cell_px or not tick or abs(item["last"] - cell_px) >= tick * 0.5)
+            ]
+            if away:
+                mark = min(away, key=lambda item: (abs(item["last"] - cell_px) if cell_px else 0, -item["_addr"]))
+                pos["_detail_px"] = mark["last"]
+                pos["_pnl_src"] = mark["_addr"]
             if pool:
                 detail = min(
                     pool,
@@ -1618,13 +1854,16 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             elif priced:
                 detail = priced[0]
                 detail["_frozen"] = True
-        quote = quotes.get(pos["instrument"])
-        if quote is not None:
-            chosen_quote = quote[1]
+        bucket = quotes.get(pos["instrument"])
+        if bucket:
+            chosen_quote = bucket[0][1]
             pos["market_oi"] = chosen_quote["oi"]
             pos["quote_last"] = chosen_quote["last"]
             pos["pre_settle"] = chosen_quote["pre_settle"]
             pos["_quote"] = chosen_quote["_addr"]
+            # Several copies stay in memory. The live one moves to a different
+            # address, so a later tick has to see more than the first hit.
+            pos["_quote_addrs"] = [item[1]["_addr"] for item in bucket]
         if not pos.get("_inline_avg") and not pos.get("_vol_cell"):
             # This row is the callback itself. Its last_price field is 逐笔开仓均价.
             held_day = pos.get("avg_price") or 0.0
@@ -1665,13 +1904,7 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
     positions.sort(key=lambda row: (-row["margin"], row["account"], row["instrument"]))
     fill_rows = list(fills.values())
     fill_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
-    trade_rows = list(trades.values())
-    trade_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
-    _order_averages(orders, trades)
-    order_rows = list(orders.values())
-    order_rows.sort(key=lambda row: (row["account"], row["instrument"], row["when"], row["order_id"]))
-    local_rows = list(local_orders.values())
-    local_rows.sort(key=lambda row: (row["account"], row["order_id"]))
+    trade_rows, order_rows, local_rows = pack_deals(trades, orders, local_orders)
     return rows, positions, fill_rows, trade_rows, order_rows, local_rows
 
 
@@ -1754,14 +1987,23 @@ def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
             pos["margin"] = mar[1]
             if val is not None and val[1] > 0:
                 cell_value = val[1]
-        quote = _read_quote(handle, pos.get("_quote") or 0)
-        if quote is not None and quote["instrument"] == pos["instrument"]:
+        quote = _freshest_quote(handle, pos)
+        if quote is not None:
             pos["market_oi"] = quote["oi"]
-            pos["quote_last"] = quote["last"]
             pos["pre_settle"] = quote["pre_settle"]
-        elif quote is not None:
-            # The quote block was freed and now holds a different contract.
-            pos["quote_last"] = 0.0
+            pos["quote_last"] = quote["last"]
+            pos["_quote"] = quote["_addr"]
+        src = pos.get("_pnl_src") or 0
+        if src:
+            raw = read(handle, src + 0x68, 8)
+            if len(raw) == 8:
+                value = struct.unpack("<d", raw)[0]
+                mult = pos.get("mult") or multiplier(pos["instrument"])
+                vol = pos.get("volume") or 0
+                if value == value and mult and vol and 0 < value < 1e12:
+                    px = value / (mult * vol)
+                    if 0 < px < 1e7:
+                        pos["_detail_px"] = px
         stored = _read_stored_pnl(handle, pos)
         if stored is not None and not (pos.get("day_avg") or pos.get("trade_avg")):
             pos["day_pnl"], pos["trade_pnl"] = stored[0], stored[1]

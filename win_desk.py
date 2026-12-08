@@ -1823,7 +1823,7 @@ class Desk(tk.Tk):
             values = [row[key] for row in rows if row[key] is not None]
             if not values:
                 return None
-            return sum(values)
+            return round(sum(values), 2)
 
         volume = sum(row["raw"]["volume"] for row in rows)
         margin = sum(row["raw"]["margin"] for row in rows)
@@ -2058,8 +2058,9 @@ class Desk(tk.Tk):
         if elapsed >= 1 or now - self._logged > 5:
             self._logged = now
             logging.info(
-                "paint %s accounts %s positions %s fills %.3fs",
-                len(accounts), len(positions), len(self.fills if fills is None else fills), elapsed,
+                "paint %s accounts %s positions %s fills %s trades %.3fs",
+                len(accounts), len(positions), len(self.fills if fills is None else fills),
+                len(self.trades), elapsed,
             )
         if trades is not None:
             self.trades = trades
@@ -2340,10 +2341,29 @@ def scan_once() -> None:
             lp.retick(handle, accounts, current_positions)
             _emit(accounts, current_positions, time.perf_counter() - started)
 
+        def publish_deals(trades, orders, local_orders, elapsed: float) -> None:
+            counted: dict[str, int] = {}
+            for row in trades:
+                counted[row["account"]] = counted.get(row["account"], 0) + 1
+            logging.info("deals %s trades %s orders %s", len(trades), len(orders), counted)
+            _emit(
+                current_accounts, current_positions, elapsed,
+                None, trades, orders, local_orders,
+            )
+
+        def on_deals(trades, orders, local_orders) -> None:
+            # This book is from the image just read. Skip an empty one so a
+            # scan that started before Ronghang loaded 成交明细 cannot blank
+            # rows a later read already showed.
+            if not current_accounts or not (trades or orders or local_orders):
+                return
+            publish_deals(trades, orders, local_orders, 0.0)
+
         while True:
             started = time.perf_counter()
             accounts, positions, fills, trades, orders, local_orders = lp.snapshot(
                 handle, with_details=need_details, pump=pump, live_accounts=current_accounts,
+                on_deals=on_deals,
             )
             if need_details:
                 kept = lp.remember_prices(positions)
@@ -2362,25 +2382,19 @@ def scan_once() -> None:
             lp.retick(handle, accounts, positions)
             _emit(accounts, positions, time.perf_counter() - started, fills, trades, orders, local_orders)
             deadline = time.perf_counter() + 60
-            # The client loads 成交明细 only when that account is queried. Look
-            # again during the pause so those rows are not stuck behind it.
-            deals_at = time.perf_counter() + 8
+            # Ronghang keeps 成交明细 only for the account it last queried.
+            # Keep rereading that book through the pause. One look used to
+            # leave the grid on 无成交 until the next full scan.
+            deals_at = time.perf_counter()
             moved = False
             while time.perf_counter() < deadline:
                 if time.perf_counter() >= deals_at:
-                    deals_at = deadline
                     started = time.perf_counter()
                     trades, orders, local_orders = lp.deal_book(
                         handle, pump=pump, live_accounts=accounts,
                     )
-                    counted = {}
-                    for row in trades:
-                        counted[row["account"]] = counted.get(row["account"], 0) + 1
-                    logging.info("deals %s trades %s orders %s", len(trades), len(orders), counted)
-                    _emit(
-                        accounts, positions, time.perf_counter() - started,
-                        None, trades, orders, local_orders,
-                    )
+                    publish_deals(trades, orders, local_orders, time.perf_counter() - started)
+                    deals_at = time.perf_counter() + 2
                     continue
                 started = time.perf_counter()
                 if not lp.retick(handle, accounts, positions):

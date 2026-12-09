@@ -1569,7 +1569,185 @@ def _order_averages(orders: dict, trades: dict) -> None:
         order["avg_price"] = (got[0] / got[1]) if got and got[1] else None
 
 
+# 所有报单 is the account Ronghang last queried. That book is not left in the
+# CTP order record the memory scan knows, but every QryOrder response is
+# written to Rohonlog. One query replaces that account's rows.
+_QRY_REQ = re.compile(r"\[(0x[0-9A-Fa-f]+)\]<Req> ReqQryOrder \[([A-Za-z0-9]+)\]")
+_QRY_ROW = re.compile(
+    r"\[(0x[0-9A-Fa-f]+)\]<Rsp> QryOrder \[([A-Za-z0-9]+)\]\[([A-Za-z0-9]+)\]"
+    r"\[orderSysID:(-?\d+)\]\[Status:\s*([0-9a-d])\]\[offset:\s*(\d)\]\[direc:\s*([01])\]"
+    r"\[price:\s*([0-9.]+)\]\[total:\s*(\d+)\]\[origa:\s*(\d+)\]\[traded:\s*(\d+)\]"
+    r"\[([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]\[([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]\[hf:([123])\]"
+)
+_QRY_DONE = re.compile(r"\[(0x[0-9A-Fa-f]+)\]<Rsp> QryOrder finished")
+_QRY_ERR = re.compile(r"\[(0x[0-9A-Fa-f]+)\]<Error> OnRspQryOrder")
+_EXCH_BY_INST: dict[str, str] | None = None
+
+
+def _exchange_of(instrument: str) -> str:
+    global _EXCH_BY_INST
+    if _EXCH_BY_INST is None:
+        found: dict[str, str] = {}
+        path = config_path()
+        if path is not None:
+            try:
+                import sqlite3
+
+                con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+                for name, exch in con.execute("select InstrumentName, ExchangeID from Instrument"):
+                    if isinstance(name, bytes):
+                        name = name.decode("gbk", "replace")
+                    label = FILL_EXCHANGE.get(str(exch or "").encode(), "")
+                    if name and label:
+                        found[str(name)] = label
+                con.close()
+            except (OSError, sqlite3.Error):
+                found = {}
+        _EXCH_BY_INST = found
+    return _EXCH_BY_INST.get(instrument, "")
+
+
+def _order_from_log(match: re.Match) -> dict:
+    (
+        _req, account, instrument, order_id, status, offset, direc, price,
+        remain, original, traded, when, updated, hedge,
+    ) = match.groups()
+    status_b = ord(status)
+    return {
+        "account": account,
+        "instrument": instrument,
+        "side": SIDE.get(direc, "?"),
+        "offset": _TRADE_OFFSET.get(ord(offset), offset),
+        "price": float(price),
+        "hedge": HEDGE.get(hedge, ""),
+        "traded": int(traded),
+        "order_id": order_id,
+        "status": _ORDER_STATUS.get(status_b, _LOCAL_STATUS.get(status_b, status)),
+        "local_status": _LOCAL_STATUS.get(status_b, ""),
+        "listed": True,
+        "local": False,
+        "kind": "强平报单" if offset == "2" else "第三方报单",
+        "remain": int(remain),
+        "original": int(original),
+        "when": when,
+        "updated": updated,
+        "exchange": _exchange_of(instrument),
+        "order_ref": "",
+    }
+
+
+class _OrderLog:
+    """Latest 所有报单 snapshot per account, tailed from today's Rohonlog."""
+
+    def __init__(self) -> None:
+        self.pos: dict[str, int] = {}
+        self.rest: dict[str, bytes] = {}
+        self.batches: dict[str, list[dict]] = {}
+        self.batch_account: dict[str, str] = {}
+        self.by_account: dict[str, list[dict]] = {}
+
+    def _commit(self, req: str) -> None:
+        account = self.batch_account.get(req)
+        rows = self.batches.pop(req, None)
+        if account is None or rows is None:
+            return
+        self.by_account[account] = rows
+
+    def _line(self, line: str) -> None:
+        req = _QRY_REQ.search(line)
+        if req is not None:
+            ident, account = req.group(1), req.group(2)
+            self.batches[ident] = []
+            self.batch_account[ident] = account
+            return
+        row = _QRY_ROW.search(line)
+        if row is not None:
+            ident, account = row.group(1), row.group(2)
+            self.batch_account[ident] = account
+            self.batches.setdefault(ident, []).append(_order_from_log(row))
+            return
+        done = _QRY_DONE.search(line)
+        if done is not None:
+            self._commit(done.group(1))
+            return
+        err = _QRY_ERR.search(line)
+        if err is not None:
+            ident = err.group(1)
+            # 没有报单记录. An empty batch replaces that account's previous rows.
+            self.batches.setdefault(ident, [])
+            self._commit(ident)
+
+    def _read(self, path: Path) -> None:
+        key = str(path)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        offset = self.pos.get(key, 0)
+        if size < offset:
+            offset = 0
+            self.rest[key] = b""
+        try:
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read()
+                self.pos[key] = handle.tell()
+        except OSError:
+            return
+        data = self.rest.get(key, b"") + chunk
+        if data and not data.endswith(b"\n"):
+            cut = data.rfind(b"\n")
+            if cut < 0:
+                self.rest[key] = data
+                return
+            self.rest[key] = data[cut + 1 :]
+            data = data[:cut]
+        else:
+            self.rest[key] = b""
+        if not data:
+            return
+        for line in data.decode("gbk", "replace").splitlines():
+            if "QryOrder" in line or "OnRspQryOrder" in line:
+                self._line(line)
+
+    def poll(self) -> dict[str, list[dict]]:
+        folder = find_client()
+        if folder is None:
+            return self.by_account
+        day = time.strftime("%Y-%m-%d")
+        year, month, _day = day.split("-")
+        directory = folder / "log_files" / f"logfiles-{year}" / month / day
+        try:
+            paths = sorted(directory.glob("Rohonlog_*.log"))
+        except OSError:
+            return self.by_account
+        for path in paths:
+            self._read(path)
+        return self.by_account
+
+
+_ORDER_LOG = _OrderLog()
+
+
+def _blend_logged_orders(orders: dict) -> None:
+    """Replace an account's memory rows with the query that filled 所有报单."""
+    logged = _ORDER_LOG.poll()
+    if not logged:
+        return
+    covered = set(logged)
+    stale = [key for key, row in orders.items() if row["account"] in covered]
+    for key in stale:
+        del orders[key]
+    for rows in logged.values():
+        for row in rows:
+            orders[(
+                row["account"], row["instrument"], row["order_id"],
+                row["order_ref"], row["when"], row["price"],
+            )] = row
+
+
 def pack_deals(trades: dict, orders: dict, local_orders: dict) -> tuple[list[dict], list[dict], list[dict]]:
+    _blend_logged_orders(orders)
     _order_averages(orders, trades)
     trade_rows = list(trades.values())
     trade_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))

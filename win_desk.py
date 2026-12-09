@@ -1,7 +1,6 @@
 """Windows desk laid out like the Ronghang risk client.
 
 操作账户 and 当前持仓 come from the running client's memory.
-行情 and 委托 panes are part of the layout; this reader does not have those records.
 Run as administrator so the process memory can be read.
 """
 
@@ -10,8 +9,10 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import math
 import os
 import queue
+import re
 import sqlite3
 import subprocess
 import sys
@@ -138,6 +139,184 @@ def risk_tone(value: float) -> str:
     if value >= 0.2:
         return GOLD
     return INK
+
+
+# Same names the settlement risk report uses for 品种.
+PROD_NAMES = {
+    "C": "玉米", "CS": "淀粉", "WH": "强麦", "PM": "普麦", "RR": "粳米", "RI": "早籼稻", "JR": "粳稻", "LR": "晚籼稻",
+    "A": "黄大豆1号", "B": "黄大豆2号", "M": "豆粕", "Y": "豆油", "RM": "菜籽粕", "OI": "菜籽油", "RS": "油菜籽", "PK": "花生", "P": "棕榈油",
+    "SR": "白糖", "CF": "棉花", "CY": "棉纱", "LG": "原木", "SP": "纸浆", "OP": "双胶纸",
+    "AP": "苹果", "CJ": "红枣", "LH": "生猪", "JD": "鸡蛋",
+    "AU": "黄金", "AG": "白银", "PT": "铂", "PD": "钯",
+    "CU": "沪铜", "BC": "国际铜", "AL": "沪铝", "AO": "氧化铝", "AD": "铝合金", "ZN": "沪锌", "PB": "沪铅", "NI": "沪镍", "SN": "沪锡",
+    "LC": "碳酸锂", "PS": "多晶硅", "SI": "工业硅",
+    "I": "铁矿石", "SF": "硅铁", "SM": "锰硅", "RB": "螺纹钢", "HC": "热卷", "SS": "不锈钢", "WR": "线材",
+    "JM": "焦煤", "J": "煤炭", "ZC": "动力煤", "FG": "玻璃", "BB": "胶合板", "FB": "纤维板",
+    "SC": "原油", "FU": "燃料油", "LU": "低硫燃料油", "PG": "液化石油气", "BU": "沥青",
+    "TA": "PTA", "EG": "乙二醇", "PF": "短纤", "PR": "瓶片", "PL": "丙烯", "PP": "聚丙烯", "L": "塑料",
+    "BZ": "纯苯", "PX": "对二甲苯", "EB": "苯乙烯",
+    "RU": "天然橡胶", "BR": "丁二烯橡胶", "NR": "20号胶",
+    "SA": "纯碱", "SH": "烧碱", "V": "PVC", "UR": "尿素", "MA": "甲醇",
+    "EC": "航运指数",
+    "IH": "上证50", "IF": "沪深300", "IC": "中证500", "IM": "中证1000", "MO": "中证1000期权",
+    "IO": "沪深300期权", "HO": "上证50期权",
+    "TS": "2年期国债", "TF": "5年期国债", "T": "10年期国债", "TL": "30年期国债",
+}
+
+
+def _js_round(value: float) -> int:
+    """JavaScript Math.round, which is what the settlement page uses."""
+    return math.floor(value + 0.5)
+
+
+def _trade_day(raw: str) -> str:
+    text = str(raw or "")
+    if len(text) == 8 and text.isdigit():
+        return f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    return text
+
+
+def _usable_price(value) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0.01 <= value < 1e7:
+        return float(value)
+    return 0.0
+
+
+def _option_code(instrument: str) -> str:
+    return lp.product_of(instrument).upper()
+
+
+def _option_kind(contract: str) -> str:
+    text = contract.upper()
+    if re.search(r"-P-|\dP\d", text):
+        return "P"
+    if re.search(r"-C-|\dC\d", text):
+        return "C"
+    return "?"
+
+
+def option_money(side: str, lots: float, open_price: float, last: float, mult: float) -> tuple[int, int | None, int | None]:
+    """成本, 市值, 浮动盈亏 for one open option lot.
+
+    The settlement report does this with 今结算价. A live row passes 最新价
+    in that place. Long premium is paid, so cost and market value stay
+    positive. Short premium is received, so both are negative.
+    浮动盈亏 is market value minus that cost.
+    """
+    long_lots = lots if side == "买" else 0.0
+    short_lots = lots if side == "卖" else 0.0
+    buy = open_price if long_lots else 0.0
+    sell = open_price if short_lots else 0.0
+    cost = _js_round(buy * long_lots * mult) + _js_round(-sell * short_lots * mult)
+    if side not in ("买", "卖") or not (last and mult and lots):
+        return cost, None, None
+    signed = _js_round(last * lots * mult)
+    market = signed if side == "买" else -signed
+    return cost, market, market - cost
+
+
+def _product_label(code: str) -> str:
+    name = PROD_NAMES.get(code, "")
+    return f"{code} {name}".strip() if code else ""
+
+
+def build_option_rows(positions: list[dict], fills: list[dict], mults: dict, exchanges: dict) -> list[dict]:
+    """One row per open option lot, the same grain as 期权持仓明细.
+
+    Fills are used only when their lots add up to the live position, so a
+    stale 持仓明细 copy cannot invent contracts. An account the client has
+    not queried yet still appears, as one row at 逐笔开仓均价.
+    """
+    grouped: dict[tuple, list[dict]] = {}
+    for fill in fills:
+        instrument = fill.get("instrument") or ""
+        if not lp._is_option(instrument):
+            continue
+        key = (fill.get("account"), instrument, fill.get("side"), fill.get("hedge") or "")
+        grouped.setdefault(key, []).append(fill)
+    rows: list[dict] = []
+    for pos in positions:
+        instrument = pos.get("instrument") or ""
+        if not lp._is_option(instrument):
+            continue
+        hedge = pos.get("hedge") or ""
+        key = (pos.get("account"), instrument, pos.get("side"), hedge)
+        matched = list(grouped.get(key) or [])
+        if not matched and not hedge:
+            matched = [
+                fill
+                for (account, inst, side, _hedge), items in grouped.items()
+                if account == pos.get("account") and inst == instrument and side == pos.get("side")
+                for fill in items
+            ]
+        volume = pos.get("volume") or 0
+        if matched and sum(item.get("volume") or 0 for item in matched) == volume:
+            sources: list[dict | None] = sorted(
+                matched,
+                key=lambda item: (item.get("open_date") or "", item.get("trade_id") or ""),
+            )
+        else:
+            sources = [None]
+        mult = float(pos.get("mult") or mults.get(instrument) or lp.multiplier(instrument) or 0)
+        last = _usable_price(pos.get("last_price"))
+        if not last and mult and volume and pos.get("market_value"):
+            last = _usable_price(pos["market_value"] / volume / mult)
+        for fill in sources:
+            if fill is None:
+                open_price = (
+                    _usable_price(pos.get("trade_avg"))
+                    or _usable_price(pos.get("avg_price"))
+                    or _usable_price(pos.get("day_avg"))
+                )
+                lots = float(volume)
+                side = pos.get("side") or ""
+                hedge_text = hedge
+                margin = float(pos.get("margin") or 0)
+                prev = _usable_price(pos.get("pre_settle"))
+                opened = ""
+                trade_id = ""
+                exchange = pos.get("exchange") or exchanges.get(instrument) or ""
+            else:
+                open_price = _usable_price(fill.get("open_price"))
+                lots = float(fill.get("volume") or 0)
+                side = fill.get("side") or ""
+                hedge_text = fill.get("hedge") or hedge
+                margin = float(fill.get("margin") or 0)
+                prev_raw = fill.get("pre_settle") or 0
+                prev = float(prev_raw) if isinstance(prev_raw, (int, float)) and not isinstance(prev_raw, bool) else 0.0
+                opened = _trade_day(fill.get("open_date") or "")
+                trade_id = fill.get("trade_id") or ""
+                exchange = fill.get("exchange") or exchanges.get(instrument) or ""
+            cost, market, pnl = option_money(side, lots, open_price, last, mult)
+            long_lots = lots if side == "买" else 0.0
+            short_lots = lots if side == "卖" else 0.0
+            code = _option_code(instrument)
+            rows.append(
+                {
+                    "seq": len(rows),
+                    "account": pos.get("account") or "",
+                    "contract": instrument,
+                    "product": code,
+                    "product_name": PROD_NAMES.get(code, ""),
+                    "long_lots": long_lots,
+                    "buy_price": open_price if long_lots else 0.0,
+                    "short_lots": short_lots,
+                    "sell_price": open_price if short_lots else 0.0,
+                    "prev_settle": prev,
+                    "hedge": hedge_text,
+                    "trade_date": opened,
+                    "margin": _js_round(margin),
+                    "exchange": exchange,
+                    "multiplier": mult,
+                    "cost": cost,
+                    "market_value": market,
+                    "floating_pnl": pnl,
+                    "option_type": _option_kind(instrument),
+                    "trade_id": trade_id,
+                    "last": last,
+                }
+            )
+    return rows
 
 
 class HBar(tk.Canvas):
@@ -643,31 +822,35 @@ LOCAL_COLS = [
     ("order_id", "报单编号", 110, "e"),
 ]
 
-QUOTE_COLS = [
+LIVE_ORDER_COLS = [
+    ("when", "时间", 84, "w"),
+    ("account", "账号", 78, "w"),
     ("instrument", "合约", 72, "w"),
-    ("side", "买卖", 48, "w"),
-    ("volume", "持仓量", 64, "e"),
-    ("avg_price", "持仓均价", 80, "e"),
-    ("last", "最新价", 72, "e"),
-    ("change", "涨跌", 64, "e"),
-    ("bid", "买价", 72, "e"),
-    ("ask", "卖价", 72, "e"),
-    ("bid_vol", "买量", 56, "e"),
-    ("ask_vol", "卖量", 56, "e"),
+    ("side", "买卖", 44, "w"),
+    ("offset", "开平", 48, "w"),
+    ("price", "价格", 76, "e"),
+    ("original", "数量", 56, "e"),
+    ("traded", "成交", 56, "e"),
+    ("status", "状态", 128, "w"),
 ]
 
-ORDER_COLS = [
-    ("account", "操作账户", 78, "w"),
-    ("fund", "资金账户", 88, "w"),
-    ("seq", "编号", 56, "e"),
-    ("instrument", "合约", 72, "w"),
-    ("side", "买卖", 48, "w"),
-    ("offset", "开平", 48, "w"),
-    ("volume", "数量", 56, "e"),
-    ("price", "价格", 72, "e"),
-    ("status", "状态", 64, "w"),
-    ("exchange", "交易所", 64, "w"),
-    ("when", "时间", 88, "w"),
+OPT_COLS = [
+    ("contract", "合约", 128, "w"),
+    ("product", "品种", 88, "w"),
+    ("account", "账户", 72, "w"),
+    ("long_lots", "买持仓", 64, "e"),
+    ("buy_price", "买入价", 72, "e"),
+    ("short_lots", "卖持仓", 64, "e"),
+    ("sell_price", "卖出价", 72, "e"),
+    ("prev_settle", "昨结算价", 80, "e"),
+    ("hedge", "投机/套保", 76, "w"),
+    ("trade_date", "成交日期", 96, "w"),
+    ("margin", "保证金", 96, "e"),
+    ("exchange", "交易所", 156, "w"),
+    ("multiplier", "合约乘数", 72, "e"),
+    ("cost", "成本", 96, "e"),
+    ("market_value", "市值", 96, "e"),
+    ("floating_pnl", "浮动盈亏", 96, "e"),
 ]
 
 
@@ -920,6 +1103,51 @@ def trade_row(row: dict, name: str) -> dict:
     return {"key": (row["account"], row["instrument"], row["trade_id"], row["when"]), "cells": cells, "raw": row}
 
 
+def recent_rank(text: str, now_s: int | None = None) -> int:
+    """Higher means closer to now, walking backward across midnight.
+
+    Order clocks are HH:MM:SS with no date. A night-session order is the
+    newest row once that session is open, and an older row once morning starts.
+    """
+    if now_s is None:
+        now = time.localtime()
+        now_s = now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec
+    try:
+        hour, minute, second = (int(part) for part in text.split(":"))
+    except ValueError:
+        return -10**9
+    age = now_s - (hour * 3600 + minute * 60 + second)
+    if age < -120:
+        age += 86400
+    elif age > 86400 - 120:
+        age -= 86400
+    return -age
+
+
+def order_dealt(row: dict) -> bool:
+    return row["traded"] > 0
+
+
+def live_order_row(row: dict) -> dict:
+    side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
+    cells = {
+        "when": cell(row["when"]),
+        "account": cell(row["account"]),
+        "instrument": cell(row["instrument"]),
+        "side": cell(row["side"], side_color),
+        "offset": cell(row["offset"]),
+        "price": cell(price_text(row["price"])),
+        "original": cell(qty(row["original"])),
+        "traded": cell(qty(row["traded"])),
+        "status": cell(row["status"]),
+    }
+    return {
+        "key": (row["account"], row["instrument"], row["order_id"], row["order_ref"], row["when"], row["price"]),
+        "cells": cells,
+        "raw": row,
+    }
+
+
 def order_row(row: dict, name: str) -> dict:
     side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
     avg = row.get("avg_price")
@@ -1020,6 +1248,9 @@ class Desk(tk.Tk):
         self.trade_sort_dir = -1
         self.order_sort_key = "when"
         self.order_sort_dir = -1
+        self.live_sort_key = "when"
+        self.live_sort_dir = -1
+        self.live_filter = "all"
         self.local_sort_key = "order_id"
         self.local_sort_dir = -1
         self._proc = None
@@ -1230,21 +1461,21 @@ class Desk(tk.Tk):
         self._bars.append(self.scan_label)
         self._mutes.append(self.scan_label)
 
-        outer = tk.PanedWindow(self, orient="vertical", sashwidth=8, bg=BG, bd=0, sashrelief="flat")
+        self._content = tk.Frame(self, bg=BG)
+        self._content.pack(fill="both", expand=True)
+        outer = tk.PanedWindow(self._content, orient="vertical", sashwidth=8, bg=BG, bd=0, sashrelief="flat")
         outer.pack(fill="both", expand=True, padx=8, pady=(8, 0))
         self._panes.append(outer)
+        self._desk_outer = outer
 
         self.accounts_sheet = Sheet(outer, ACCT_COLS, on_pick=self._pick, on_sort=self._sort_accounts)
         self._sheets.append(self.accounts_sheet)
         outer.add(self.accounts_sheet, stretch="always", minsize=160)
 
-        lower = tk.PanedWindow(outer, orient="vertical", sashwidth=8, bg=BG, bd=0, sashrelief="flat")
-        outer.add(lower, stretch="always", minsize=220)
-        self._panes.append(lower)
-
-        middle = tk.PanedWindow(lower, orient="horizontal", sashwidth=8, bg=BG, bd=0, sashrelief="flat")
-        lower.add(middle, stretch="always", minsize=160)
+        middle = tk.PanedWindow(outer, orient="horizontal", sashwidth=8, bg=BG, bd=0, sashrelief="flat")
+        outer.add(middle, stretch="always", minsize=220)
         self._panes.append(middle)
+        self._middle = middle
 
         left = tk.Frame(middle, bg=PANEL)
         middle.add(left, stretch="always", minsize=360)
@@ -1293,9 +1524,11 @@ class Desk(tk.Tk):
             self._sheets.append(sheet)
         self._page_stage = stage
         self._show_page(self.trade_sheet, self._tab_buttons[0][0])
+        self._menus = []
+        self._build_option_page()
 
         right = tk.Frame(middle, bg=PANEL)
-        middle.add(right, stretch="always", minsize=240)
+        middle.add(right, stretch="always", minsize=480)
         self._panels.append(right)
         quote_cap = tk.Frame(right, bg=BAR)
         quote_cap.pack(fill="x")
@@ -1303,32 +1536,28 @@ class Desk(tk.Tk):
         gold = tk.Frame(quote_cap, bg=GOLD, width=3)
         gold.pack(side="left", fill="y")
         self._strips.append((gold, "GOLD"))
-        quote_title = tk.Label(quote_cap, text="操作账户产品", bg=BAR, fg=INK, anchor="w", font=("Microsoft YaHei UI", 10))
+        quote_title = tk.Label(quote_cap, text="账户报单", bg=BAR, fg=INK, anchor="w", font=("Microsoft YaHei UI", 10))
         quote_title.pack(side="left", padx=10, pady=6)
         self._bars.append(quote_title)
         self._inks.append(quote_title)
-        self.quote_sheet = Sheet(right, QUOTE_COLS)
-        self._sheets.append(self.quote_sheet)
-        self.quote_sheet.pack(fill="both", expand=True)
-        self.quote_sheet.set_rows([], empty="")
-
-        orders = tk.Frame(lower, bg=PANEL)
-        lower.add(orders, stretch="never", minsize=120)
-        self._panels.append(orders)
-        order_cap = tk.Frame(orders, bg=BAR)
-        order_cap.pack(fill="x")
-        self._bars.append(order_cap)
-        order_mark = tk.Frame(order_cap, bg=MUTED, width=3)
-        order_mark.pack(side="left", fill="y")
-        self._strips.append((order_mark, "MUTED"))
-        order_title = tk.Label(order_cap, text="委托", bg=BAR, fg=INK, anchor="w", font=("Microsoft YaHei UI", 10))
-        order_title.pack(side="left", padx=10, pady=6)
-        self._bars.append(order_title)
-        self._inks.append(order_title)
-        self.order_sheet = Sheet(orders, ORDER_COLS)
-        self._sheets.append(self.order_sheet)
-        self.order_sheet.pack(fill="both", expand=True)
-        self.order_sheet.set_rows([], empty="")
+        self._live_buttons: list[tuple[tk.Label, str]] = []
+        for key, label in (("all", "全部报单"), ("filled", "已成交")):
+            button = tk.Label(
+                quote_cap, text=label, bg=BAR, fg=MUTED, padx=12, pady=6,
+                font=("Microsoft YaHei UI", 9), cursor="hand2",
+            )
+            button.pack(side="left")
+            button.bind("<Button-1>", lambda _e, name=key: self._set_live_filter(name))
+            self._live_buttons.append((button, key))
+            self._bars.append(button)
+            self._mutes.append(button)
+        self._paint_live_filter()
+        self.live_sheet = Sheet(right, LIVE_ORDER_COLS, on_sort=self._sort_live_orders)
+        self._sheets.append(self.live_sheet)
+        self.live_sheet.sort_key = self.live_sort_key
+        self.live_sheet.sort_dir = self.live_sort_dir
+        self.live_sheet.pack(fill="both", expand=True)
+        self.live_sheet.set_rows([], empty="")
 
         status = tk.Frame(self, bg=BAR)
         status.pack(fill="x")
@@ -1343,7 +1572,7 @@ class Desk(tk.Tk):
         self._mutes.append(legend)
         self._build_menu()
 
-        self.after(150, lambda: self._place_sashes(outer, lower, middle))
+        self.after(150, lambda: self._place_sashes(outer, middle))
 
     def _paint_style(self) -> None:
         self._style.configure("Desk.TCheckbutton", background=BAR, foreground=MUTED, font=("Microsoft YaHei UI", 9))
@@ -1352,6 +1581,33 @@ class Desk(tk.Tk):
             background=[("active", BAR)],
             foreground=[("active", INK)],
         )
+        self._style.configure(
+            "Desk.TCombobox",
+            fieldbackground=FIELD,
+            background=FIELD,
+            foreground=INK,
+            arrowcolor=MUTED,
+            bordercolor=LINE,
+            lightcolor=LINE,
+            darkcolor=LINE,
+            padding=2,
+        )
+        self._style.map(
+            "Desk.TCombobox",
+            fieldbackground=[("readonly", FIELD), ("disabled", FIELD)],
+            foreground=[("readonly", INK), ("disabled", MUTED)],
+            selectbackground=[("readonly", FIELD)],
+            selectforeground=[("readonly", INK)],
+            arrowcolor=[("readonly", MUTED)],
+        )
+        try:
+            self.option_add("*TCombobox*Listbox.background", FIELD)
+            self.option_add("*TCombobox*Listbox.foreground", INK)
+            self.option_add("*TCombobox*Listbox.selectBackground", PICK)
+            self.option_add("*TCombobox*Listbox.selectForeground", INK)
+            self.option_add("*TCombobox*Listbox.font", "Microsoft YaHei UI 9")
+        except tk.TclError:
+            pass
 
     def _paint_menus(self) -> None:
         for menu in self._menus:
@@ -1373,12 +1629,352 @@ class Desk(tk.Tk):
         settings.add_command(label="融航路径…", command=self._change_client)
         help_menu = tk.Menu(root, tearoff=0)
         help_menu.add_command(label="关于", command=self._about)
+        function = tk.Menu(root, tearoff=0)
+        self._view_var = tk.StringVar(value="main")
+        function.add_radiobutton(
+            label="主界面", value="main", variable=self._view_var, command=self._choose_view,
+        )
+        function.add_radiobutton(
+            label="期权", value="option", variable=self._view_var, command=self._choose_view,
+        )
+        root.add_cascade(label="功能", menu=function)
         root.add_cascade(label="系统", menu=system)
         root.add_cascade(label="设置", menu=settings)
         root.add_cascade(label="帮助", menu=help_menu)
         self.config(menu=root)
-        self._menus = [root, system, settings, help_menu]
+        kept = [menu for menu in self._menus if menu not in (root, function, system, settings, help_menu)]
+        self._menus = [root, function, system, settings, help_menu, *kept]
         self._paint_menus()
+
+    def _build_option_page(self) -> None:
+        self.opt_sort_key = ""
+        self.opt_sort_dir = 1
+        self.opt_contract = tk.StringVar()
+        self.opt_product = tk.StringVar(value="全部")
+        self.opt_account = tk.StringVar(value="全部")
+        self.opt_date = tk.StringVar(value="全部")
+        self.opt_side = tk.StringVar(value="全部")
+        self.opt_type = tk.StringVar(value="全部")
+        self.opt_pnl = tk.StringVar(value="全部")
+        self._opt_entries: list[tk.Entry] = []
+        self._opt_buttons: list[tk.Button] = []
+        self._opt_picks: list[tuple[tk.Menubutton, tk.StringVar]] = []
+
+        page = tk.Frame(self._content, bg=BG)
+        self._option_page = page
+        panel = tk.Frame(page, bg=PANEL)
+        panel.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+        self._panels.append(panel)
+
+        head = tk.Frame(panel, bg=BAR)
+        head.pack(fill="x")
+        self._bars.append(head)
+        strip = tk.Frame(head, bg=TEAL, width=3)
+        strip.pack(side="left", fill="y")
+        self._strips.append((strip, "TEAL"))
+        title = tk.Label(head, text="期权持仓明细", bg=BAR, fg=INK, font=("Microsoft YaHei UI", 10))
+        title.pack(side="left", padx=10, pady=6)
+        self._bars.append(title)
+        self._inks.append(title)
+        self.opt_meta = tk.Label(head, text="市值按最新价", bg=BAR, fg=MUTED, font=("Microsoft YaHei UI", 9))
+        self.opt_meta.pack(side="left", padx=(4, 0))
+        self._bars.append(self.opt_meta)
+        self._mutes.append(self.opt_meta)
+
+        filters = tk.Frame(panel, bg=BAR)
+        filters.pack(fill="x")
+        self._bars.append(filters)
+        self._opt_combo(filters, "合约", self.opt_contract, kind="entry", width=14)
+        self._opt_combo(filters, "品种", self.opt_product, values=("全部",), width=12)
+        self._opt_combo(filters, "账户", self.opt_account, values=("全部",), width=10)
+        self._opt_combo(filters, "成交日期", self.opt_date, values=("全部",), width=12)
+        self._opt_combo(filters, "方向", self.opt_side, values=("全部", "买入", "卖出"), width=6)
+        self._opt_combo(filters, "期权类型", self.opt_type, values=("全部", "C（认购）", "P（认沽）"), width=10)
+        self._opt_combo(filters, "浮动盈亏", self.opt_pnl, values=("全部", "盈利", "亏损"), width=6)
+        reset = tk.Button(
+            filters,
+            text="重置",
+            command=self._reset_option_filters,
+            bg=FIELD,
+            fg=INK,
+            activebackground=PICK,
+            activeforeground=INK,
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=1,
+            font=("Microsoft YaHei UI", 9),
+            cursor="hand2",
+        )
+        reset.pack(side="left", padx=(8, 10), pady=6)
+        self._opt_buttons.append(reset)
+        self.opt_contract.trace_add("write", lambda *_: self._draw_options(jump=True))
+
+        self.option_sheet = Sheet(panel, OPT_COLS, on_sort=self._sort_options)
+        self._sheets.append(self.option_sheet)
+        self.option_sheet.pack(fill="both", expand=True)
+        self.option_sheet.set_rows([], empty="正在读取融航…")
+
+    def _opt_combo(self, parent, label: str, variable: tk.StringVar, values: tuple[str, ...] = (), kind: str = "combo", width: int = 10) -> None:
+        text = tk.Label(parent, text=label, bg=BAR, fg=MUTED, font=("Microsoft YaHei UI", 9))
+        text.pack(side="left", padx=(10, 4), pady=6)
+        self._bars.append(text)
+        self._mutes.append(text)
+        if kind == "entry":
+            entry = tk.Entry(
+                parent,
+                textvariable=variable,
+                width=width,
+                font=("Microsoft YaHei UI", 9),
+                bg=FIELD,
+                fg=INK,
+                insertbackground=TEAL,
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=LINE,
+                highlightcolor=TEAL,
+            )
+            entry.pack(side="left", ipady=2)
+            self._opt_entries.append(entry)
+            return
+        # A live tick used to rewrite a combobox list about 20 times a second.
+        # On Windows that closes the dropdown and puts the choice back to 全部.
+        menu = tk.Menu(self, tearoff=0)
+        button = tk.Menubutton(
+            parent,
+            text=f"{variable.get()}  ▾",
+            menu=menu,
+            width=width,
+            anchor="w",
+            bg=FIELD,
+            fg=INK,
+            activebackground=PICK,
+            activeforeground=INK,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=LINE,
+            font=("Microsoft YaHei UI", 9),
+            cursor="hand2",
+            padx=6,
+            pady=1,
+        )
+        button.pack(side="left")
+        self._opt_picks.append((button, variable))
+        self._menus.append(menu)
+        self._paint_menus()
+        self._sync_option_filter(menu, variable, list(values))
+        if label == "品种":
+            self._opt_product_box = menu
+        elif label == "账户":
+            self._opt_account_box = menu
+        elif label == "成交日期":
+            self._opt_date_box = menu
+
+    def _choose_view(self) -> None:
+        if self._view_var.get() == "option":
+            self._desk_outer.pack_forget()
+            self._option_page.pack(fill="both", expand=True)
+            self.update_idletasks()
+            self._draw_options()
+            return
+        self._option_page.pack_forget()
+        self._desk_outer.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+        self.after(150, lambda: self._place_sashes(self._desk_outer, self._middle))
+
+    def _reset_option_filters(self) -> None:
+        self.opt_product.set("全部")
+        self.opt_account.set("全部")
+        self.opt_date.set("全部")
+        self.opt_side.set("全部")
+        self.opt_type.set("全部")
+        self.opt_pnl.set("全部")
+        if self.opt_contract.get():
+            self.opt_contract.set("")
+        else:
+            self._draw_options(jump=True)
+
+    def _sort_options(self, key: str) -> None:
+        if self.opt_sort_key == key:
+            self.opt_sort_dir *= -1
+        else:
+            self.opt_sort_key = key
+            self.opt_sort_dir = 1 if key in ("contract", "product", "account", "hedge", "trade_date", "exchange") else -1
+        self.option_sheet.sort_key = self.opt_sort_key
+        self.option_sheet.sort_dir = self.opt_sort_dir
+        self._draw_options(jump=True)
+
+    def _sync_option_filter(self, menu: tk.Menu, variable: tk.StringVar, choices: list[str]) -> None:
+        frozen = tuple(choices)
+        if variable.get() not in frozen:
+            variable.set("全部")
+        # Leave a menu the user is looking at alone. The next tick can rebuild it.
+        if getattr(menu, "_choices", None) == frozen or menu.winfo_ismapped():
+            return
+        menu._choices = frozen
+        menu.delete(0, "end")
+        for choice in choices:
+            menu.add_radiobutton(
+                label=choice,
+                value=choice,
+                variable=variable,
+                command=lambda: self._draw_options(jump=True),
+            )
+        menu.configure(bg=BAR, fg=INK, activebackground=PICK, activeforeground=INK, bd=0)
+
+    def _option_passes(self, row: dict) -> bool:
+        query = self.opt_contract.get().strip().lower()
+        if query and query not in row["contract"].lower():
+            return False
+        product = self.opt_product.get()
+        if product != "全部" and product.split()[0] != row["product"]:
+            return False
+        if self.opt_account.get() != "全部" and row["account"] != self.opt_account.get():
+            return False
+        if self.opt_date.get() != "全部" and row["trade_date"] != self.opt_date.get():
+            return False
+        side = self.opt_side.get()
+        if side == "买入" and row["long_lots"] <= 0:
+            return False
+        if side == "卖出" and row["short_lots"] <= 0:
+            return False
+        kind = self.opt_type.get()
+        if kind.startswith("C") and row["option_type"] != "C":
+            return False
+        if kind.startswith("P") and row["option_type"] != "P":
+            return False
+        pnl = row["floating_pnl"]
+        wanted = self.opt_pnl.get()
+        if wanted == "盈利" and not (pnl is not None and pnl > 0):
+            return False
+        if wanted == "亏损" and not (pnl is not None and pnl < 0):
+            return False
+        return True
+
+    def _order_options(self, rows: list[dict]) -> list[dict]:
+        key = self.opt_sort_key
+
+        def natural(row: dict):
+            raw = row["raw"]
+            return (raw["account"], raw["contract"], raw["trade_date"], raw["trade_id"])
+
+        if not key:
+            ordered = list(rows)
+            ordered.sort(key=natural)
+            return ordered
+
+        def value(row: dict):
+            return row["raw"].get(key)
+
+        def missing(row: dict) -> bool:
+            item = value(row)
+            return item is None or item == ""
+
+        filled = [row for row in rows if not missing(row)]
+        blank = [row for row in rows if missing(row)]
+        filled.sort(key=value, reverse=self.opt_sort_dir < 0)
+        return filled + blank
+
+    def _option_sheet_row(self, raw: dict) -> dict:
+        def whole(value) -> str:
+            return "" if value is None else f"{int(value):,}"
+
+        def price(value: float) -> str:
+            return f"{value:.2f}"
+
+        long_color = UP if raw["long_lots"] else MUTED
+        short_color = DN if raw["short_lots"] else MUTED
+        pnl = raw["floating_pnl"]
+        cells = {
+            "contract": cell(raw["contract"]),
+            "product": cell(raw["product_name"] or raw["product"]),
+            "account": cell(raw["account"]),
+            "long_lots": cell(qty(raw["long_lots"]), long_color),
+            "buy_price": cell(price(raw["buy_price"])),
+            "short_lots": cell(qty(raw["short_lots"]), short_color),
+            "sell_price": cell(price(raw["sell_price"])),
+            "prev_settle": cell(price(raw["prev_settle"])),
+            "hedge": cell(raw["hedge"]),
+            "trade_date": cell(raw["trade_date"]),
+            "margin": cell(whole(raw["margin"])),
+            "exchange": cell(raw["exchange"]),
+            "multiplier": cell("" if not raw["multiplier"] else f"{raw['multiplier']:g}"),
+            "cost": cell(whole(raw["cost"])),
+            "market_value": cell(whole(raw["market_value"])),
+            "floating_pnl": cell(whole(pnl), INK if pnl is None else tone(pnl)),
+        }
+        return {
+            "key": (raw["seq"], raw["account"], raw["contract"], raw["trade_id"], raw["trade_date"]),
+            "cells": cells,
+            "raw": raw,
+        }
+
+    def _option_total(self, rows: list[dict]) -> dict:
+        def whole(value: float) -> str:
+            return f"{int(round(value)):,}"
+
+        raws = [row["raw"] for row in rows]
+        long_lots = sum(row["long_lots"] for row in raws)
+        short_lots = sum(row["short_lots"] for row in raws)
+        margin = sum(row["margin"] for row in raws)
+        cost = sum(row["cost"] for row in raws)
+        markets = [row["market_value"] for row in raws if row["market_value"] is not None]
+        pnls = [row["floating_pnl"] for row in raws if row["floating_pnl"] is not None]
+        market = sum(markets) if markets else None
+        pnl = sum(pnls) if pnls else None
+        cells = {key: cell("") for key, _title, _width, _anchor in OPT_COLS}
+        cells["contract"] = cell("合计")
+        cells["long_lots"] = cell(qty(long_lots), UP if long_lots else INK)
+        cells["short_lots"] = cell(qty(short_lots), DN if short_lots else INK)
+        cells["margin"] = cell(whole(margin))
+        cells["cost"] = cell(whole(cost))
+        cells["market_value"] = cell(whole(market) if market is not None else "")
+        cells["floating_pnl"] = cell("" if pnl is None else whole(pnl), INK if pnl is None else tone(pnl))
+        return {"cells": cells}
+
+    def _draw_options(self, jump: bool = False) -> None:
+        if not hasattr(self, "option_sheet"):
+            return
+        records = build_option_rows(self.positions, self.fills, self.mults, self.exchanges)
+        products = sorted({row["product"] for row in records if row["product"]})
+        accounts = sorted({row["account"] for row in records if row["account"]})
+        dates = sorted({row["trade_date"] for row in records if row["trade_date"]}, reverse=True)
+        self._sync_option_filter(self._opt_product_box, self.opt_product, ["全部", *[_product_label(code) for code in products]])
+        self._sync_option_filter(self._opt_account_box, self.opt_account, ["全部", *accounts])
+        self._sync_option_filter(self._opt_date_box, self.opt_date, ["全部", *dates])
+        for button, variable in self._opt_picks:
+            button.configure(text=f"{variable.get()}  ▾")
+        shown = [row for row in records if self._option_passes(row)]
+        if len(shown) != len(records):
+            meta = f"{len(shown)} / {len(records)} 笔    市值按最新价"
+        else:
+            meta = f"{len(records)} 笔    市值按最新价"
+        self.opt_meta.configure(text=meta)
+        rows = self._order_options([self._option_sheet_row(row) for row in shown])
+        total = self._option_total(rows) if rows else None
+        if not self.accounts:
+            empty = "正在读取融航…"
+        elif not records:
+            empty = "暂无期权持仓"
+        else:
+            empty = "没有符合条件的期权持仓"
+        grid = self.option_sheet
+        grid.sort_key = self.opt_sort_key or None
+        grid.sort_dir = self.opt_sort_dir
+        keys = [row["key"] for row in rows]
+        if not jump and [row["key"] for row in grid.rows] == keys and (rows or grid.empty == empty):
+            for old, new in zip(grid.rows, rows):
+                old["cells"] = new["cells"]
+                old["raw"] = new["raw"]
+            grid.total = total
+            grid._paint_body()
+            grid._paint_foot()
+            if not rows and grid.empty != empty:
+                grid.set_rows([], None, empty=empty)
+        else:
+            grid.set_rows(rows, total, empty=empty if not rows else "")
+            if jump:
+                grid.body.yview_moveto(0)
 
     def _choose_theme(self) -> None:
         self.set_theme(self._theme_var.get())
@@ -1392,6 +1988,8 @@ class Desk(tk.Tk):
         self.configure(bg=BG)
         self._paint_style()
         self._paint_menus()
+        self._content.configure(bg=BG)
+        self._option_page.configure(bg=BG)
         for pane in self._panes:
             pane.configure(bg=BG)
         for widget in self._bars:
@@ -1412,6 +2010,18 @@ class Desk(tk.Tk):
             bg=FIELD, fg=INK, insertbackground=TEAL,
             highlightbackground=LINE, highlightcolor=TEAL,
         )
+        for entry in self._opt_entries:
+            entry.configure(
+                bg=FIELD, fg=INK, insertbackground=TEAL,
+                highlightbackground=LINE, highlightcolor=TEAL,
+            )
+        for button in self._opt_buttons:
+            button.configure(bg=FIELD, fg=INK, activebackground=PICK, activeforeground=INK)
+        for button, _variable in self._opt_picks:
+            button.configure(
+                bg=FIELD, fg=INK, activebackground=PICK, activeforeground=INK,
+                highlightbackground=LINE,
+            )
         for sheet in self._sheets:
             sheet.apply_theme()
         if self.accounts:
@@ -1424,14 +2034,14 @@ class Desk(tk.Tk):
                     break
         waiting = "正在" in self.scan_label.cget("text")
         self.scan_label.configure(fg=MUTED if waiting else TEAL)
+        self._paint_live_filter()
+        self._draw_options()
 
-    def _place_sashes(self, outer, lower, middle) -> None:
+    def _place_sashes(self, outer, middle) -> None:
         height = max(self.winfo_height(), 800)
         outer.sash_place(0, 0, int(height * 0.42))
-        lower.update_idletasks()
-        lower.sash_place(0, 0, int(height * 0.28))
         middle.update_idletasks()
-        middle.sash_place(0, int(max(self.winfo_width(), 1100) * 0.62), 0)
+        middle.sash_place(0, int(max(self.winfo_width(), 1100) * 0.55), 0)
 
     def _show_page(self, sheet: Sheet, button: tk.Label) -> None:
         self._active_tab = button
@@ -1943,6 +2553,90 @@ class Desk(tk.Tk):
         total = self._order_total(rows) if rows else None
         empty = "" if not self.accounts else "无报单"
         self.blot_sheet.set_rows(rows, total, empty=empty if not rows else "")
+        self._draw_live_orders()
+
+    def _paint_live_filter(self) -> None:
+        for button, key in self._live_buttons:
+            if key == self.live_filter:
+                button.configure(bg=PICK, fg=INK)
+            else:
+                button.configure(bg=BAR, fg=MUTED)
+
+    def _set_live_filter(self, key: str) -> None:
+        if key not in ("all", "filled") or key == self.live_filter:
+            return
+        self.live_filter = key
+        self._paint_live_filter()
+        self._draw_live_orders()
+        self.live_sheet.body.yview_moveto(0)
+
+    def _sort_live_orders(self, key: str) -> None:
+        if self.live_sort_key == key:
+            self.live_sort_dir *= -1
+        else:
+            self.live_sort_key = key
+            self.live_sort_dir = 1 if key in ("account", "instrument", "side", "offset", "status") else -1
+        self._draw_live_orders()
+        self.live_sheet.body.yview_moveto(0)
+
+    def _draw_live_orders(self) -> None:
+        raws = self.orders
+        if self.live_filter == "filled":
+            raws = [row for row in raws if order_dealt(row)]
+        rows = [live_order_row(row) for row in raws]
+        rows = self._order_live(rows)
+        self.live_sheet.sort_key = self.live_sort_key
+        self.live_sheet.sort_dir = self.live_sort_dir
+        total = self._live_total(rows) if rows else None
+        if not self.accounts:
+            empty = ""
+        elif not self.orders:
+            empty = "风控端当前没有报单"
+        elif self.live_filter == "filled":
+            empty = "无成交"
+        else:
+            empty = "无报单"
+        self.live_sheet.set_rows(rows, total, empty=empty if not rows else "")
+
+    def _order_live(self, rows: list[dict]) -> list[dict]:
+        key = self.live_sort_key
+        if not key:
+            return rows
+        now = time.localtime()
+        now_s = now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec
+        filled = [row for row in rows if self._live_value(row, key, now_s) not in (None, "")]
+        blank = [row for row in rows if self._live_value(row, key, now_s) in (None, "")]
+        filled.sort(key=lambda row: self._live_value(row, key, now_s), reverse=self.live_sort_dir < 0)
+        return filled + blank
+
+    def _live_value(self, row: dict, key: str, now_s: int | None = None):
+        raw = row["raw"]
+        if key == "when":
+            order_id = raw["order_id"]
+            number = int(order_id) if str(order_id).lstrip("-").isdigit() else 0
+            return (recent_rank(raw["when"], now_s), number)
+        if key in ("price", "original", "traded"):
+            return raw[key]
+        return raw.get(key) or ""
+
+    def _live_total(self, rows: list[dict]) -> dict:
+        original = sum(row["raw"]["original"] for row in rows)
+        traded = sum(row["raw"]["traded"] for row in rows)
+        return {
+            "key": None,
+            "mark": "",
+            "cells": {
+                "when": cell(f"合计 {len(rows)}"),
+                "account": cell(""),
+                "instrument": cell(""),
+                "side": cell(""),
+                "offset": cell(""),
+                "price": cell(""),
+                "original": cell(qty(original)),
+                "traded": cell(qty(traded)),
+                "status": cell(""),
+            },
+        }
 
     def _order_orders(self, rows: list[dict]) -> list[dict]:
         key = self.order_sort_key
@@ -2047,6 +2741,26 @@ class Desk(tk.Tk):
             },
         }
 
+    def _order_key(self, row: dict) -> tuple:
+        return (
+            row.get("account", ""),
+            row.get("instrument", ""),
+            row.get("order_id", ""),
+            row.get("order_ref", ""),
+            row.get("when", ""),
+            row.get("price", ""),
+        )
+
+    def _keep_orders(self, orders: list[dict]) -> None:
+        # Ronghang drops 报单 when that grid is no longer the one on screen.
+        # An empty read must not wipe orders this desk has already shown.
+        if not orders:
+            return
+        kept = {self._order_key(row): row for row in self.orders}
+        for row in orders:
+            kept[self._order_key(row)] = row
+        self.orders = list(kept.values())
+
     def _stamp_expiry(self, positions: list[dict]) -> None:
         for row in positions:
             inst = row.get("instrument") or ""
@@ -2065,7 +2779,7 @@ class Desk(tk.Tk):
         if trades is not None:
             self.trades = trades
         if orders is not None:
-            self.orders = orders
+            self._keep_orders(orders)
         if local_orders is not None:
             self.local_orders = local_orders
         self._stamp_expiry(positions)
@@ -2090,6 +2804,7 @@ class Desk(tk.Tk):
         stamp = time.strftime("%H:%M:%S")
         took = f"{elapsed:.2f}s" if elapsed < 1 else f"{elapsed:.1f}s"
         self.scan_label.configure(text=f"{stamp}    {took}    {len(accounts)} 户", fg=TEAL)
+        self._draw_options()
 
     def _same_book(self, accounts: list[dict], positions: list[dict]) -> bool:
         if len(self.accounts) != len(accounts) or len(self.positions) != len(positions):

@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 *.log
 ronghang.json
+desk_login.json
+desk_update.json
+build/
+dist/
+assets/logo.ico

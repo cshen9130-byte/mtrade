@@ -20,7 +20,9 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-OUT = Path(__file__).with_name("holdings_live.csv")
+import app_paths
+
+OUT = app_paths.data_dir() / "holdings_live.csv"
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.OpenProcess.restype = wintypes.HANDLE
 
@@ -112,7 +114,7 @@ class MBI(ctypes.Structure):
 
 _CLIENT_EXES = (b"rohonserverriskcontrol.exe", b"rhfk.exe")
 _CLIENT_EXE_NAMES = ("RohonServerRiskControl.exe", "rhfk.exe")
-CLIENT_FILE = Path(__file__).with_name("ronghang.json")
+CLIENT_FILE = app_paths.data_dir() / "ronghang.json"
 _RESOLVED: Path | None | bool = False
 
 
@@ -1566,7 +1568,10 @@ def _order_averages(orders: dict, trades: dict) -> None:
             order["avg_price"] = 0.0
             continue
         got = dealt.get((order["account"], order["order_id"]))
-        order["avg_price"] = (got[0] / got[1]) if got and got[1] else None
+        if got and got[1]:
+            order["avg_price"] = got[0] / got[1]
+        elif "avg_price" not in order:
+            order["avg_price"] = None
 
 
 # 所有报单 is the account Ronghang last queried. That book is not left in the
@@ -1581,6 +1586,23 @@ _QRY_ROW = re.compile(
 )
 _QRY_DONE = re.compile(r"\[(0x[0-9A-Fa-f]+)\]<Rsp> QryOrder finished")
 _QRY_ERR = re.compile(r"\[(0x[0-9A-Fa-f]+)\]<Error> OnRspQryOrder")
+# Live pushes. Ronghang writes every OnRtnOrder into RHMonitor, including
+# accounts it never opened in 所有报单. The last line for an order is its state.
+_RTN_ORDER = re.compile(
+    r"RtnOrder- \[[^\]]*\]\[([A-Za-z0-9]+)\]\[([A-Za-z0-9]+)\]\[([^\]]*)\]\[[^\]]*\] "
+    r"'[^']*''([01])'\[(\d)\]\[(\d)\] ([0-9.]+)\s+(\d+) "
+    r".*?\[(-?\d+)\]'([0-9a-d])''([0-9a-d])'\s+'[0-9]'\s+(\d+)\s+(\d+)\s+"
+    r"\[(\d{8})\]\[([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]\s+\[[^\]]*\]\[[^\]]*\]\[([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]"
+)
+# 成交明细 query. A filled order often never lands in the order struct, but
+# every fill of it is in this response. Grouped later by 报单编号.
+_TRD_REQ = re.compile(r"\[(0x[0-9A-Fa-f]+)\] ReqQryTrade \[([A-Za-z0-9]+)\]")
+_TRD_ROW = re.compile(
+    r"\[(0x[0-9A-Fa-f]+)\] OnRspQryTrade \[([ 0-9]+)\]\[([A-Za-z0-9]+)\]\[([A-Za-z0-9]+)\]"
+    r"\['([01])'\]\[(\d+)\]\[Pri:([0-9.]+)\]\[Of:(\d)\]\[hed:(\d)\]\[sys:(-?\d+)\]"
+    r"\[time:([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]"
+)
+_TRD_END = re.compile(r"\[(0x[0-9A-Fa-f]+)\].*OnRspQryTrade \[(-?\d+)\]")
 _EXCH_BY_INST: dict[str, str] | None = None
 
 
@@ -1605,6 +1627,69 @@ def _exchange_of(instrument: str) -> str:
                 found = {}
         _EXCH_BY_INST = found
     return _EXCH_BY_INST.get(instrument, "")
+
+
+def _status_text(status: str, traded: int, remain: int) -> str:
+    code = ord(status)
+    if code in _ORDER_STATUS:
+        return _ORDER_STATUS[code]
+    if status == "d":
+        # The push uses 'd' for 报单已提交, before the exchange accepts it.
+        # The local grid only shows that byte once the order has filled.
+        if traded > 0 and remain <= 0:
+            return "全部成交"
+        if traded > 0:
+            return "部分成交还在队列"
+        return "已提交"
+    return _LOCAL_STATUS.get(code, status)
+
+
+def _order_record(
+    account: str,
+    instrument: str,
+    side: str,
+    offset: str,
+    price: float,
+    hedge: str,
+    traded: int,
+    order_id: str,
+    status: str,
+    remain: int,
+    original: int,
+    when: str,
+    updated: str,
+    order_ref: str = "",
+    avg_price: float | None = None,
+) -> dict:
+    return {
+        "account": account,
+        "instrument": instrument,
+        "side": side,
+        "offset": offset,
+        "price": price,
+        "hedge": hedge,
+        "traded": traded,
+        "order_id": order_id,
+        "status": status,
+        "local_status": "",
+        "listed": True,
+        "local": False,
+        "kind": "强平报单" if offset == "强平" else "第三方报单",
+        "remain": remain,
+        "original": original,
+        "when": when,
+        "updated": updated,
+        "exchange": _exchange_of(instrument),
+        "order_ref": order_ref,
+        "avg_price": avg_price,
+    }
+
+
+def _order_key(row: dict) -> tuple:
+    return (
+        row["account"], row["instrument"], row["order_id"],
+        row["order_ref"], row["when"], row["price"],
+    )
 
 
 def _order_from_log(match: re.Match) -> dict:
@@ -1645,6 +1730,11 @@ class _OrderLog:
         self.batches: dict[str, list[dict]] = {}
         self.batch_account: dict[str, str] = {}
         self.by_account: dict[str, list[dict]] = {}
+        self.trade_batches: dict[str, list[dict]] = {}
+        self.trade_account: dict[str, str] = {}
+        self.fills_by_account: dict[str, list[dict]] = {}
+        # Latest OnRtnOrder per account and 报单编号.
+        self.pushes: dict[tuple[str, str], dict] = {}
 
     def _commit(self, req: str) -> None:
         account = self.batch_account.get(req)
@@ -1676,6 +1766,70 @@ class _OrderLog:
             # 没有报单记录. An empty batch replaces that account's previous rows.
             self.batches.setdefault(ident, [])
             self._commit(ident)
+
+    def _commit_trades(self, req: str) -> None:
+        account = self.trade_account.get(req)
+        rows = self.trade_batches.pop(req, None)
+        if account is None or rows is None:
+            return
+        self.fills_by_account[account] = rows
+
+    def _trade(self, line: str) -> None:
+        req = _TRD_REQ.search(line)
+        if req is not None:
+            ident, account = req.group(1), req.group(2)
+            self.trade_batches[ident] = []
+            self.trade_account[ident] = account
+            return
+        row = _TRD_ROW.search(line)
+        if row is not None:
+            ident = row.group(1)
+            account, instrument = row.group(3), row.group(4)
+            self.trade_account[ident] = account
+            if not (ACCT_ID.fullmatch(account.encode()) and INST.fullmatch(instrument.encode())):
+                return
+            offset = _TRADE_OFFSET.get(ord(row.group(8)), row.group(8))
+            self.trade_batches.setdefault(ident, []).append({
+                "account": account,
+                "instrument": instrument,
+                "side": SIDE.get(row.group(5), "?"),
+                "offset": offset,
+                "price": float(row.group(7)),
+                "volume": int(row.group(6)),
+                "hedge": HEDGE.get(row.group(9), ""),
+                "trade_id": row.group(2).strip(),
+                "order_id": row.group(10),
+                "when": row.group(11),
+            })
+            return
+        end = _TRD_END.search(line)
+        if end is not None:
+            self._commit_trades(end.group(1))
+            return
+        if "OnRspQryTrade finish" in line:
+            for ident in list(self.trade_batches):
+                self._commit_trades(ident)
+
+    def _push(self, line: str) -> None:
+        match = _RTN_ORDER.search(line)
+        if match is None:
+            return
+        (
+            account, instrument, order_ref, direc, offset, hedge, price, original,
+            order_id, _source, status, traded, remain, _day, when, updated,
+        ) = match.groups()
+        if not (ACCT_ID.fullmatch(account.encode()) and INST.fullmatch(instrument.encode())):
+            return
+        if order_id != "-1" and not order_id.isdigit():
+            return
+        traded_n, remain_n, original_n = int(traded), int(remain), int(original)
+        offset_text = _TRADE_OFFSET.get(ord(offset), offset)
+        self.pushes[(account, order_id)] = _order_record(
+            account, instrument, SIDE.get(direc, "?"), offset_text, float(price),
+            HEDGE.get(hedge, ""), traded_n, order_id,
+            _status_text(status, traded_n, remain_n), remain_n, original_n,
+            when, updated, order_ref,
+        )
 
     def _read(self, path: Path) -> None:
         key = str(path)
@@ -1709,19 +1863,28 @@ class _OrderLog:
         for line in data.decode("gbk", "replace").splitlines():
             if "QryOrder" in line or "OnRspQryOrder" in line:
                 self._line(line)
+            if "RtnOrder-" in line:
+                self._push(line)
+            if "QryTrade" in line or "OnRspQryTrade" in line:
+                self._trade(line)
 
-    def poll(self) -> dict[str, list[dict]]:
+    def _log_paths(self) -> list[Path]:
         folder = find_client()
         if folder is None:
-            return self.by_account
+            return []
         day = time.strftime("%Y-%m-%d")
         year, month, _day = day.split("-")
         directory = folder / "log_files" / f"logfiles-{year}" / month / day
+        paths: list[Path] = []
         try:
-            paths = sorted(directory.glob("Rohonlog_*.log"))
+            paths.extend(sorted(directory.glob("Rohonlog_*.log")))
+            paths.extend(sorted(directory.glob("RHMonitor_*.log")))
         except OSError:
-            return self.by_account
-        for path in paths:
+            return paths
+        return paths
+
+    def poll(self) -> dict[str, list[dict]]:
+        for path in self._log_paths():
             self._read(path)
         return self.by_account
 
@@ -1729,25 +1892,96 @@ class _OrderLog:
 _ORDER_LOG = _OrderLog()
 
 
-def _blend_logged_orders(orders: dict) -> None:
-    """Replace an account's memory rows with the query that filled 所有报单."""
+def _index_orders(orders: dict) -> dict[tuple[str, str], list]:
+    found: dict[tuple[str, str], list] = {}
+    for key, row in orders.items():
+        found.setdefault((row["account"], row["order_id"]), []).append(key)
+    return found
+
+
+def _put_order(orders: dict, index: dict[tuple[str, str], list], row: dict) -> None:
+    ident = (row["account"], row["order_id"])
+    for key in index.get(ident, ()):
+        orders.pop(key, None)
+    key = _order_key(row)
+    orders[key] = row
+    index[ident] = [key]
+
+
+def _push_is_newer(push: dict, old: dict) -> bool:
+    """A later push fills more, or cancels volume the snapshot still had working."""
+    if push["traded"] > old["traded"]:
+        return True
+    if push["traded"] == old["traded"] and push["remain"] < old["remain"]:
+        return True
+    return push["status"] == "撤单" and old["status"] != "撤单" and push["traded"] >= old["traded"]
+
+
+def _orders_from_fills(fills: dict) -> list[dict]:
+    """One 全部成交 row per 报单编号, from the fills under it."""
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for fill in fills.values():
+        order_id = str(fill.get("order_id") or "")
+        if not order_id.isdigit():
+            continue
+        grouped.setdefault((fill["account"], order_id), []).append(fill)
+    built: list[dict] = []
+    for (account, order_id), bucket in grouped.items():
+        volume = sum(row["volume"] for row in bucket)
+        if volume <= 0:
+            continue
+        cash = sum(row["price"] * row["volume"] for row in bucket)
+        price = cash / volume
+        when = min(row["when"] for row in bucket)
+        updated = max(row["when"] for row in bucket)
+        head = bucket[0]
+        built.append(_order_record(
+            account, head["instrument"], head["side"], head["offset"], price,
+            head.get("hedge") or "", volume, order_id, "全部成交", 0, volume,
+            when, updated, avg_price=price,
+        ))
+    return built
+
+
+def _blend_logged_orders(orders: dict, trades: dict | None = None) -> None:
+    """Fill 账户报单 from every order source the client has written today.
+
+    A 所有报单 query replaces that account. Live OnRtnOrder pushes then raise
+    the traded volume. Fills add any 报单编号 the snapshot did not return.
+    """
     logged = _ORDER_LOG.poll()
-    if not logged:
-        return
     covered = set(logged)
     stale = [key for key, row in orders.items() if row["account"] in covered]
     for key in stale:
         del orders[key]
     for rows in logged.values():
         for row in rows:
-            orders[(
-                row["account"], row["instrument"], row["order_id"],
-                row["order_ref"], row["when"], row["price"],
-            )] = row
+            orders[_order_key(row)] = row
+    index = _index_orders(orders)
+    for push in _ORDER_LOG.pushes.values():
+        ident = (push["account"], push["order_id"])
+        keys = index.get(ident) or ()
+        old = orders[keys[0]] if keys else None
+        if old is None or _push_is_newer(push, old):
+            _put_order(orders, index, push)
+    # A 所有报单 snapshot is authoritative for the order ids it returned.
+    # Filled orders often never appear there, so fills still add any id the
+    # snapshot does not already contain.
+    fills: dict[tuple, dict] = {}
+    for rows in _ORDER_LOG.fills_by_account.values():
+        for row in rows:
+            fills[(row["account"], row["trade_id"])] = row
+    for trade in (trades or {}).values():
+        fills[(trade["account"], trade["trade_id"])] = trade
+    for row in _orders_from_fills(fills):
+        ident = (row["account"], row["order_id"])
+        if index.get(ident):
+            continue
+        _put_order(orders, index, row)
 
 
 def pack_deals(trades: dict, orders: dict, local_orders: dict) -> tuple[list[dict], list[dict], list[dict]]:
-    _blend_logged_orders(orders)
+    _blend_logged_orders(orders, trades)
     _order_averages(orders, trades)
     trade_rows = list(trades.values())
     trade_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
@@ -2290,6 +2524,360 @@ def show(rows: list[dict], elapsed: float) -> None:
         )
     if len(rows) > 24:
         print(f"... {len(rows) - 24} more in {OUT}")
+
+
+# The trade and order views each keep one account name. Pointing that name at
+# the next account and pressing 刷新 is the same query the risk client runs
+# when that grid is refreshed. The response is written to Rohonlog, which the
+# order blend already reads.
+_MONEY_SEEN: dict[str, tuple] = {}
+_REFRESH_AT: dict[str, float] = {}
+_ACCOUNT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,11}$")
+
+
+def _user32():
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    return user32
+
+
+def _window_text(user32, hwnd, class_name: bool = False) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    if class_name:
+        user32.GetClassNameW(hwnd, buf, 256)
+    else:
+        user32.GetWindowTextW(hwnd, buf, 256)
+    return buf.value
+
+
+def _client_hwnds(user32) -> list[int]:
+    pid = find_pid()
+    found: list[int] = []
+    enum = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def collect(hwnd, _lparam):
+        got = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(got))
+        if got.value == pid:
+            found.append(hwnd)
+            user32.EnumChildWindows(hwnd, enum(collect), 0)
+        return True
+
+    user32.EnumWindows(enum(collect), 0)
+    return found
+
+
+def _refresh_button(user32, sibling: str) -> int | None:
+    """The 刷新 button that sits next to `sibling` (同委托合计 or 强撤)."""
+    hwnds = _client_hwnds(user32)
+    texts = {hwnd: _window_text(user32, hwnd) for hwnd in hwnds}
+    classes = {hwnd: _window_text(user32, hwnd, class_name=True) for hwnd in hwnds}
+    by_parent: dict[int, list[int]] = {}
+    for hwnd in hwnds:
+        by_parent.setdefault(user32.GetParent(hwnd) or 0, []).append(hwnd)
+    for group in by_parent.values():
+        labels = {texts.get(hwnd, "") for hwnd in group}
+        if "刷新" not in labels or sibling not in labels:
+            continue
+        for hwnd in group:
+            if classes.get(hwnd) == "Button" and texts.get(hwnd) == "刷新":
+                return hwnd
+    return None
+
+
+def _combo_accounts(user32) -> list[str]:
+    """Account ids from the 帐号 combo. The first entry is 全部."""
+    hwnds = _client_hwnds(user32)
+    classes = {hwnd: _window_text(user32, hwnd, class_name=True) for hwnd in hwnds}
+    for hwnd, name in classes.items():
+        if name != "ComboBox":
+            continue
+        count = user32.SendMessageW(hwnd, 0x0146, 0, 0)
+        if not (50 <= count <= 500):
+            continue
+        user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, ctypes.c_void_p]
+        n = user32.SendMessageW(hwnd, 0x0149, 0, None)
+        if n < 0 or n > 40:
+            user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+            continue
+        buf = ctypes.create_unicode_buffer(int(n) + 1)
+        user32.SendMessageW(hwnd, 0x0148, 0, ctypes.cast(buf, ctypes.c_void_p))
+        user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+        if buf.value != "全部":
+            continue
+        names: list[str] = []
+        user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, ctypes.c_void_p]
+        for index in range(1, int(count)):
+            n = user32.SendMessageW(hwnd, 0x0149, index, None)
+            if n < 0 or n > 40:
+                continue
+            item = ctypes.create_unicode_buffer(int(n) + 1)
+            user32.SendMessageW(hwnd, 0x0148, index, ctypes.cast(item, ctypes.c_void_p))
+            if _ACCOUNT_NAME.fullmatch(item.value):
+                names.append(item.value)
+        user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+        return names
+    return []
+
+
+def _write_mem(handle, addr: int, data: bytes) -> None:
+    kernel32.WriteProcessMemory.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.LPCVOID, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
+    ]
+    kernel32.WriteProcessMemory.restype = wintypes.BOOL
+    wrote = ctypes.c_size_t()
+    ok = kernel32.WriteProcessMemory(handle, ctypes.c_void_p(addr), data, len(data), ctypes.byref(wrote))
+    if not ok or wrote.value != len(data):
+        raise OSError(f"write {addr:#x} failed ({ctypes.get_last_error()})")
+
+
+def _cstring(handle, ptr: int) -> tuple[int, int, str] | None:
+    header = read(handle, ptr - 12, 12 + 32)
+    if len(header) < 16:
+        return None
+    refs, length, alloc = struct.unpack_from("<iii", header)
+    if not (1 <= refs <= 8 and 0 <= length <= 16 and length <= alloc <= 256):
+        return None
+    raw = header[12 : 12 + length]
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if text and _ACCOUNT_NAME.fullmatch(text) is None:
+        return None
+    return length, alloc, text
+
+
+def _account_string(handle, button: int) -> int | None:
+    """Address of the account CString the refresh button queries.
+
+    The button's CWnd keeps m_hWnd 0x20 bytes after its vtable, and the
+    account string sits 0x38 bytes before that hwnd.
+    """
+    needle = int(button).to_bytes(4, "little")
+    for base, size in regions(handle):
+        data = read(handle, base, size)
+        if len(data) < 0x40:
+            continue
+        start = 0
+        while True:
+            at = data.find(needle, start)
+            if at < 0:
+                break
+            start = at + 4
+            if at < 0x38 or at % 4:
+                continue
+            vtable = struct.unpack_from("<I", data, at - 0x20)[0]
+            if not (0x401000 <= vtable <= 0x7B0000):
+                continue
+            ptr = struct.unpack_from("<I", data, at - 0x38)[0]
+            if _cstring(handle, ptr) is None:
+                continue
+            return ptr
+    return None
+
+
+def _set_account(handle, ptr: int, alloc: int, account: str) -> None:
+    raw = account.encode("ascii")
+    if len(raw) >= alloc:
+        raise ValueError(account)
+    _write_mem(handle, ptr - 8, struct.pack("<i", len(raw)))
+    _write_mem(handle, ptr, raw + b"\x00")
+
+
+def _log_sizes() -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    folder = find_client()
+    if folder is None:
+        return sizes
+    day = time.strftime("%Y-%m-%d")
+    year, month, _day = day.split("-")
+    directory = folder / "log_files" / f"logfiles-{year}" / month / day
+    try:
+        paths = list(directory.glob("Rohonlog_*.log"))
+    except OSError:
+        return sizes
+    for path in paths:
+        try:
+            sizes[str(path)] = path.stat().st_size
+        except OSError:
+            continue
+    return sizes
+
+
+def _log_new(sizes: dict[str, int]) -> str:
+    chunks: list[str] = []
+    folder = find_client()
+    if folder is None:
+        return ""
+    day = time.strftime("%Y-%m-%d")
+    year, month, _day = day.split("-")
+    directory = folder / "log_files" / f"logfiles-{year}" / month / day
+    try:
+        paths = list(directory.glob("Rohonlog_*.log"))
+    except OSError:
+        return ""
+    for path in paths:
+        key = str(path)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        offset = sizes.get(key, 0)
+        if size < offset:
+            offset = 0
+        if size == offset:
+            continue
+        try:
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                chunks.append(handle.read().decode("gbk", "replace"))
+        except OSError:
+            continue
+        sizes[key] = size
+    return "".join(chunks)
+
+
+def _query_account(user32, handle, button: int, ptr: int, alloc: int, account: str, done: tuple[str, ...]) -> bool:
+    sizes = _log_sizes()
+    _set_account(handle, ptr, alloc, account)
+    user32.SendMessageW(button, 0x00F5, 0, 0)
+    marker = f"[{account}]"
+    deadline = time.perf_counter() + 8
+    seen = ""
+    while time.perf_counter() < deadline:
+        seen += _log_new(sizes)
+        if marker in seen and any(flag in seen for flag in done):
+            return True
+        time.sleep(0.05)
+    return marker in seen and any(flag in seen for flag in done)
+
+
+def load_missing_orders(only: list[str] | None = None, *, force: bool = False, include_orders: bool = True, on_progress=None) -> int:
+    """Query 成交明细, and 所有报单, for accounts the log does not have yet.
+
+    `only` limits the pass to those accounts. `force` queries them again even
+    when today's log already answered. Returns how many accounts were queried.
+    """
+    import logging
+
+    user32 = _user32()
+    trade_button = _refresh_button(user32, "同委托合计")
+    if not trade_button:
+        logging.info("order load skipped, trade refresh button not found")
+        return 0
+    pid = find_pid()
+    handle = kernel32.OpenProcess(0x0410 | 0x0020 | 0x0008, False, pid)
+    if not handle:
+        logging.info("order load skipped, cannot write the client (%s)", ctypes.get_last_error())
+        return 0
+    queried = 0
+    try:
+        trade_ptr = _account_string(handle, trade_button)
+        if trade_ptr is None:
+            logging.info("order load skipped, account field not found")
+            return 0
+        current = _cstring(handle, trade_ptr)
+        if current is None:
+            return 0
+        _length, alloc, original = current
+        saved = read(handle, trade_ptr - 12, 12 + alloc)
+        order_button = _refresh_button(user32, "强撤") if include_orders else None
+        order_ptr = _account_string(handle, order_button) if order_button else None
+        order_saved = None
+        order_alloc = 0
+        if order_ptr and order_ptr != trade_ptr:
+            order_now = _cstring(handle, order_ptr)
+            if order_now is None:
+                order_ptr = None
+            else:
+                order_alloc = order_now[1]
+                order_saved = read(handle, order_ptr - 12, 12 + order_alloc)
+        if only is None:
+            names = _combo_accounts(user32)
+        else:
+            names = [name for name in only if _ACCOUNT_NAME.fullmatch(name)]
+        _ORDER_LOG.poll()
+        have_trades = set(_ORDER_LOG.fills_by_account)
+        have_orders = set(_ORDER_LOG.by_account)
+        pending = []
+        for name in names:
+            need_trade = force or name not in have_trades
+            need_order = include_orders and (force or name not in have_orders)
+            if need_trade or need_order:
+                pending.append((name, need_trade, need_order))
+        logging.info("order load %s accounts", len(pending))
+        try:
+            for index, (name, need_trade, need_order) in enumerate(pending, start=1):
+                if need_trade and not _query_account(
+                    user32, handle, trade_button, trade_ptr, alloc, name,
+                    ("OnRspQryTrade finish", "查询成交单结束"),
+                ):
+                    logging.info("order load trade %s timed out", name)
+                if need_order and order_button and order_ptr:
+                    target = order_ptr
+                    target_alloc = alloc if target == trade_ptr else order_alloc
+                    if not _query_account(
+                        user32, handle, order_button, target, target_alloc, name,
+                        ("QryOrder finished", "OnRspQryOrder"),
+                    ):
+                        logging.info("order load orders %s timed out", name)
+                queried += 1
+                if index == 1 or index == len(pending) or index % 10 == 0:
+                    logging.info("order load %s/%s %s", index, len(pending), name)
+                    if on_progress is not None:
+                        on_progress()
+        finally:
+            if saved:
+                _write_mem(handle, trade_ptr - 12, saved)
+            if order_saved and order_ptr:
+                _write_mem(handle, order_ptr - 12, order_saved)
+            if original:
+                sizes = _log_sizes()
+                user32.SendMessageW(trade_button, 0x00F5, 0, 0)
+                marker = f"[{original}]"
+                deadline = time.perf_counter() + 8
+                seen = ""
+                while time.perf_counter() < deadline:
+                    seen += _log_new(sizes)
+                    if marker in seen and ("OnRspQryTrade finish" in seen or "查询成交单结束" in seen):
+                        break
+                    time.sleep(0.05)
+            logging.info("order load restored %s", original)
+    finally:
+        kernel32.CloseHandle(handle)
+    return queried
+
+
+def accounts_to_refresh(accounts: list[dict], *, min_gap: float = 20) -> list[str]:
+    """Accounts whose fee, close profit, or frozen margin just changed."""
+    now = time.perf_counter()
+    due: list[str] = []
+    for row in accounts:
+        name = row.get("account") or ""
+        if not name:
+            continue
+        key = (
+            round(float(row.get("fee") or 0), 2),
+            round(float(row.get("close") or 0), 2),
+            round(float(row.get("frozen_m") or 0), 2),
+        )
+        prev = _MONEY_SEEN.get(name)
+        _MONEY_SEEN[name] = key
+        if prev is None or prev == key:
+            continue
+        if now - _REFRESH_AT.get(name, 0) < min_gap:
+            continue
+        _REFRESH_AT[name] = now
+        due.append(name)
+    return due
 
 
 def main() -> None:

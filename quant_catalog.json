@@ -1,0 +1,8 @@
+{
+  "strategies": [
+    {
+      "id": "follow",
+      "name": "日间跟单策略"
+    }
+  ]
+}

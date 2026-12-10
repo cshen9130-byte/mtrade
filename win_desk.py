@@ -23,9 +23,12 @@ import tkinter.font as tkfont
 import tkinter.ttk as ttk
 from tkinter import filedialog, messagebox
 
+import app_paths
+import desk_auth
+import desk_update
 import live_positions as lp
 
-LOG = lp.Path(__file__).with_name("win_desk.log")
+LOG = app_paths.data_dir() / "win_desk.log"
 logging.basicConfig(
     filename=LOG,
     level=logging.INFO,
@@ -33,9 +36,17 @@ logging.basicConfig(
     encoding="utf-8",
 )
 
+if app_paths.frozen():
+    def _log_uncaught(etype, value, tb):
+        if etype is not SystemExit:
+            logging.error("unhandled", exc_info=(etype, value, tb))
+        sys.__excepthook__(etype, value, tb)
+
+    sys.excepthook = _log_uncaught
+
 RH = 28
 HH = 32
-THEME_FILE = lp.Path(__file__).with_name("desk_theme.json")
+THEME_FILE = app_paths.data_dir() / "desk_theme.json"
 THEMES = {
     "dark": {
         "BG": "#0e1218",
@@ -842,6 +853,7 @@ OPT_COLS = [
     ("buy_price", "买入价", 72, "e"),
     ("short_lots", "卖持仓", 64, "e"),
     ("sell_price", "卖出价", 72, "e"),
+    ("last", "现价", 72, "e"),
     ("prev_settle", "昨结算价", 80, "e"),
     ("hedge", "投机/套保", 76, "w"),
     ("trade_date", "成交日期", 96, "w"),
@@ -1215,14 +1227,18 @@ def sum_accounts(rows: list[dict]) -> dict:
 
 
 class Desk(tk.Tk):
-    def __init__(self):
+    def __init__(self, operator: str = ""):
         super().__init__()
         self.withdraw()
+        self._operator = operator
         self._theme = load_theme()
         use_theme(self._theme)
         self.configure(bg=BG)
         self._client = self._ensure_client()
-        self.title("操作账户")
+        title = "子账户深度观测分析及量化交易系统"
+        if operator:
+            title = f"{title}    {operator}"
+        self.title(title)
         self.geometry("1440x900")
         self.minsize(960, 640)
         self._queue: queue.Queue = queue.Queue()
@@ -1269,6 +1285,7 @@ class Desk(tk.Tk):
         self.state("zoomed")
         self.after(50, self._pump)
         threading.Thread(target=self._scan, daemon=True).start()
+        self.after(1500, self._startup_update_check)
 
     def _ensure_client(self) -> lp.Path | None:
         folder = lp.find_client()
@@ -1406,7 +1423,7 @@ class Desk(tk.Tk):
         self._style.theme_use("clam")
         self._paint_style()
 
-        logo_path = lp.Path(__file__).with_name("assets")
+        logo_path = app_paths.bundle_dir() / "assets"
         try:
             self._logo = tk.PhotoImage(file=str(logo_path / "logo.png"))
             self._logo_sm = tk.PhotoImage(file=str(logo_path / "logo-36.png"))
@@ -1416,25 +1433,14 @@ class Desk(tk.Tk):
             self._logo_sm = None
             logging.exception("logo failed")
 
-        bar = tk.Frame(self, bg=BAR, height=56)
+        bar = tk.Frame(self, bg=BAR, height=48)
         bar.pack(fill="x")
         bar.pack_propagate(False)
         self._bars.append(bar)
         if self._logo_sm is not None:
             logo = tk.Label(bar, image=self._logo_sm, bg=BAR)
-            logo.pack(side="left", padx=(14, 10))
+            logo.pack(side="left", padx=(14, 12))
             self._bars.append(logo)
-        titles = tk.Frame(bar, bg=BAR)
-        titles.pack(side="left", fill="y")
-        self._bars.append(titles)
-        title = tk.Label(titles, text="操作账户", bg=BAR, fg=INK, font=("Microsoft YaHei UI", 15))
-        title.pack(anchor="w", pady=(8, 0))
-        self._inks.append(title)
-        self._bars.append(title)
-        live = tk.Label(titles, text="实时风控", bg=BAR, fg=TEAL, font=("Microsoft YaHei UI", 8))
-        live.pack(anchor="w")
-        self._bars.append(live)
-        self._strips.append((live, "TEAL"))
 
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add("write", lambda *_: self._draw_accounts())
@@ -1451,15 +1457,14 @@ class Desk(tk.Tk):
             highlightbackground=LINE,
             highlightcolor=TEAL,
         )
-        self._entry.pack(side="left", padx=(28, 0), ipady=4)
-        search = tk.Label(bar, text="搜索账号", bg=BAR, fg=MUTED, font=("Microsoft YaHei UI", 8))
-        search.pack(side="left", padx=(8, 0))
-        self._bars.append(search)
-        self._mutes.append(search)
+        self._search_label = tk.Label(bar, text="搜索账号", bg=BAR, fg=MUTED, font=("Microsoft YaHei UI", 9))
+        self._bars.append(self._search_label)
+        self._mutes.append(self._search_label)
         self.scan_label = tk.Label(bar, text="正在读取…", bg=BAR, fg=MUTED, font=("Microsoft YaHei UI", 9))
         self.scan_label.pack(side="right", padx=16)
         self._bars.append(self.scan_label)
         self._mutes.append(self.scan_label)
+        self._show_account_search(True)
 
         self._content = tk.Frame(self, bg=BG)
         self._content.pack(fill="both", expand=True)
@@ -1523,9 +1528,9 @@ class Desk(tk.Tk):
             self._tab_buttons.append((button, sheet))
             self._sheets.append(sheet)
         self._page_stage = stage
-        self._show_page(self.trade_sheet, self._tab_buttons[0][0])
         self._menus = []
         self._build_option_page()
+        self._build_trade_pages()
 
         right = tk.Frame(middle, bg=PANEL)
         middle.add(right, stretch="always", minsize=480)
@@ -1558,6 +1563,10 @@ class Desk(tk.Tk):
         self.live_sheet.sort_dir = self.live_sort_dir
         self.live_sheet.pack(fill="both", expand=True)
         self.live_sheet.set_rows([], empty="")
+        for button, sheet in self._tab_buttons:
+            if sheet is self.pos_sheet:
+                self._show_page(sheet, button)
+                break
 
         status = tk.Frame(self, bg=BAR)
         status.pack(fill="x")
@@ -1570,6 +1579,17 @@ class Desk(tk.Tk):
         legend.pack(side="right", padx=14)
         self._bars.append(legend)
         self._mutes.append(legend)
+        if self._operator:
+            who = tk.Label(
+                status,
+                text=f"账户  {self._operator}",
+                bg=BAR,
+                fg=MUTED,
+                font=("Microsoft YaHei UI", 9),
+            )
+            who.pack(side="right", padx=(0, 8))
+            self._bars.append(who)
+            self._mutes.append(who)
         self._build_menu()
 
         self.after(150, lambda: self._place_sashes(outer, middle))
@@ -1626,6 +1646,7 @@ class Desk(tk.Tk):
             label="浅色模式", value="light", variable=self._theme_var, command=self._choose_theme,
         )
         settings.add_separator()
+        settings.add_command(label="更新", command=self._open_update)
         settings.add_command(label="融航路径…", command=self._change_client)
         help_menu = tk.Menu(root, tearoff=0)
         help_menu.add_command(label="关于", command=self._about)
@@ -1637,14 +1658,64 @@ class Desk(tk.Tk):
         function.add_radiobutton(
             label="期权", value="option", variable=self._view_var, command=self._choose_view,
         )
-        root.add_cascade(label="功能", menu=function)
+        trade = tk.Menu(root, tearoff=0)
+        quant = tk.Menu(trade, tearoff=0)
+        quant.add_radiobutton(
+            label="rx000", value="rx000", variable=self._view_var, command=self._choose_view,
+        )
+        quant.add_radiobutton(
+            label="rx222", value="rx222", variable=self._view_var, command=self._choose_view,
+        )
+        trade.add_cascade(label="量化交易", menu=quant)
+        root.add_cascade(label="观测", menu=function)
+        root.add_cascade(label="交易", menu=trade)
         root.add_cascade(label="系统", menu=system)
         root.add_cascade(label="设置", menu=settings)
         root.add_cascade(label="帮助", menu=help_menu)
         self.config(menu=root)
-        kept = [menu for menu in self._menus if menu not in (root, function, system, settings, help_menu)]
-        self._menus = [root, function, system, settings, help_menu, *kept]
+        built = (root, function, trade, quant, system, settings, help_menu)
+        kept = [menu for menu in self._menus if menu not in built]
+        self._menus = [*built, *kept]
         self._paint_menus()
+
+    def _open_update(self, pending: dict | None = None) -> None:
+        desk_update.open_dialog(
+            self,
+            colors={
+                "BG": BG,
+                "BAR": BAR,
+                "PANEL": PANEL,
+                "FIELD": FIELD,
+                "INK": INK,
+                "MUTED": MUTED,
+                "LINE": LINE,
+                "UP": UP,
+                "TEAL": TEAL,
+                "ON_TEAL": "#ffffff" if self._theme == "light" else "#06221c",
+            },
+            logo=self._logo_sm,
+            icon=self._logo,
+            pending=pending,
+            on_installed=self._close,
+        )
+
+    def _startup_update_check(self) -> None:
+        if not desk_update.auto_enabled():
+            return
+
+        def work() -> None:
+            try:
+                remote = desk_update.fetch_remote()
+            except desk_update.UpdateError as exc:
+                logging.info("auto update: %s", exc)
+                return
+            except Exception:
+                logging.exception("auto update check failed")
+                return
+            if desk_update.is_newer(remote) and not desk_update.can_install(remote):
+                self.after(0, lambda found=remote: self._open_update(found))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _build_option_page(self) -> None:
         self.opt_sort_key = ""
@@ -1771,14 +1842,64 @@ class Desk(tk.Tk):
         elif label == "成交日期":
             self._opt_date_box = menu
 
+    def _palette(self) -> dict:
+        return {
+            "BG": BG,
+            "PANEL": PANEL,
+            "BAR": BAR,
+            "ROW": ROW,
+            "PICK": PICK,
+            "LINE": LINE,
+            "FIELD": FIELD,
+            "INK": INK,
+            "MUTED": MUTED,
+            "UP": UP,
+            "DN": DN,
+            "GOLD": GOLD,
+            "TEAL": TEAL,
+        }
+
+    def _build_trade_pages(self) -> None:
+        from quant_page import QuantPage
+
+        self._quant_pages = {}
+        self._trade_pages = {}
+        for account in ("rx000", "rx222"):
+            page = QuantPage(self._content, account, self._palette())
+            self._trade_pages[account] = page
+            self._quant_pages[account] = page
+
+    def _hide_views(self) -> None:
+        self._desk_outer.pack_forget()
+        self._option_page.pack_forget()
+        for page in self._trade_pages.values():
+            page.pack_forget()
+
+    def _show_account_search(self, show: bool) -> None:
+        if show:
+            self._entry.pack(side="left", padx=(4, 0), ipady=3)
+            self._search_label.pack(side="left", padx=(8, 0))
+            return
+        self._entry.pack_forget()
+        self._search_label.pack_forget()
+
     def _choose_view(self) -> None:
-        if self._view_var.get() == "option":
-            self._desk_outer.pack_forget()
+        view = self._view_var.get()
+        self._hide_views()
+        self._show_account_search(view == "main")
+        if view == "option":
             self._option_page.pack(fill="both", expand=True)
             self.update_idletasks()
             self._draw_options()
             return
-        self._option_page.pack_forget()
+        page = self._trade_pages.get(view)
+        if page is not None:
+            page.pack(fill="both", expand=True)
+            self.update_idletasks()
+            shown = getattr(page, "notify_shown", None)
+            if shown is not None:
+                shown()
+            return
         self._desk_outer.pack(fill="both", expand=True, padx=8, pady=(8, 0))
         self.after(150, lambda: self._place_sashes(self._desk_outer, self._middle))
 
@@ -1893,6 +2014,7 @@ class Desk(tk.Tk):
             "buy_price": cell(price(raw["buy_price"])),
             "short_lots": cell(qty(raw["short_lots"]), short_color),
             "sell_price": cell(price(raw["sell_price"])),
+            "last": cell("" if not raw["last"] else price(raw["last"])),
             "prev_settle": cell(price(raw["prev_settle"])),
             "hedge": cell(raw["hedge"]),
             "trade_date": cell(raw["trade_date"]),
@@ -1990,6 +2112,10 @@ class Desk(tk.Tk):
         self._paint_menus()
         self._content.configure(bg=BG)
         self._option_page.configure(bg=BG)
+        for page in self._trade_pages.values():
+            page.configure(bg=BG)
+        for page in getattr(self, "_quant_pages", {}).values():
+            page.apply_theme(self._palette())
         for pane in self._panes:
             pane.configure(bg=BG)
         for widget in self._bars:
@@ -2071,7 +2197,8 @@ class Desk(tk.Tk):
         where = str(self._client) if self._client else "未设置"
         messagebox.showinfo(
             "关于",
-            "操作账户\n布局对照融航风控端。\n账户和当前持仓读自本机正在运行的风控端。\n\n融航目录：\n" + where,
+            "子账户深度观测分析及量化交易系统\n布局对照融航风控端。\n账户和当前持仓读自本机正在运行的风控端。\n\n"
+            f"登录账户：{self._operator}\n\n融航目录：\n" + where,
         )
 
     def _sort_positions(self, key: str) -> None:
@@ -2741,25 +2868,14 @@ class Desk(tk.Tk):
             },
         }
 
-    def _order_key(self, row: dict) -> tuple:
-        return (
-            row.get("account", ""),
-            row.get("instrument", ""),
-            row.get("order_id", ""),
-            row.get("order_ref", ""),
-            row.get("when", ""),
-            row.get("price", ""),
-        )
-
     def _keep_orders(self, orders: list[dict]) -> None:
         # Ronghang drops 报单 when that grid is no longer the one on screen.
         # An empty read must not wipe orders this desk has already shown.
+        # A non-empty read is the whole book (memory, plus the logs), so it
+        # replaces. Merging would keep a row whose price changed under a second key.
         if not orders:
             return
-        kept = {self._order_key(row): row for row in self.orders}
-        for row in orders:
-            kept[self._order_key(row)] = row
-        self.orders = list(kept.values())
+        self.orders = orders
 
     def _stamp_expiry(self, positions: list[dict]) -> None:
         for row in positions:
@@ -2931,23 +3047,31 @@ class Desk(tk.Tk):
         self._queue.put(("ok", payload))
 
     def _scan(self) -> None:
-        exe = lp.Path(sys.executable)
-        if exe.name.lower() == "pythonw.exe":
-            exe = exe.with_name("python.exe")
-        script = str(lp.Path(__file__).resolve())
+        # The installed program is this exe. It has no separate Python, and the
+        # scanner has to be a console process so its readings can be piped back.
+        if app_paths.frozen():
+            command = [sys.executable, "--scan"]
+            workdir = str(lp.Path(sys.executable).resolve().parent)
+        else:
+            exe = lp.Path(sys.executable)
+            if exe.name.lower() == "pythonw.exe":
+                exe = exe.with_name("python.exe")
+            command = [str(exe), str(lp.Path(__file__).resolve()), "--scan"]
+            workdir = str(lp.Path(__file__).resolve().parent)
         while not self._stop.is_set():
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUNBUFFERED"] = "1"
             try:
                 proc = subprocess.Popen(
-                    [str(exe), script, "--scan"],
+                    command,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    cwd=str(lp.Path(__file__).resolve().parent),
+                    cwd=workdir,
                     env=env,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                     bufsize=1,
@@ -3074,6 +3198,7 @@ def scan_once() -> None:
                 return
             publish_deals(trades, orders, local_orders, 0.0)
 
+        loaded_orders = False
         while True:
             started = time.perf_counter()
             accounts, positions, fills, trades, orders, local_orders = lp.snapshot(
@@ -3096,6 +3221,26 @@ def scan_once() -> None:
             # The scan image is seconds old. Reread stored P&L before the first paint.
             lp.retick(handle, accounts, positions)
             _emit(accounts, positions, time.perf_counter() - started, fills, trades, orders, local_orders)
+            if not loaded_orders:
+                # First pass asks the risk client for every account. Later
+                # passes only ask again when that account's money shows a new
+                # fill or a new working order.
+                loaded_orders = True
+                logging.info("order load begin")
+
+                def pull() -> None:
+                    pulled_trades, pulled_orders, pulled_local = lp.pack_deals({}, {}, {})
+                    publish_deals(pulled_trades, pulled_orders, pulled_local, 0.0)
+
+                lp.load_missing_orders(on_progress=pull)
+                logging.info("order load end")
+                started = time.perf_counter()
+                trades, orders, local_orders = lp.deal_book(
+                    handle, pump=pump, live_accounts=accounts,
+                )
+                publish_deals(trades, orders, local_orders, time.perf_counter() - started)
+                lp.retick(handle, accounts, positions)
+                lp.accounts_to_refresh(accounts)
             deadline = time.perf_counter() + 60
             # Ronghang keeps 成交明细 only for the account it last queried.
             # Keep rereading that book through the pause. One look used to
@@ -3109,6 +3254,14 @@ def scan_once() -> None:
                         handle, pump=pump, live_accounts=accounts,
                     )
                     publish_deals(trades, orders, local_orders, time.perf_counter() - started)
+                    due = lp.accounts_to_refresh(accounts)
+                    if due:
+                        lp.load_missing_orders(due[:1], force=True)
+                        started = time.perf_counter()
+                        trades, orders, local_orders = lp.deal_book(
+                            handle, pump=pump, live_accounts=accounts,
+                        )
+                        publish_deals(trades, orders, local_orders, time.perf_counter() - started)
                     deals_at = time.perf_counter() + 2
                     continue
                 started = time.perf_counter()
@@ -3130,7 +3283,10 @@ def main() -> None:
         scan_once()
         return
     enable_dpi()
-    app = Desk()
+    operator = desk_auth.require_login()
+    if not operator:
+        return
+    app = Desk(operator)
     app.mainloop()
 
 

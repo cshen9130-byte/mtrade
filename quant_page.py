@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import queue
-import shutil
 import subprocess
 import sys
 import threading
@@ -18,6 +17,13 @@ from tkinter import messagebox
 import app_paths
 
 SERVER = Path(r"D:\coding\mom_trading_server")
+# Orders are placed by quant_service on the ECS, never by a copy on this PC.
+# The desk reaches that service through an SSH tunnel to its localhost port.
+TRADING_SSH = "trading-ecs"
+TRADING_HOST = "izu599vtldpfiiz"
+TUNNEL_PORT = 8772
+REMOTE_PORT = 8771
+_SSH = Path(r"C:\Windows\System32\OpenSSH\ssh.exe")
 if str(SERVER) not in sys.path:
     sys.path.insert(0, str(SERVER))
 
@@ -42,6 +48,8 @@ def _catalog_path() -> Path:
 
 _revive_lock = threading.Lock()
 _revive_not_before = 0.0
+_tunnel_lock = threading.Lock()
+_tunnel_proc = None
 UI = ("Microsoft YaHei UI", 9)
 UI_B = ("Microsoft YaHei UI", 10)
 UI_S = ("Microsoft YaHei UI", 8)
@@ -70,6 +78,56 @@ def _save_catalog(rows: list[dict]) -> None:
         json.dumps({"strategies": rows}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+
+def _ssh_bin() -> str:
+    return str(_SSH if _SSH.is_file() else "ssh")
+
+
+def _is_trading_server(health: dict) -> bool:
+    host = str(health.get("host") or "").lower()
+    return health.get("service") == "quant" and host == TRADING_HOST
+
+
+def _start_remote_service() -> None:
+    """Ask the ECS scheduled task to run quant_service. A second start exits."""
+    subprocess.Popen(
+        [
+            _ssh_bin(),
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=15",
+            TRADING_SSH,
+            "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\mom_trading\\start_quant.ps1",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=0x08000000,
+    )
+
+
+def _start_tunnel() -> None:
+    """Forward this PC's 8772 to the service on the trading server."""
+    global _tunnel_proc
+    with _tunnel_lock:
+        if _tunnel_proc is not None and _tunnel_proc.poll() is None:
+            return
+        _tunnel_proc = subprocess.Popen(
+            [
+                _ssh_bin(),
+                "-o", "BatchMode=yes",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=4",
+                "-N",
+                "-L", "127.0.0.1:%s:127.0.0.1:%s" % (TUNNEL_PORT, REMOTE_PORT),
+                TRADING_SSH,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000,
+        )
 
 
 class QuantPage(tk.Frame):
@@ -200,7 +258,7 @@ class QuantPage(tk.Frame):
         title.pack(side="left", padx=10, pady=6)
         self._bars.append(title)
         self._inks.append(title)
-        self.link = tk.Label(run_head, text="交易服务未连接", bg=colors["BAR"], fg=colors["MUTED"], font=UI_S)
+        self.link = tk.Label(run_head, text="交易服务器未连接", bg=colors["BAR"], fg=colors["MUTED"], font=UI_S)
         self.link.pack(side="left", padx=8)
         self._bars.append(self.link)
         self._mutes.append(self.link)
@@ -870,7 +928,7 @@ class QuantPage(tk.Frame):
             extra = "\n其余信号这次不提交。"
         agreed = messagebox.askokcancel(
             "发送执行",
-            "账户 %s\n多头 %s %s %s 手\n空头 %s %s %s 手\n\n%s%s\n\n确认交给交易服务？"
+            "账户 %s\n多头 %s %s %s 手\n空头 %s %s %s 手\n\n%s%s\n\n确认交给交易服务器 47.102.251.152？这组单不在这台电脑上下。"
             % (
                 self.account,
                 long["name"],
@@ -969,7 +1027,7 @@ class QuantPage(tk.Frame):
     def _do(self, job) -> None:
         kind = job[0]
         if not self._ensure_server():
-            self._inbox.put(("notice", "交易服务没连上"))
+            self._inbox.put(("notice", "交易服务器没连上"))
             return
         if kind == "create":
             payload = self._post("/api/runs", {"account": self.account, "strategy": "follow"})
@@ -986,7 +1044,7 @@ class QuantPage(tk.Frame):
                 return
             payload = self._post("/api/runs/%s/signal" % run["id"], {"text": job[1]})
             if payload.get("ok"):
-                self._inbox.put(("notice", "信号已交给交易服务"))
+                self._inbox.put(("notice", "信号已交给交易服务器"))
                 self._inbox.put(("clean", None))
             else:
                 self._inbox.put(("notice", payload.get("error") or "没有送出"))
@@ -1020,7 +1078,7 @@ class QuantPage(tk.Frame):
 
     def _refresh(self) -> None:
         health = self._get("/api/health")
-        online = bool(health.get("ok") and health.get("service") == "quant")
+        online = _is_trading_server(health)
         runs = []
         if online:
             payload = self._get("/api/runs?account=%s" % self.account)
@@ -1034,46 +1092,24 @@ class QuantPage(tk.Frame):
             if now < _revive_not_before:
                 return
             _revive_not_before = now + 5
-        health = self._get("/api/health")
-        if health.get("service") == "quant":
+        if _is_trading_server(self._get("/api/health")):
             return
         self._ensure_server()
 
     def _ensure_server(self) -> bool:
-        health = self._get("/api/health")
-        if health.get("service") == "quant":
+        """Connect to the trading server. Never starts quant_service on this PC."""
+        if _is_trading_server(self._get("/api/health")):
             return True
-        service = SERVER / "quant_service.py"
-        if not service.is_file():
-            return False
-        # An installed build must not start itself as the quant service.
-        python = sys.executable if not app_paths.frozen() else shutil.which("python")
-        if not python:
-            return False
-        runtime = SERVER / "runtime"
-        runtime.mkdir(parents=True, exist_ok=True)
-        log_path = runtime / "spawn.log"
-        flags = 0x08000000 | 0x00000200 | 0x01000000
-        with log_path.open("a", encoding="utf-8") as handle:
-            subprocess.Popen(
-                [python, "-u", str(service)],
-                cwd=str(SERVER),
-                creationflags=flags,
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-            )
-        for _ in range(20):
-            time.sleep(0.15)
-            health = self._get("/api/health")
-            if health.get("service") == "quant":
+        _start_remote_service()
+        _start_tunnel()
+        for _ in range(40):
+            time.sleep(0.25)
+            if _is_trading_server(self._get("/api/health")):
                 return True
         return False
 
     def _endpoint(self) -> str:
-        port = 8771 if signal_rules is None else signal_rules.PORT
-        host = "127.0.0.1" if signal_rules is None else signal_rules.HOST
-        return "http://%s:%s" % (host, port)
+        return "http://127.0.0.1:%s" % TUNNEL_PORT
 
     def _get(self, path: str) -> dict:
         try:
@@ -1098,7 +1134,7 @@ class QuantPage(tk.Frame):
             except (json.JSONDecodeError, OSError):
                 return {"ok": False, "error": "服务返回 %s" % exc.code}
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-            return {"ok": False, "error": "交易服务没连上"}
+            return {"ok": False, "error": "交易服务器没连上"}
 
     def _drain(self) -> None:
         try:
@@ -1108,9 +1144,9 @@ class QuantPage(tk.Frame):
                     self._online = bool(payload.get("online"))
                     self._runs = list(payload.get("runs") or [])
                     if self._online:
-                        self.link.configure(text="交易服务已连接", fg=self.palette["TEAL"])
+                        self.link.configure(text="交易服务器已连接", fg=self.palette["TEAL"])
                     else:
-                        self.link.configure(text="交易服务未连接", fg=self.palette["UP"])
+                        self.link.configure(text="交易服务器未连接", fg=self.palette["UP"])
                     self._render()
                 elif kind == "notice":
                     self._set_notice(payload or "")

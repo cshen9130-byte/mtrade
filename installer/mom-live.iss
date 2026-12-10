@@ -40,4 +40,4 @@ Name: "{group}\卸载 子账户深度观测分析及量化交易系统"; Filenam
 Name: "{autodesktop}\子账户深度观测分析及量化交易系统"; Filename: "{app}\MomLive.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\MomLive.exe"; Description: "启动 子账户深度观测分析及量化交易系统"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\MomLive.exe"; Description: "启动 子账户深度观测分析及量化交易系统"; Flags: nowait postinstall skipifsilent runascurrentuser

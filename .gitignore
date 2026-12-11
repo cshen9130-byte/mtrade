@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.log
 ronghang.json
+var_model.json
 desk_login.json
 desk_update.json
 build/

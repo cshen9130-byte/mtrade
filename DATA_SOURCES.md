@@ -1,0 +1,59 @@
+# Where each part of the desk gets its data
+
+The desk has two data sources. They stay separate. A screen that watches the book does not read the trading server, and a screen that arms a strategy does not read this computer’s Ronghang memory.
+
+## This computer: Ronghang memory
+
+These screens read the Ronghang risk client that is running on **this PC**. The process has to be administrator or it cannot open the client’s memory. The window then stays on “正在读取…” with empty grids. That empty screen is a failed local read. It is not a sign that the trading server has no accounts.
+
+The client path is the one saved under 设置 → 融航路径. The reader is `live_positions.py`, driven by `win_desk.py --scan`.
+
+| Screen | What it shows |
+|---|---|
+| 观测 → 主界面, top grid | 操作账户: equity, margin, balance, available |
+| 主界面, 当前持仓 | Positions in the risk client’s own memory |
+| 主界面, 持仓明细 | Position detail derived from that same memory |
+| 主界面, 成交明细 | Fills the risk client already has |
+| 主界面, 所有报单 and 全部报单 / 已成交 | Orders the risk client already has |
+| 主界面, 本地报单 | Local orders from the same client |
+| 观测 → 期权 | Option rows from the same client. 成交日期 is the open date on the position-detail row in that memory. The client only keeps that detail for the account it last refreshed, so the other rows take 实际成交日期 from `mom_options_position_details` on the system Postgres at 8.154.33.143, through the local tunnel. A contract the statement does not list was opened after that statement, and the date is the current trading day. |
+
+Do not replace these with a query to `47.102.251.152`. Do not invent a second copy of the book from the server’s order service.
+
+## Trading server: strategy control
+
+量化交易 runs on the Alibaba Cloud Windows server **47.102.251.152** (SSH host `trading-ecs`, files in `C:\mom_trading`). The desk only edits and displays. The server is the only machine that sends these orders.
+
+| Screen | What it does |
+|---|---|
+| 交易 → 量化交易 → rx000 | Arm, pause, withdraw, and show the follow strategy for rx000 |
+| 交易 → 量化交易 → rx222 | Show and control the mirror that copies rx000 onto rx222 |
+
+The service is `quant_service.py` on that server, bound to `127.0.0.1:8771`, kept up by the scheduled task `MomQuantService`. The desk reaches it through an SSH tunnel. It does not listen on the public IP. Status, the signal text, open state, close state, and the fill line all come from that service’s `C:\mom_trading\runtime\state.json`.
+
+Sending a signal, pausing, resuming, or withdrawing writes to that server. Closing the desk does not cancel an order the server has already accepted. The server still opens at the stored time and still closes at the stored time.
+
+`signal_execute.py` on the server is what logs into Ronghang and sends the pair. `follow_rx000.py` on the server is the rx222 mirror. Both already run there. Do not start a second `quant_service.py` or a second `follow_rx000.py` on this PC. A local copy will trade the same signal again.
+
+This PC may still have a logon task `MomQuantService` that runs `quant_service_watch.ps1` and listens on local port 8771. That process is not the book of record. The quant pages must keep talking to `47.102.251.152`. Do not point them back at `127.0.0.1:8771` on this computer.
+
+## Do not send an order the server already sent
+
+Read the server’s `open_state` and `close_state` before designing a retry, a restart, or a “sync”.
+
+- `open_state` of `sent` or `already` means the open already went out. Show that status. Do not open the pair again.
+- `close_state` of `pending` means the server still intends to close at `close_at`. Leave that schedule alone unless the user asks to withdraw it.
+- Restarting the server service reloads `state.json`. It must not place a second open for a run whose open was already sent.
+
+The night of 2026-12-10 is the example. The server filled it at 21:00:02 and recorded it as sent:
+
+- rx000 bought 13 PB2701 at 15645, all 13 filled
+- rx000 sold 2 CU2701 at 94190, both filled
+- rx222’s mirror on the server copied those orders
+- the close stayed scheduled for 2026-12-11 14:55
+
+Showing that run in the quant page means displaying the server’s message (`买 pb2701 13 手，成 13；卖 cu2701 2 手，成 2`) and the pending close. It does not mean submitting the pair again from this PC.
+
+## What is not either of those sources
+
+设置 → 更新 checks the desk installer at `https://8.154.33.143`. That host is not the trading server and it does not hold strategy state. Its Postgres does hold the settlement 期权持仓明细, and the option screen reads 实际成交日期 from there when Ronghang memory has no open date for the row.

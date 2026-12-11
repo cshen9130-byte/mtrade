@@ -12,7 +12,9 @@ import bisect
 import csv
 import ctypes
 import json
+import logging
 import os
+import sqlite3
 import re
 import string
 import struct
@@ -470,6 +472,48 @@ def config_path() -> Path | None:
         return None
     path = folder / "config.dat"
     return path if path.is_file() else None
+
+
+_BOOK_CACHE: tuple[str, float, set[str]] | None = None
+
+
+def operator_accounts() -> set[str]:
+    """Account ids on the 操作账户 grid.
+
+    The client stores that list in VirAccount. The memory scan also accepts
+    other money records (a fund-level account, a leftover copy). One of those
+    was carrying the same figure in 动态权益 and 持盈, so the 持盈 total sat
+    above Ronghang while 保证金, 平盈 and 手续费 still matched.
+    """
+    global _BOOK_CACHE
+    path = config_path()
+    if path is None:
+        return set()
+    try:
+        stamp = path.stat().st_mtime
+    except OSError:
+        return set()
+    key = str(path)
+    if _BOOK_CACHE is not None and _BOOK_CACHE[0] == key and _BOOK_CACHE[1] == stamp:
+        return _BOOK_CACHE[2]
+    names: set[str] = set()
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return set()
+    try:
+        con.text_factory = lambda raw: raw.decode("gbk", "replace") if isinstance(raw, bytes) else str(raw)
+        for (account,) in con.execute("SELECT account FROM VirAccount"):
+            text = str(account or "").strip().lower()
+            if text:
+                names.add(text)
+    except sqlite3.Error:
+        return set()
+    finally:
+        con.close()
+    _BOOK_CACHE = (key, stamp, names)
+    return names
 
 
 def read(handle, address: int, size: int) -> bytes:
@@ -2036,9 +2080,12 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
                         row["account"] = account
                         row["_addr"] = base + off + PTR_BACK
                         filled = sum(1 for value in row.values() if isinstance(value, float) and value)
-                        prev = best.get(account)
+                        # rx000 and RX000 are the same 操作账户. A second spelling
+                        # would be summed again into 持盈 and 动态权益.
+                        key = account.lower()
+                        prev = best.get(key)
                         if prev is None or filled > prev[0] or (filled == prev[0] and base + off > prev[1]):
-                            best[account] = (filled, base + off, row)
+                            best[key] = (filled, base + off, row)
             vkey = vkeys.get(ptr)
             if vkey is not None:
                 pos = parse_virtual(image, data, off, *vkey)
@@ -2104,6 +2151,14 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
                 if prev_local is None or order["_addr"] > prev_local["_addr"]:
                     local_orders[order_ident] = order
     rows = [item[2] for item in best.values()]
+    book = operator_accounts()
+    if book:
+        visible = [row for row in rows if row["account"].lower() in book]
+        if visible:
+            dropped = sorted(row["account"] for row in rows if row["account"].lower() not in book)
+            if dropped:
+                logging.info("outside 操作账户: %s", ", ".join(dropped))
+            rows = visible
     rows.sort(key=lambda row: (-row["equity"], row["account"]))
     if pump is not None and rows:
         pump(rows)

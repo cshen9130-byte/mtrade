@@ -76,7 +76,7 @@ datas = [
     (str(root / "quant_catalog.json"), "."),
     (str(root / "assets"), "assets"),
 ]
-hidden = ["app_paths", "desk_auth", "desk_update", "live_positions", "quant_page"]
+hidden = ["app_paths", "desk_auth", "desk_update", "live_positions", "option_open_dates", "psycopg2", "quant_page", "var_page"]
 
 a = Analysis(
     [str(root / "win_desk.py")],

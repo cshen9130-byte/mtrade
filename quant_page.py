@@ -147,6 +147,7 @@ class QuantPage(tk.Frame):
         self._user_picked = False
         self._running_ids: tuple[str, ...] = ()
         self._multiple_dirty = False
+        self._ticks_dirty = False
         self._strategy_sig = None
         self._run_sig = None
         self._drag = None
@@ -288,10 +289,11 @@ class QuantPage(tk.Frame):
             self.signal_form,
             text=(
                 "每日一组，一多一空，上期所有色：CU 铜、AL 铝、ZN 锌、PB 铅、NI 镍、SN 锡。"
-                "交易日期是日盘那天。这一交易日从前一晚 21:00 开始，当天 14:55 平今，收盘前 5 分钟。"
-                "所以 12-11 的信号在 12-10 晚上 21:00 开仓。周六日盘从周五 21:00 开始。"
-                "休市日和节后没有夜盘的交易日不会下单。过了 21:00 不再补开。"
-                "若 rx000 镜像跟单还在跑，新开的 rx000 单会被再复制到 rx222。"
+                "交易日期是日盘那天。开仓窗口是前一晚 21:00 到 21:10，两腿行情都到了就一起开，过了 21:10 不再补开。"
+                "当天 14:55 平今。所以 12-11 的信号在 12-10 晚上这个窗口开仓。周六日盘从周五 21:00 开始。"
+                "休市日和节后没有夜盘的交易日不会下单。"
+                "rx222 的跟单若在服务器上跑着，这对单不会按 rx000 的价格立刻复制："
+                "它要等任一腿比 rx000 的价格有利若干跳，再两腿按当时市价一起下。跳数在 rx222 的账户跟单策略里设置。"
             ),
             bg=colors["PANEL"],
             fg=colors["MUTED"],
@@ -348,7 +350,15 @@ class QuantPage(tk.Frame):
         self._panels.append(self.mirror_form)
         self.mirror_rules = tk.Label(
             self.mirror_form,
-            text="复制 rx000 的报单到本账户。倍数 1 是同样手数，倍数 2 是 rx000 下 1 手本账户下 2 手。已报出的单不会因为改倍数而改量。",
+            text=(
+                "在服务器上跟 rx000，不在这台电脑上下单。启动时已经在簿上的单不跟。"
+                "单独一笔开仓比 rx000 被动下面设置的跳数。"
+                "15 秒内一多一空，哪怕不同合约，先不挂单，等任一腿比 rx000 有利同样的跳数，再两腿按当时市价一起下。"
+                "同一合约、同样手数、3 秒内的反向开仓按市价立即下。"
+                "平仓只平这台跟单自己开过的那一侧。"
+                "倍数 1 是同样手数。已经跟出的单不因改倍数或改跳数而改量改价。"
+                "暂停后，还没开始跟的新单不再跟；已经在等的价差单仍会按上面的规则下出。"
+            ),
             bg=colors["PANEL"],
             fg=colors["MUTED"],
             font=UI_S,
@@ -385,6 +395,42 @@ class QuantPage(tk.Frame):
         self.multiple_box.pack(side="left", padx=(10, 8))
         self._fields.append(self.multiple_box)
         self.b_multiple = self._button(multiple_row, "应用倍数", self._apply_multiple, primary=True)
+        ticks_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
+        ticks_row.pack(fill="x", pady=(8, 0))
+        self._panels.append(ticks_row)
+        ticks_label = tk.Label(ticks_row, text="跳数偏好", bg=colors["PANEL"], fg=colors["INK"], font=UI)
+        ticks_label.pack(side="left")
+        self._inks.append(ticks_label)
+        self.ticks_var = tk.StringVar(value="3")
+        self.ticks_var.trace_add("write", self._mark_ticks)
+        self.ticks_box = tk.Spinbox(
+            ticks_row,
+            from_=0,
+            to=10,
+            textvariable=self.ticks_var,
+            width=6,
+            font=UI,
+            bg=colors["FIELD"],
+            fg=colors["INK"],
+            buttonbackground=colors["BAR"],
+            relief="flat",
+            justify="center",
+            highlightthickness=1,
+            highlightbackground=colors["LINE"],
+        )
+        self.ticks_box.pack(side="left", padx=(10, 8))
+        self._fields.append(self.ticks_box)
+        self.b_ticks = self._button(ticks_row, "应用跳数", self._apply_ticks, primary=True)
+        self.ticks_hint = tk.Label(
+            self.mirror_form,
+            text="单腿被动 3 跳；价差有利 3 跳才一起下",
+            bg=colors["PANEL"],
+            fg=colors["TEAL"],
+            font=UI,
+            anchor="w",
+        )
+        self.ticks_hint.pack(fill="x", pady=(8, 0))
+        self._panels.append(self.ticks_hint)
         self.mirror_hint = tk.Label(
             self.mirror_form,
             text="rx000 下 1 手，本账户下 1 手",
@@ -490,7 +536,7 @@ class QuantPage(tk.Frame):
     def _list_items(self) -> list[dict]:
         items = []
         if self.account == "rx222":
-            items.append({"id": "mirror", "name": "账户跟单策略", "hint": "复制 rx000 报单"})
+            items.append({"id": "mirror", "name": "账户跟单策略", "hint": "跟 rx000，价差等 3 跳"})
         follow = self._strategy()
         items.append({"id": "follow", "name": follow["name"], "hint": "夜盘对冲  ·  右键可改名"})
 
@@ -539,6 +585,7 @@ class QuantPage(tk.Frame):
         selected = self._mirror_run() if kind == "mirror" else self._run()
         if kind == "mirror":
             self._sync_multiple(selected or {})
+            self._sync_ticks(selected or {})
         payload = {"runs": runs, "kind": kind, "name": strategy["name"]}
         run_sig = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         theme = self.palette["PANEL"]
@@ -606,6 +653,42 @@ class QuantPage(tk.Frame):
             return
         self._jobs.put(("multiple", number))
 
+    def _mark_ticks(self, *_args) -> None:
+        hint = getattr(self, "ticks_hint", None)
+        if hint is None:
+            return
+        self._ticks_dirty = True
+        try:
+            number = int(float(self.ticks_var.get()))
+        except (TypeError, ValueError):
+            number = 3
+        if number < 0:
+            number = 0
+        if number > 10:
+            number = 10
+        hint.configure(text="单腿被动 %s 跳；价差有利 %s 跳才一起下" % (number, number))
+
+    def _sync_ticks(self, run: dict) -> None:
+        if self._ticks_dirty:
+            return
+        number = run.get("ticks")
+        number = 3 if number is None else int(number)
+        if self.ticks_var.get() != str(number):
+            self.ticks_var.set(str(number))
+            self._ticks_dirty = False
+        self.ticks_hint.configure(text="单腿被动 %s 跳；价差有利 %s 跳才一起下" % (number, number))
+
+    def _apply_ticks(self) -> None:
+        try:
+            number = int(float(self.ticks_var.get()))
+        except (TypeError, ValueError):
+            self._set_notice("跳数要是 0 到 10 的整数")
+            return
+        if number < 0 or number > 10:
+            self._set_notice("跳数要是 0 到 10 的整数")
+            return
+        self._jobs.put(("ticks", number))
+
     def _fill_strategies(self, items: list[dict], selected: str) -> None:
         colors = self.palette
         for child in self.strategy_box.winfo_children():
@@ -667,8 +750,10 @@ class QuantPage(tk.Frame):
             tk.Label(top, text=status, bg=colors["FIELD"], fg=tone, font=UI).pack(side="right")
             if mirror:
                 multiple = int(run.get("multiple") or 1)
-                summary = "复制 rx000 的报单"
-                when = "倍数 %s：rx000 下 1 手，本账户下 %s 手" % (multiple, multiple)
+                ticks = run.get("ticks")
+                ticks = 3 if ticks is None else int(ticks)
+                summary = "跟 rx000。价差单等 %s 跳有利再一起下" % ticks
+                when = "倍数 %s，跳数 %s：rx000 下 1 手，本账户下 %s 手" % (multiple, ticks, multiple)
             else:
                 signal = run.get("signal") or {}
                 if signal:
@@ -894,7 +979,7 @@ class QuantPage(tk.Frame):
             colors["INK"],
         )
         if chosen["mode"] == "full":
-            self._line("前一晚 21:00 两腿一起开仓，交易日 14:55 一起平今。", colors["TEAL"])
+            self._line("21:00 到 21:10 两腿行情齐了就一起开仓，交易日 14:55 一起平今。", colors["TEAL"])
         else:
             self._line("夜盘已过，不会补开仓。仓还在的话，只在平仓时间平今。", colors["GOLD"])
         for other in parsed.get("others") or []:
@@ -1061,6 +1146,14 @@ class QuantPage(tk.Frame):
                 self._inbox.put(("multiple-saved", run.get("multiple") or job[1]))
             else:
                 self._inbox.put(("notice", payload.get("error") or "倍数没有改成"))
+        elif kind == "ticks":
+            payload = self._post("/api/runs/rx222-mirror/ticks", {"ticks": job[1]})
+            if payload.get("ok"):
+                run = payload.get("run") or {}
+                saved = run.get("ticks")
+                self._inbox.put(("ticks-saved", job[1] if saved is None else saved))
+            else:
+                self._inbox.put(("notice", payload.get("error") or "跳数没有改成"))
         else:
             payload = self._post("/api/runs/%s/%s" % (job[1], kind), {})
             if payload.get("ok"):
@@ -1157,6 +1250,11 @@ class QuantPage(tk.Frame):
                     self.multiple_var.set(str(payload))
                     self._multiple_dirty = False
                     self._set_notice("已改为 %s 倍。rx000 下 1 手，本账户下 %s 手" % (payload, payload))
+                elif kind == "ticks-saved":
+                    self._ticks_dirty = False
+                    self.ticks_var.set(str(payload))
+                    self._ticks_dirty = False
+                    self._set_notice("跳数偏好已改为 %s。单腿被动 %s 跳，价差有利 %s 跳才一起下" % (payload, payload, payload))
         except queue.Empty:
             pass
         self.after(200, self._drain)

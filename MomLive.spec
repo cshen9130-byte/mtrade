@@ -76,7 +76,7 @@ datas = [
     (str(root / "quant_catalog.json"), "."),
     (str(root / "assets"), "assets"),
 ]
-hidden = ["app_paths", "desk_auth", "desk_update", "exposure_page", "live_positions", "option_open_dates", "psycopg2", "quant_page", "var_page"]
+hidden = ["app_paths", "desk_auth", "desk_link", "desk_update", "exposure_page", "live_positions", "option_open_dates", "psycopg2", "quant_page", "signal_rules", "var_page"]
 
 a = Analysis(
     [str(root / "win_desk.py")],
@@ -108,7 +108,9 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    uac_admin=True,
+    # asInvoker. requireAdministrator paints the UAC shield on the shortcut.
+    # The installed app relaunches itself elevated from win_desk instead.
+    uac_admin=False,
     icon=str(ico),
     version=str(version_file),
 )

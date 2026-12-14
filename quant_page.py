@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import queue
 import re
-import subprocess
-import sys
 import threading
 import time
 import tkinter as tk
@@ -16,17 +14,12 @@ from pathlib import Path
 from tkinter import messagebox
 
 import app_paths
+import desk_auth
 
-SERVER = Path(r"D:\coding\mom_trading_server")
 # Orders are placed by quant_service on the ECS, never by a copy on this PC.
-# The desk reaches that service through an SSH tunnel to its localhost port.
-TRADING_SSH = "trading-ecs"
+# The desk calls the website API. That host checks the login and forwards
+# to the service. This computer does not SSH to the trading server.
 TRADING_HOST = "izu599vtldpfiiz"
-TUNNEL_PORT = 8772
-REMOTE_PORT = 8771
-_SSH = Path(r"C:\Windows\System32\OpenSSH\ssh.exe")
-if str(SERVER) not in sys.path:
-    sys.path.insert(0, str(SERVER))
 
 try:
     import signal_rules
@@ -47,10 +40,6 @@ def _catalog_path() -> Path:
     return dest
 
 
-_revive_lock = threading.Lock()
-_revive_not_before = 0.0
-_tunnel_lock = threading.Lock()
-_tunnel_proc = None
 UI = ("Microsoft YaHei UI", 9)
 UI_B = ("Microsoft YaHei UI", 10)
 UI_S = ("Microsoft YaHei UI", 8)
@@ -169,54 +158,9 @@ def _hold_due() -> bool:
         return True
 
 
-def _ssh_bin() -> str:
-    return str(_SSH if _SSH.is_file() else "ssh")
-
-
 def _is_trading_server(health: dict) -> bool:
     host = str(health.get("host") or "").lower()
     return health.get("service") == "quant" and host == TRADING_HOST
-
-
-def _start_remote_service() -> None:
-    """Ask the ECS scheduled task to run quant_service. A second start exits."""
-    subprocess.Popen(
-        [
-            _ssh_bin(),
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=15",
-            TRADING_SSH,
-            "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\mom_trading\\start_quant.ps1",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=0x08000000,
-    )
-
-
-def _start_tunnel() -> None:
-    """Forward this PC's 8772 to the service on the trading server."""
-    global _tunnel_proc
-    with _tunnel_lock:
-        if _tunnel_proc is not None and _tunnel_proc.poll() is None:
-            return
-        _tunnel_proc = subprocess.Popen(
-            [
-                _ssh_bin(),
-                "-o", "BatchMode=yes",
-                "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=30",
-                "-o", "ServerAliveCountMax=4",
-                "-N",
-                "-L", "127.0.0.1:%s:127.0.0.1:%s" % (TUNNEL_PORT, REMOTE_PORT),
-                TRADING_SSH,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=0x08000000,
-        )
 
 
 class QuantPage(tk.Frame):
@@ -2269,7 +2213,6 @@ class QuantPage(tk.Frame):
                 if job is not None:
                     self._do(job)
                 else:
-                    self._revive()
                     if self._want:
                         self._refresh()
             except Exception as exc:
@@ -2280,7 +2223,7 @@ class QuantPage(tk.Frame):
         kind = job[0]
         emergency = kind in ("emergency-off", "emergency-on")
         if not self._ensure_server():
-            text = "交易服务器没连上"
+            text = "请重新登录后再连交易服务器" if not desk_auth.desk_token() else "交易服务器没连上"
             if emergency:
                 self._inbox.put(("emergency-done", text))
             else:
@@ -2397,56 +2340,56 @@ class QuantPage(tk.Frame):
             self._hold_others()
         self._inbox.put(("state", {"online": online, "runs": runs}))
 
-    def _revive(self) -> None:
-        global _revive_not_before
-        now = time.time()
-        with _revive_lock:
-            if now < _revive_not_before:
-                return
-            _revive_not_before = now + 5
-        if _is_trading_server(self._get("/api/health")):
-            return
-        self._ensure_server()
-
     def _ensure_server(self) -> bool:
-        """Connect to the trading server. Never starts quant_service on this PC."""
-        if _is_trading_server(self._get("/api/health")):
-            return True
-        _start_remote_service()
-        _start_tunnel()
-        for _ in range(40):
-            time.sleep(0.25)
-            if _is_trading_server(self._get("/api/health")):
+        """The website API is the connection. This PC does not open an SSH tunnel."""
+        if not desk_auth.desk_token():
+            return False
+        for _ in range(2):
+            if _is_trading_server(self._get("/api/health", timeout=4)):
                 return True
+            time.sleep(0.3)
         return False
 
     def _endpoint(self) -> str:
-        return "http://127.0.0.1:%s" % TUNNEL_PORT
+        return desk_auth.QUANT_API
 
-    def _get(self, path: str) -> dict:
-        try:
-            with urllib.request.urlopen(self._endpoint() + path, timeout=2) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-            return {}
-
-    def _post(self, path: str, body: dict) -> dict:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    def _call(self, path: str, body: dict | None, timeout: float) -> dict:
+        token = desk_auth.desk_token()
+        if not token:
+            return {"ok": False, "error": "请重新登录"}
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Accept": "application/json",
+            "User-Agent": "mom-live-desk/1",
+        }
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(
             self._endpoint() + path,
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
+            method="POST" if body is not None else "GET",
         )
         try:
-            with urllib.request.urlopen(request, timeout=5) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
                 return json.loads(exc.read().decode("utf-8"))
-            except (json.JSONDecodeError, OSError):
+            except (json.JSONDecodeError, OSError, UnicodeError):
                 return {"ok": False, "error": "服务返回 %s" % exc.code}
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, UnicodeError):
+            if body is None:
+                return {}
             return {"ok": False, "error": "交易服务器没连上"}
+
+    def _get(self, path: str, timeout: float = 6) -> dict:
+        return self._call(path, None, timeout)
+
+    def _post(self, path: str, body: dict) -> dict:
+        return self._call(path, body, 12)
 
     def _accept_saved(self, field: str, payload: dict) -> None:
         source = payload.get("source") or ""
@@ -2512,6 +2455,8 @@ class QuantPage(tk.Frame):
                     self._runs = list(payload.get("runs") or [])
                     if self._online:
                         self.link.configure(text="交易服务器已连接", fg=self.palette["TEAL"])
+                    elif not desk_auth.desk_token():
+                        self.link.configure(text="请重新登录后再连交易服务器", fg=self.palette["UP"])
                     else:
                         self.link.configure(text="交易服务器未连接", fg=self.palette["UP"])
                     self._render()

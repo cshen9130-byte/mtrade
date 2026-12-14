@@ -29,13 +29,13 @@ Do not replace these with a query to `47.102.251.152`. Do not invent a second co
 | 交易 → 量化交易 → rx000 | Arm, pause, withdraw, and show the follow strategy for rx000 |
 | 交易 → 量化交易 → rx222 | Show and control the mirror that copies rx000 onto rx222 |
 
-The service is `quant_service.py` on that server, bound to `127.0.0.1:8771`, kept up by the scheduled task `MomQuantService`. The desk reaches it through an SSH tunnel. It does not listen on the public IP. Status, the signal text, open state, close state, and the fill line all come from that service’s `C:\mom_trading\runtime\state.json`.
+The service is `quant_service.py` on that server, bound to `127.0.0.1:8771`, kept up by the scheduled task `MomQuantService`. It does not listen on the public IP. A desk does not SSH there. After the 投研系统 login it calls `https://8.154.33.143/api/desk/quant`. That host checks the account. The trading server keeps an outbound call to the same host and carries the request to the service on localhost. Status, the signal text, open state, close state, and the fill line all come from that service’s `C:\mom_trading\runtime\state.json`.
 
 Sending a signal, pausing, resuming, or withdrawing writes to that server. Closing the desk does not cancel an order the server has already accepted. The server still opens at the stored time and still closes at the stored time.
 
 `signal_execute.py` on the server is what logs into Ronghang and sends the pair. `follow_rx000.py` on the server is the rx222 mirror. Both already run there. Do not start a second `quant_service.py` or a second `follow_rx000.py` on this PC. A local copy will trade the same signal again.
 
-This PC may still have a logon task `MomQuantService` that runs `quant_service_watch.ps1` and listens on local port 8771. That process is not the book of record. The quant pages must keep talking to `47.102.251.152`. Do not point them back at `127.0.0.1:8771` on this computer.
+This PC may still have a logon task `MomQuantService` that runs `quant_service_watch.ps1` and listens on local port 8771. That process is not the book of record. The quant pages must keep talking to the trading server through `https://8.154.33.143/api/desk/quant`. Do not point them back at `127.0.0.1:8771` on this computer, and do not open an SSH tunnel from this computer to reach the service.
 
 ## Do not send an order the server already sent
 
@@ -56,7 +56,7 @@ Showing that run in the quant page means displaying the server’s message (`买
 
 ## 子层观测 → 净值曲线
 
-History is the settlement book on the Postgres at 8.154.33.143: `mom_daily_reports` for 当日盈亏, 保证金占用 and 客户权益, `mom_advisor_info` for 名义本金, and `raw_nanhua_indices_daily` for the 南华指数. The desk reaches that database through the same `DATABASE_URL` tunnel as the option open dates.
+History is the settlement book published at `https://8.154.33.143`: `/ma/api/mom-analysis/equity-curve` for 当日盈亏, 保证金占用, 客户权益 and 名义本金, and `/ma/api/mom-analysis/benchmark` for the 南华指数. Any computer that can open the site can draw the curves. Do not require a local `DATABASE_URL` tunnel for this page.
 
 The last point is the current trading day, and it moves with this PC's Ronghang memory. 当日盈亏 for that point is 平盈 + 持盈. 保证金 and 动态权益 are the live account row. Do not replace that point with a query to the trading server, and do not freeze it on the last settlement row while the client is open.
 

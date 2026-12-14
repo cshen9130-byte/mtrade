@@ -1,10 +1,11 @@
 """子层观测 · 净值曲线.
 
-Historical points come from the system Postgres at 8.154.33.143
-(mom_daily_reports, mom_advisor_info, raw_nanhua_indices_daily), through the
-same DATABASE_URL the option screen uses. The last point is the current
-trading day, and it moves with this PC's Ronghang memory: 当日盈亏 is
-平盈 + 持盈, 保证金 and 权益 are the live account row.
+Historical points come from the site at https://8.154.33.143, the same
+series as 盘手收益曲线: /ma/api/mom-analysis/equity-curve for 当日盈亏,
+保证金, 权益 and 名义本金, and /benchmark for the 南华指数. Any computer
+that can open the site can draw the curves. The last point is the current
+trading day, and it moves with this PC's Ronghang memory when the client
+is open: 当日盈亏 is 平盈 + 持盈, 保证金 and 权益 are the live account row.
 
 The five charts match the 盘手收益曲线 page: return, 20-day annualised
 volatility, drawdown, margin yield, and margin utilisation.
@@ -15,7 +16,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import queue
 import threading
 import time
@@ -25,6 +25,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import app_paths
+import desk_link
 
 LOG = logging.getLogger("nav_page")
 
@@ -43,6 +44,11 @@ BENCHMARKS = (
 )
 BENCH_NAME = dict(BENCHMARKS)
 BENCH_CODES = [code for code, _name in BENCHMARKS if code != "none"]
+EQUITY_URL = "https://8.154.33.143/ma/api/mom-analysis/equity-curve"
+BENCH_URL = (
+    "https://8.154.33.143/ma/api/mom-analysis/benchmark?from=2020-01-01&codes="
+    + ",".join(BENCH_CODES)
+)
 
 RANGES = (
     ("today", "今日"),
@@ -155,26 +161,7 @@ def _cache_path() -> Path:
 
 
 def database_url() -> str:
-    env = os.environ.get("DATABASE_URL", "").strip()
-    if env:
-        return env
-    local = app_paths.data_dir() / "database.url"
-    try:
-        if local.is_file():
-            line = local.read_text(encoding="utf-8").strip().splitlines()[0].strip()
-            if line and not line.startswith("#"):
-                return line
-    except OSError:
-        LOG.exception("nav database url file")
-    sibling = Path(__file__).resolve().parent.parent / "market_website" / ".env.local"
-    try:
-        if sibling.is_file():
-            for line in sibling.read_text(encoding="utf-8").splitlines():
-                if line.startswith("DATABASE_URL="):
-                    return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        LOG.exception("nav database env file")
-    return ""
+    return desk_link.database_url()
 
 
 def parse_num(value) -> float:
@@ -528,8 +515,89 @@ def save_cache(book: Book) -> None:
     tmp.replace(path)
 
 
+def _get_json(url: str, timeout: float) -> dict:
+    import ssl
+    import urllib.request
+
+    request = urllib.request.Request(url, headers={"User-Agent": "mom-live"})
+    with urllib.request.urlopen(request, context=ssl._create_unverified_context(), timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise RuntimeError("核算日报接口返回的不是对象")
+    return payload
+
+
+def book_from_api(equity: dict, benchmark: dict | None) -> Book:
+    """Settlement series from the site, in the same shape as the local query."""
+    if not equity.get("ok"):
+        raise RuntimeError(str(equity.get("error") or "核算日报接口失败"))
+    rows = []
+    nominals: dict[str, float] = {}
+    for item in equity.get("series") or []:
+        if not isinstance(item, dict):
+            continue
+        account = item.get("account")
+        name = str(account or "").strip().lower()
+        nominal = item.get("nominalCapital")
+        if name and isinstance(nominal, (int, float)) and not isinstance(nominal, bool) and nominal > 0:
+            nominals[name] = float(nominal)
+        by_day: dict[str, dict] = {}
+        order: list[str] = []
+        for point in item.get("data") or []:
+            if not isinstance(point, dict):
+                continue
+            day = _day_text(point.get("date"))
+            if not day:
+                continue
+            if day not in by_day:
+                order.append(day)
+            by_day[day] = point
+        prev = 0.0
+        for day in order:
+            point = by_day[day]
+            cum = parse_num(point.get("cumPnl"))
+            rows.append((account, day, cum - prev, point.get("margin"), point.get("equity")))
+            prev = cum
+    benchmarks: dict[str, list] = {}
+    if isinstance(benchmark, dict) and benchmark.get("ok"):
+        for series in benchmark.get("series") or []:
+            if not isinstance(series, dict):
+                continue
+            code = str(series.get("code") or "")
+            points = []
+            for point in series.get("data") or []:
+                if isinstance(point, dict):
+                    points.append((point.get("date"), point.get("close")))
+            if code and points:
+                benchmarks[code] = points
+    book = build_book(rows, nominals, benchmarks)
+    if not book.accounts:
+        raise RuntimeError("核算日报是空的")
+    return book
+
+
+def fetch_remote() -> Book:
+    equity = _get_json(EQUITY_URL, 120)
+    try:
+        benchmark = _get_json(BENCH_URL, 60)
+    except Exception:
+        LOG.warning("nav benchmark unavailable", exc_info=True)
+        benchmark = None
+    return book_from_api(equity, benchmark)
+
+
 def fetch_book(url: str | None = None) -> Book:
-    target = url if url is not None else database_url()
+    """History from the site. A connection string is only a fallback."""
+    if url is None:
+        try:
+            return fetch_remote()
+        except Exception:
+            target = desk_link.prepare_database()
+            if not target:
+                raise
+            LOG.warning("nav site history failed, trying the local database", exc_info=True)
+    else:
+        target = url
     if not target:
         raise RuntimeError("没有数据库地址")
     import psycopg2
@@ -599,6 +667,25 @@ def check() -> None:
     assert range_start("today", "2026-12-14") == "2026-12-14"
     assert trading_day(datetime(2026, 12, 14, 21, 0)) == "2026-12-15"
     assert trading_day(datetime(2026, 12, 18, 21, 0)) == "2026-12-21"
+    sample = book_from_api(
+        {
+            "ok": True,
+            "series": [{
+                "account": "rx000",
+                "nominalCapital": 5_000_000,
+                "data": [
+                    {"date": "2026-12-11", "cumPnl": 100, "margin": 100, "equity": 1000},
+                    {"date": "2026-12-11", "cumPnl": 130, "margin": 110, "equity": 1030},
+                    {"date": "2026-12-12", "cumPnl": 170, "margin": 300, "equity": 1100},
+                ],
+            }],
+        },
+        {"ok": True, "series": [{"code": "NHCI.NH", "data": [{"date": "2026-01-01", "close": 100}]}]},
+    )
+    assert sample.accounts["rx000"].nominal == 5_000_000
+    assert [day.pnl for day in sample.accounts["rx000"].days] == [130, 40]
+    assert sample.accounts["rx000"].days[-1].cum == 170
+    assert sample.benchmarks["NHCI.NH"][0] == ("2026-01-01", 100.0)
 
 
 class CurveChart(tk.Canvas):
@@ -956,7 +1043,9 @@ class NavPage(tk.Frame):
         self._search_button: tk.Label | None = None
         self._search_click = None
         self._search_placeholder = False
-        self._account_btn = self._search_picker(controls, "账户", self._account, "account")
+        self._prev_account = None
+        self._next_account = None
+        self._account_btn = self._search_picker(controls, "账户", self._account, "account", steps=True)
         self._compare_btn = self._search_picker(controls, "对比", self._compare, "compare")
         more = tk.Frame(block, bg=colors["BAR"])
         more.pack(anchor="w", fill="x", pady=(4, 0))
@@ -1020,23 +1109,53 @@ class NavPage(tk.Frame):
             chips.append((chip, value))
         return chips
 
-    def _search_picker(self, parent, caption: str, variable: tk.StringVar, key: str) -> tk.Label:
+    def _search_picker(self, parent, caption: str, variable: tk.StringVar, key: str, steps: bool = False) -> tk.Label:
         colors = self.palette
         tk.Label(
             parent, text=caption, bg=colors["BAR"], fg=colors["MUTED"],
             font=("Microsoft YaHei UI", 9),
         ).pack(side="left")
+        if steps:
+            self._prev_account = self._step_chip(parent, "上一", -1)
         button = tk.Label(
             parent, text="", padx=8, pady=2, anchor="w",
             font=("Microsoft YaHei UI", 9), cursor="hand2",
             highlightthickness=1,
         )
-        button.pack(side="left", padx=(4, 8))
+        button.pack(side="left", padx=(2, 2) if steps else (4, 8))
         button.bind(
             "<Button-1>",
             lambda _event, widget=button, var=variable, name=key: self._open_search(widget, var, name),
         )
+        if steps:
+            self._next_account = self._step_chip(parent, "下一", 1)
         return button
+
+    def _step_chip(self, parent, text: str, delta: int) -> tk.Label:
+        chip = tk.Label(
+            parent, text=text, padx=8, pady=2,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        )
+        chip.pack(side="left", padx=(4, 2) if delta < 0 else (2, 8))
+        chip.bind("<Button-1>", lambda _event, step=delta: self._step_account(step))
+        return chip
+
+    def _step_account(self, delta: int) -> str:
+        """Move to the previous or next account in the current list."""
+        self._close_search()
+        choices = list(self._account_choices)
+        if not choices:
+            return "break"
+        current = self._account.get().strip().lower()
+        index = next((i for i, item in enumerate(choices) if item.strip().lower() == current), None)
+        if index is None:
+            index = 0 if delta > 0 else len(choices) - 1
+        else:
+            index = (index + delta) % len(choices)
+        picked = choices[index]
+        if self._account.get() != picked:
+            self._account.set(picked)
+        return "break"
 
     def _picker(self, parent, caption: str) -> tuple[tk.Label, tk.Menu]:
         colors = self.palette
@@ -1396,6 +1515,9 @@ class NavPage(tk.Frame):
         else:
             self._align_chip.configure(bg=colors["FIELD"], fg=colors["MUTED"])
         self._reset_chip.configure(bg=colors["FIELD"], fg=colors["MUTED"])
+        for chip in (self._prev_account, self._next_account):
+            if chip is not None:
+                chip.configure(bg=colors["FIELD"], fg=colors["INK"])
 
     def _wrap(self, _event=None) -> None:
         width = max(self.winfo_width() - 36, 240)

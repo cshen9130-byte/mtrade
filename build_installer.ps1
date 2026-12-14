@@ -3,9 +3,14 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
-$iscc = Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
-if (-not (Test-Path $iscc)) {
-  throw "Inno Setup compiler not found: $iscc"
+$isccCandidates = @(
+  (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+  (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+  (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+)
+$iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) {
+  throw "Inno Setup compiler not found. Looked in:`n$($isccCandidates -join "`n")"
 }
 
 $iss = Join-Path $root "installer\mom-live.iss"
@@ -17,7 +22,17 @@ if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes
 }
 
 Write-Output "Packing the desk..."
-& python -m PyInstaller --noconfirm --clean (Join-Path $root "MomLive.spec")
+$pyLauncher = Join-Path $env:LOCALAPPDATA "Programs\Python\Launcher\py.exe"
+if (Get-Command python -ErrorAction SilentlyContinue) {
+  $pyCmd = @("python")
+} elseif (Test-Path $pyLauncher) {
+  $pyCmd = @($pyLauncher, "-3")
+} else {
+  throw "Python was not found. Install Python, or the py launcher, and run this again."
+}
+$pyArgs = @()
+if ($pyCmd.Length -gt 1) { $pyArgs = @($pyCmd[1..($pyCmd.Length - 1)]) }
+& $pyCmd[0] @($pyArgs + @("-m", "PyInstaller", "--noconfirm", "--clean", (Join-Path $root "MomLive.spec")))
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit $LASTEXITCODE" }
 
 $exe = Join-Path $root "dist\MomLive\MomLive.exe"

@@ -1,7 +1,7 @@
 """Windows desk laid out like the Ronghang risk client.
 
 操作账户 and 当前持仓 come from the running client's memory.
-Run as administrator so the process memory can be read.
+An installed build relaunches itself as administrator for that read.
 """
 
 from __future__ import annotations
@@ -29,6 +29,12 @@ import desk_auth
 import desk_update
 import live_positions as lp
 import option_open_dates
+
+try:
+    import start_video
+except Exception:
+    logging.exception("start video unavailable")
+    start_video = None
 
 LOG = app_paths.data_dir() / "win_desk.log"
 logging.basicConfig(
@@ -935,14 +941,113 @@ class OptionPnlCharts(tk.Frame):
                 self._paint_group(child)
 
 
+def cell_pad(font: int) -> int:
+    if font <= 7:
+        return 4
+    if font <= 8:
+        return 6
+    return 10
+
+
+def column_need(natural: int, count: int, type_scale: float, font: int) -> float:
+    """Pixel width the design columns need at this type size.
+
+    The design pad is 10px. A smaller size gives that pad back, so a laptop
+    can show every column without the numbers colliding.
+    """
+    pad_back = (10 - cell_pad(font)) * 2 * count * type_scale
+    return natural * type_scale - pad_back
+
+
+def spread_widths(weights: list[int], view: int) -> list[int]:
+    """Share `view` pixels across columns, keeping their relative weights."""
+    if not weights:
+        return []
+    if view <= 0:
+        return [max(1, weight) for weight in weights]
+    total = sum(weights) or 1
+    widths = [(weight * view) // total for weight in weights]
+    if view >= len(widths):
+        for index, width in enumerate(widths):
+            if width < 1:
+                widths[index] = 1
+        extra = sum(widths) - view
+        order = sorted(range(len(widths)), key=lambda i: widths[i], reverse=True)
+        for index in order:
+            if extra <= 0:
+                break
+            take = min(widths[index] - 1, extra)
+            widths[index] -= take
+            extra -= take
+    leftover = view - sum(widths)
+    if leftover > 0 and widths:
+        order = sorted(range(len(widths)), key=lambda i: weights[i], reverse=True)
+        for step in range(leftover):
+            widths[order[step % len(order)]] += 1
+    return widths
+
+
+def scaled_widths(bases: list[int], type_scale: float, font: int) -> list[int]:
+    """Design widths at this type size, without stretching them to the pane."""
+    pad_back = (10 - cell_pad(font)) * 2 * type_scale
+    return [max(1, int(round(base * type_scale - pad_back))) for base in bases]
+
+
+def fit_column_widths(
+    bases: list[int], view: int, scales: dict[int, float] | None = None,
+    fit_count: int | None = None,
+) -> tuple[list[int], int]:
+    """Widths and point size that fill the visible sheet.
+
+    `scales` maps a point size to its width relative to 10pt on this display,
+    so a high-DPI screen asks for less type before the columns overflow.
+    Columns stretch when the window is wider than the design. They shrink,
+    and the type with them, when it is narrower. A book that cannot fit even
+    at 6pt keeps the design size and scrolls sideways.
+
+    `fit_count` is how many leading columns stay on screen at the same 10pt
+    size as a sheet that does not shrink. The columns after that keep their
+    width and scroll sideways instead of forcing the type smaller.
+    """
+    if not bases:
+        return [], 10
+    natural = sum(bases)
+    if natural <= 0 or view <= 1:
+        return list(bases), 10
+    scales = scales or {}
+    if fit_count and 0 < fit_count < len(bases):
+        font = 10
+        type_scale = scales.get(font, font / 10)
+        anchor = bases[:fit_count]
+        anchor_need = column_need(sum(anchor), len(anchor), type_scale, font)
+        full_need = column_need(natural, len(bases), type_scale, font)
+        if full_need <= view:
+            return spread_widths(bases, view), font
+        if anchor_need <= view:
+            return spread_widths(anchor, view) + scaled_widths(bases[fit_count:], type_scale, font), font
+        return list(bases), font
+    count = len(bases)
+    for font in (10, 9, 8, 7, 6):
+        type_scale = scales.get(font, font / 10)
+        if column_need(natural, count, type_scale, font) <= view:
+            return spread_widths(bases, view), font
+    return list(bases), 10
+
+
 class Sheet(tk.Frame):
     """Dark grid with a frozen header, a frozen total row, and per-cell colors."""
 
-    def __init__(self, master, columns: list[tuple], on_pick=None, on_sort=None):
+    def __init__(self, master, columns: list[tuple], on_pick=None, on_sort=None, fit_through: str | None = None):
         super().__init__(master, bg=PANEL, highlightthickness=0, bd=0)
         self.columns = columns  # (key, title, width, anchor)
         self.on_pick = on_pick
         self.on_sort = on_sort
+        self._fit_count = 0
+        if fit_through:
+            for index, col in enumerate(columns):
+                if col[0] == fit_through:
+                    self._fit_count = index + 1
+                    break
         self.sort_key = None
         self.sort_dir = -1
         self.rows: list[dict] = []
@@ -953,7 +1058,14 @@ class Sheet(tk.Frame):
         self._font = tkfont.Font(family="Microsoft YaHei UI", size=10)
         self._num = tkfont.Font(family="Consolas", size=10)
         self._head_font = tkfont.Font(family="Microsoft YaHei UI", size=9)
-        width = sum(col[2] for col in columns)
+        self._fitted = list(columns)
+        self._font_size = 10
+        self._hh = HH
+        self._pad = 10
+        self._content_width = sum(col[2] for col in columns)
+        self._scales: dict[int, float] | None = None
+        self._lines: dict[int, int] = {}
+        self._head_lines: dict[int, int] = {}
 
         self.head = tk.Canvas(self, height=HH, bg=HEAD, highlightthickness=0, bd=0)
         self.body = tk.Canvas(self, bg=PANEL, highlightthickness=0, bd=0)
@@ -972,7 +1084,6 @@ class Sheet(tk.Frame):
         self.grid_columnconfigure(0, weight=1)
         self.body.configure(xscrollcommand=self._hsb_set, yscrollcommand=self._vsb_set)
         self.vsb.bind("<Configure>", self._vsb_configure)
-        self.head.configure(width=width)
         self.body.bind("<Button-1>", self._click)
         self.body.bind("<MouseWheel>", self._wheel)
         self.head.bind("<Button-1>", self._head_click)
@@ -990,6 +1101,73 @@ class Sheet(tk.Frame):
             return
         self._view = size
         self._draw()
+
+    def _type_scales(self) -> dict[int, float]:
+        """Width of the same number at each point size, relative to 10pt.
+
+        Measured on this display, so 150% Windows scaling counts as wider type.
+        """
+        if self._scales is not None:
+            return self._scales
+        probe = "000,000,000.00"
+        saved_num = int(self._num.cget("size"))
+        saved_head = int(self._head_font.cget("size"))
+        widths: dict[int, int] = {}
+        lines: dict[int, int] = {}
+        heads: dict[int, int] = {}
+        for size in (6, 7, 8, 9, 10):
+            self._num.configure(size=size)
+            widths[size] = max(self._num.measure(probe), 1)
+            lines[size] = max(int(self._num.metrics("linespace")), 1)
+            self._head_font.configure(size=max(size - 1, 6))
+            heads[size] = max(int(self._head_font.metrics("linespace")), 1)
+        self._num.configure(size=saved_num)
+        self._head_font.configure(size=saved_head)
+        base = widths[10]
+        # Point size is relative to 10pt. Column pixels were chosen at 96 DPI,
+        # so a display Windows has scaled up needs a matching bump or the
+        # type is wider than the cell.
+        try:
+            scaling = float(self.tk.call("tk", "scaling"))
+        except (tk.TclError, ValueError):
+            scaling = 96 / 72
+        dpi = scaling / (96 / 72)
+        if dpi < 0.85:
+            dpi = 1.0
+        self._scales = {size: (width / base) * dpi for size, width in widths.items()}
+        self._lines = lines
+        self._head_lines = heads
+        return self._scales
+
+    def _clip(self, text: str, width: int, font) -> str:
+        room = width - self._pad * 2
+        if room <= 4 or not text or font.measure(text) <= room:
+            return text
+        mark = "…"
+        trimmed = text
+        while trimmed and font.measure(trimmed + mark) > room:
+            trimmed = trimmed[:-1]
+        return trimmed + mark if trimmed else ""
+
+    def _apply_font(self, font: int) -> None:
+        self._font_size = font
+        self._font.configure(size=font)
+        self._num.configure(size=font)
+        self._head_font.configure(size=max(font - 1, 6))
+        self._pad = cell_pad(font)
+        line = self._lines.get(font, 16)
+        head = self._head_lines.get(font, 14)
+        self.rh = max(18, line + 12)
+        self._hh = max(22, head + 16)
+        self.head.configure(height=self._hh)
+
+    def _place_hbar(self, content_w: int, view: int) -> None:
+        need = content_w > view + 1
+        mapped = bool(self.hsb.winfo_ismapped())
+        if need and not mapped:
+            self.hsb.grid(row=3, column=0, sticky="ew")
+        elif mapped and not need:
+            self.hsb.grid_remove()
 
     def _sync_x(self, *args) -> None:
         self.body.xview(*args)
@@ -1111,20 +1289,20 @@ class Sheet(tk.Frame):
             return
         x = self.head.canvasx(event.x)
         cursor = 0
-        for key, _title, width, _anchor in self.columns:
+        for key, _title, width, _anchor in self._fitted:
             if cursor <= x < cursor + width:
                 self.on_sort(key)
                 return
             cursor += width
 
     def _paint(self, canvas, row: dict, y: int, bg: str, height: int, accent: str | None = None, font=None, span: int = 0, index: int | None = None) -> None:
-        total = span or sum(col[2] for col in self.columns)
+        total = span or self._content_width
         canvas.create_rectangle(0, y, total, y + height, fill=bg, outline=bg)
         canvas.create_line(0, y + height - 1, total, y + height - 1, fill=LINE)
         x = 0
-        for key, _title, width, anchor in self.columns:
+        pad = self._pad
+        for key, _title, width, anchor in self._fitted:
             text, color = row["cells"].get(key, ("", INK))
-            pad = 10
             if anchor == "e":
                 used = self._num
                 item = canvas.create_text(x + width - pad, y + height / 2, text=text, anchor="e", fill=color or INK, font=font or used)
@@ -1147,36 +1325,45 @@ class Sheet(tk.Frame):
 
     def _draw_contents(self) -> None:
         x0 = self.body.xview()[0]
-        width = sum(col[2] for col in self.columns)
         view = max(self.body.winfo_width(), 1)
-        width = max(width, view)
+        bases = [col[2] for col in self.columns]
+        widths, font = fit_column_widths(bases, view, self._type_scales(), self._fit_count or None)
+        self._apply_font(font)
+        self._fitted = [
+            (key, title, widths[index], anchor)
+            for index, (key, title, _width, anchor) in enumerate(self.columns)
+        ]
+        content_w = sum(widths) if widths else view
+        self._content_width = content_w
+        width = max(content_w, view)
+        self._place_hbar(content_w, view)
         self.head.delete("all")
         self.body.delete("all")
         self.foot.delete("all")
-        total_w = sum(col[2] for col in self.columns)
-        self.head.create_line(0, HH - 1, max(total_w, width), HH - 1, fill=LINE)
+        self.head.create_line(0, self._hh - 1, width, self._hh - 1, fill=LINE)
         x = 0
-        for key, title, col_w, anchor in self.columns:
-            pad = 10
+        pad = self._pad
+        for key, title, col_w, anchor in self._fitted:
             label = title
             color = MUTED
             if key == self.sort_key:
                 label = f"{title} {'▼' if self.sort_dir < 0 else '▲'}"
                 color = TEAL
+            label = self._clip(label, col_w, self._head_font)
             if anchor == "e":
-                self.head.create_text(x + col_w - pad, HH / 2, text=label, anchor="e", fill=color, font=self._head_font)
+                self.head.create_text(x + col_w - pad, self._hh / 2, text=label, anchor="e", fill=color, font=self._head_font)
             else:
-                self.head.create_text(x + pad, HH / 2, text=label, anchor="w", fill=color, font=self._head_font)
+                self.head.create_text(x + pad, self._hh / 2, text=label, anchor="w", fill=color, font=self._head_font)
             x += col_w
         self.body.configure(scrollregion=(0, 0, width, max(len(self.rows) * self.rh, 1)))
-        self.head.configure(scrollregion=(0, 0, width, HH))
+        self.head.configure(scrollregion=(0, 0, width, self._hh))
         self.foot.configure(scrollregion=(0, 0, width, self.rh))
         self._sync_x("moveto", x0)
         self._paint_body()
         self._paint_foot()
 
     def _span_width(self) -> int:
-        return max(sum(col[2] for col in self.columns), self.body.winfo_width(), 1)
+        return max(self._content_width, self.body.winfo_width(), 1)
 
     def _paint_body(self) -> None:
         self.body.delete("all")
@@ -1824,13 +2011,26 @@ class Desk(tk.Tk):
         self._theme = load_theme()
         use_theme(self._theme)
         self.configure(bg=BG)
-        self._client = self._ensure_client()
         title = desk_update.app_title()
         if operator:
             title = f"{title}    {operator}"
         self.title(title)
-        self.geometry("1440x900")
-        self.minsize(960, 640)
+        screen_w = max(self.winfo_screenwidth(), 640)
+        screen_h = max(self.winfo_screenheight(), 480)
+        # Restored size stays on this display. A short laptop used to reopen
+        # at 1440x900 and hang off the bottom of the screen.
+        self.minsize(min(800, screen_w), min(520, max(screen_h - 80, 360)))
+        width = min(screen_w, max(screen_w - 16, 640))
+        height = min(screen_h, max(screen_h - 72, 480))
+        self.geometry(f"{width}x{height}+0+0")
+        self._split = (0.44, 0.60)
+        self._split_ready = False
+        self._placing_split = False
+        self._root_size = (0, 0)
+        # A path dialog owned by a withdrawn window is never mapped. On a
+        # machine with more than one 融航 folder the desk then sits invisible
+        # after login, which looks like the program closed.
+        self._client = self._ensure_client()
         self._queue: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self.accounts: list[dict] = []
@@ -1876,11 +2076,32 @@ class Desk(tk.Tk):
         self._active_tab: tk.Label | None = None
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._close)
-        self.deiconify()
-        self.state("zoomed")
+        self._present()
+        try:
+            self.state("zoomed")
+        except tk.TclError:
+            logging.exception("could not zoom")
+        self.after(200, self._refit_sheets)
+        self._start_video = None
+        self._book_ready = False
+        self.update_idletasks()
+        self._open_start_video()
         self.after(50, self._pump)
         threading.Thread(target=self._scan, daemon=True).start()
         self.after(1500, self._startup_update_check)
+
+    def _open_start_video(self) -> None:
+        if self._book_ready or start_video is None:
+            return
+        self._start_video = start_video.open_start_video(self)
+
+    def _dismiss_start_video(self) -> None:
+        # The film only covers the first memory read. Later paints leave it down.
+        self._book_ready = True
+        film = getattr(self, "_start_video", None)
+        self._start_video = None
+        if film is not None:
+            film.close()
 
     def _ensure_client(self) -> lp.Path | None:
         folder = lp.find_client()
@@ -1914,10 +2135,37 @@ class Desk(tk.Tk):
         if proc is not None and proc.poll() is None:
             proc.kill()
 
-    def _prompt_client(self, choices: list[lp.Path], current: lp.Path | None = None) -> lp.Path | None:
-        if not choices:
+    def _present(self) -> None:
+        """Map the desk. update() is required; idle tasks alone leave it withdrawn."""
+        try:
             self.deiconify()
             self.lift()
+            self.update()
+        except tk.TclError:
+            logging.exception("could not show desk")
+
+    def _place_dialog(self, dialog: tk.Toplevel) -> None:
+        dialog.update_idletasks()
+        width = max(dialog.winfo_reqwidth(), dialog.winfo_width())
+        height = max(dialog.winfo_reqheight(), dialog.winfo_height())
+        if self.winfo_viewable():
+            x = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+            y = self.winfo_rooty() + 80
+        else:
+            x = max(0, (dialog.winfo_screenwidth() - width) // 2)
+            y = max(0, (dialog.winfo_screenheight() - height) // 3)
+        x = min(max(0, x), max(0, dialog.winfo_screenwidth() - width))
+        y = min(max(0, y), max(0, dialog.winfo_screenheight() - height))
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+        dialog.deiconify()
+        dialog.lift()
+        dialog.attributes("-topmost", True)
+        dialog.update()
+
+    def _prompt_client(self, choices: list[lp.Path], current: lp.Path | None = None) -> lp.Path | None:
+        self._present()
+        logging.info("ronghang candidates %s", len(choices))
+        if not choices:
             messagebox.showinfo(
                 "融航路径",
                 "没有找到融航风控端。\n请选择安装目录，目录里应有 config.dat。",
@@ -1992,10 +2240,12 @@ class Desk(tk.Tk):
                 pady=4,
             ).pack(side="left", padx=6)
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
-        dialog.grab_set()
-        dialog.update_idletasks()
-        dialog.geometry(f"+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 80}")
-        dialog.lift()
+        self._place_dialog(dialog)
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            logging.exception("ronghang dialog grab failed")
+        dialog.focus_force()
         self.wait_window(dialog)
         return picked["path"]
 
@@ -2021,21 +2271,15 @@ class Desk(tk.Tk):
         logo_path = app_paths.bundle_dir() / "assets"
         try:
             self._logo = tk.PhotoImage(file=str(logo_path / "logo.png"))
-            self._logo_sm = tk.PhotoImage(file=str(logo_path / "logo-36.png"))
             self.iconphoto(True, self._logo)
         except tk.TclError:
             self._logo = None
-            self._logo_sm = None
             logging.exception("logo failed")
 
         bar = tk.Frame(self, bg=BAR, height=48)
         bar.pack(fill="x")
         bar.pack_propagate(False)
         self._bars.append(bar)
-        if self._logo_sm is not None:
-            logo = tk.Label(bar, image=self._logo_sm, bg=BAR)
-            logo.pack(side="left", padx=(14, 12))
-            self._bars.append(logo)
 
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add("write", lambda *_: self._draw_accounts())
@@ -2101,17 +2345,22 @@ class Desk(tk.Tk):
         self._panes.append(outer)
         self._desk_outer = outer
 
-        self.accounts_sheet = Sheet(outer, ACCT_COLS, on_pick=self._pick, on_sort=self._sort_accounts)
+        # 母层风贡 stays on screen at the same type size as the books below.
+        # 子层VaR and the columns after it scroll sideways.
+        self.accounts_sheet = Sheet(
+            outer, ACCT_COLS, on_pick=self._pick, on_sort=self._sort_accounts,
+            fit_through="var_share",
+        )
         self._sheets.append(self.accounts_sheet)
-        outer.add(self.accounts_sheet, stretch="always", minsize=160)
+        outer.add(self.accounts_sheet, stretch="always", minsize=100)
 
         middle = tk.PanedWindow(outer, orient="horizontal", sashwidth=8, bg=BG, bd=0, sashrelief="flat")
-        outer.add(middle, stretch="always", minsize=220)
+        outer.add(middle, stretch="always", minsize=140)
         self._panes.append(middle)
         self._middle = middle
 
         left = tk.Frame(middle, bg=PANEL)
-        middle.add(left, stretch="always", minsize=360)
+        middle.add(left, stretch="always", minsize=200)
         self._panels.append(left)
         cap = tk.Frame(left, bg=BAR)
         cap.pack(fill="x")
@@ -2167,7 +2416,7 @@ class Desk(tk.Tk):
         self._build_exposure_page()
 
         right = tk.Frame(middle, bg=PANEL)
-        middle.add(right, stretch="always", minsize=480)
+        middle.add(right, stretch="always", minsize=220)
         self._panels.append(right)
         quote_cap = tk.Frame(right, bg=BAR)
         quote_cap.pack(fill="x")
@@ -2351,7 +2600,6 @@ class Desk(tk.Tk):
                 "TEAL": TEAL,
                 "ON_TEAL": "#ffffff" if self._theme == "light" else "#06221c",
             },
-            logo=self._logo_sm,
             icon=self._logo,
             pending=pending,
             on_installed=self._close,
@@ -3113,9 +3361,62 @@ class Desk(tk.Tk):
         if height < 120 or width < 200:
             self.after(150, lambda: self._place_sashes(outer, middle))
             return
-        # Account grid on top. Bottom row: positions left, orders right.
-        outer.sash_place(0, 0, int(height * 0.44))
-        middle.sash_place(0, int(width * 0.60), 0)
+        self._apply_split()
+        if not self._split_ready:
+            self._split_ready = True
+            outer.bind("<ButtonRelease-1>", self._capture_split, add="+")
+            middle.bind("<ButtonRelease-1>", self._capture_split, add="+")
+            self.bind("<Configure>", self._on_root_configure, add="+")
+
+    def _apply_split(self) -> None:
+        """Keep the account grid and the two lower panes in proportion."""
+        outer = getattr(self, "_desk_outer", None)
+        middle = getattr(self, "_middle", None)
+        if outer is None or middle is None:
+            return
+        height = outer.winfo_height()
+        width = middle.winfo_width()
+        if height < 120 or width < 200:
+            return
+        vertical, horizontal = self._split
+        top = min(max(int(height * vertical), 80), height - 100)
+        left = min(max(int(width * horizontal), 140), width - 140)
+        outer.sash_place(0, 0, top)
+        middle.sash_place(0, left, 0)
+
+    def _capture_split(self, _event=None) -> None:
+        outer = self._desk_outer
+        middle = self._middle
+        height = outer.winfo_height()
+        width = middle.winfo_width()
+        vertical, horizontal = self._split
+        if height > 120:
+            vertical = min(max(outer.sash_coord(0)[1] / height, 0.2), 0.75)
+        if width > 200:
+            horizontal = min(max(middle.sash_coord(0)[0] / width, 0.28), 0.78)
+        self._split = (vertical, horizontal)
+
+    def _on_root_configure(self, event) -> None:
+        if event.widget is not self or not self._split_ready or self._placing_split:
+            return
+        size = (event.width, event.height)
+        if size == self._root_size or event.width < 200 or event.height < 200:
+            return
+        self._root_size = size
+        self._placing_split = True
+        try:
+            self._apply_split()
+        finally:
+            self._placing_split = False
+
+    def _refit_sheets(self) -> None:
+        for sheet in self._sheets:
+            width = sheet.body.winfo_width()
+            height = sheet.body.winfo_height()
+            if width <= 1:
+                continue
+            sheet._view = (width, height)
+            sheet._draw()
 
     def _show_page(self, sheet: Sheet, button: tk.Label) -> None:
         self._active_tab = button
@@ -4053,6 +4354,7 @@ class Desk(tk.Tk):
             row["exchange"] = self.exchanges.get(inst) or ""
 
     def _apply(self, accounts: list[dict], positions: list[dict], elapsed: float, fills: list[dict] | None = None, trades: list[dict] | None = None, orders: list[dict] | None = None, local_orders: list[dict] | None = None) -> None:
+        self._dismiss_start_video()
         now = time.time()
         if elapsed >= 1 or now - self._logged > 5:
             self._logged = now
@@ -4196,6 +4498,7 @@ class Desk(tk.Tk):
                 else:
                     self.scan_label.configure(text=payload)
                     logging.error(payload)
+                    self._dismiss_start_video()
         except queue.Empty:
             pass
         if latest is not None:
@@ -4255,7 +4558,7 @@ class Desk(tk.Tk):
                     errors="replace",
                     cwd=workdir,
                     env=env,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
                     bufsize=1,
                 )
             except Exception:
@@ -4298,6 +4601,7 @@ class Desk(tk.Tk):
 
     def _close(self) -> None:
         self._stop.set()
+        self._dismiss_start_video()
         page = getattr(self, "_var_page", None)
         if page is not None:
             page.shutdown()
@@ -4471,16 +4775,61 @@ def scan_once() -> None:
         lp.kernel32.CloseHandle(handle)
 
 
+def _leave_for_admin_relaunch() -> bool:
+    """Start an elevated copy and leave.
+
+    The packaged exe does not request administrator in its manifest, so the
+    shortcut icon has no UAC shield. Reading the risk client still needs
+    administrator, so this process starts a second one with runas.
+    """
+    if sys.platform != "win32" or not app_paths.frozen():
+        return False
+    try:
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return False
+    except OSError:
+        logging.exception("admin check failed")
+        return False
+    params = subprocess.list2cmdline(sys.argv[1:])
+    folder = os.path.dirname(os.path.abspath(sys.executable))
+    shell32 = ctypes.windll.shell32
+    shell32.ShellExecuteW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_int,
+    ]
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    result = shell32.ShellExecuteW(None, "runas", sys.executable, params or None, folder, 1)
+    logging.info("relaunch as admin result=%s", result)
+    return True
+
+
 def main() -> None:
+    if _leave_for_admin_relaunch():
+        return
     if "--scan" in sys.argv:
         scan_once()
         return
     enable_dpi()
-    operator = desk_auth.require_login()
-    if not operator:
-        return
-    app = Desk(operator)
-    app.mainloop()
+    try:
+        operator = desk_auth.require_login()
+        if not operator:
+            return
+        app = Desk(operator)
+        app.mainloop()
+    except Exception:
+        logging.exception("desk failed to open")
+        try:
+            messagebox.showerror(
+                "事件视界量化系统",
+                "程序启动失败。\n详情已写入 %LOCALAPPDATA%\\mom_live\\win_desk.log",
+            )
+        except tk.TclError:
+            pass
+        raise
 
 
 if __name__ == "__main__":

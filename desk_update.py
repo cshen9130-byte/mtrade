@@ -243,7 +243,6 @@ def launch_installer(path: Path) -> None:
 def open_dialog(
     parent: tk.Misc,
     colors: dict[str, str],
-    logo: tk.PhotoImage | None = None,
     icon: tk.PhotoImage | None = None,
     pending: dict | None = None,
     on_installed=None,
@@ -278,8 +277,6 @@ def open_dialog(
     bar.pack(fill="x")
     brand = tk.Frame(bar, bg=colors["BAR"])
     brand.pack(fill="x", padx=16, pady=14)
-    if logo is not None:
-        tk.Label(brand, image=logo, bg=colors["BAR"], bd=0).pack(side="left", padx=(0, 12))
     titles = tk.Frame(brand, bg=colors["BAR"])
     titles.pack(side="left", fill="x")
     tk.Label(

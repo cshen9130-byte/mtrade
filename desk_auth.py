@@ -17,7 +17,12 @@ import app_paths
 import desk_update
 
 AUTH_URL = "https://8.154.33.143/api/auth/login"
+# Quant calls go through this host. The laptop does not SSH to the trading server.
+QUANT_API = "https://8.154.33.143/api/desk/quant"
 REMEMBERED = app_paths.data_dir() / "desk_login.json"
+
+_session_lock = threading.Lock()
+_session_token = ""
 
 _PALETTES = {
     "dark": {
@@ -99,6 +104,40 @@ def _error_text(status: int, raw: bytes) -> str:
     return "投研系统拒绝了这次登录"
 
 
+def desk_token() -> str:
+    """Token for the quant API. Empty until a trading login opens a session."""
+    with _session_lock:
+        return _session_token
+
+
+def _open_quant_session(identifier: str, password: str) -> None:
+    """Ask the website gate for a quant token. A failure leaves the rest of the desk usable."""
+    global _session_token
+    body = json.dumps({"identifier": identifier, "password": password}).encode("utf-8")
+    request = urllib.request.Request(
+        QUANT_API + "/session",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "mom-live-desk/1",
+        },
+        method="POST",
+    )
+    token = ""
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=20) as response:
+            raw = response.read(65536)
+        payload = json.loads(raw.decode("utf-8"))
+        if isinstance(payload, dict) and payload.get("ok") is True and isinstance(payload.get("token"), str):
+            token = payload["token"].strip()
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, UnicodeError):
+        logging.info("quant session was not opened")
+    with _session_lock:
+        _session_token = token
+
+
 def authorize(identifier: str, password: str) -> tuple[str | None, str]:
     """Ask the live site. Returns (display name, "") or (None, reason)."""
     body = json.dumps({
@@ -153,6 +192,7 @@ def authorize(identifier: str, password: str) -> tuple[str | None, str]:
         logging.info("desk login denied no trading access account=%s", name.strip())
         return None, "该账户没有交易权限"
     logging.info("desk login ok account=%s", name.strip())
+    _open_quant_session(identifier, password)
     return name.strip(), ""
 
 
@@ -164,16 +204,13 @@ def _trading_allowed(user: dict) -> bool:
     return isinstance(permissions, dict) and permissions.get("tradingDesk") is True
 
 
-def _logos() -> tuple[tk.PhotoImage | None, tk.PhotoImage | None]:
+def _window_icon() -> tk.PhotoImage | None:
     folder = app_paths.bundle_dir() / "assets"
     try:
-        return (
-            tk.PhotoImage(file=str(folder / "logo.png")),
-            tk.PhotoImage(file=str(folder / "logo-36.png")),
-        )
+        return tk.PhotoImage(file=str(folder / "logo.png"))
     except tk.TclError:
         logging.exception("logo failed")
-        return None, None
+        return None
 
 
 def require_login() -> str | None:
@@ -184,9 +221,8 @@ def require_login() -> str | None:
     root.configure(bg=colors["BG"])
     root.resizable(False, False)
     root.attributes("-topmost", True)
-    mark, small = _logos()
+    mark = _window_icon()
     root._mark = mark
-    root._small = small
     if mark is not None:
         root.iconphoto(True, mark)
 
@@ -197,8 +233,6 @@ def require_login() -> str | None:
     bar.pack(fill="x")
     brand = tk.Frame(bar, bg=colors["BAR"])
     brand.pack(fill="x", padx=16, pady=14)
-    if small is not None:
-        tk.Label(brand, image=small, bg=colors["BAR"], bd=0).pack(side="left", padx=(0, 12))
     titles = tk.Frame(brand, bg=colors["BAR"])
     titles.pack(side="left")
     tk.Label(
@@ -305,7 +339,13 @@ def require_login() -> str | None:
 
     def finish(name: str | None) -> None:
         accepted["name"] = name
-        root.quit()
+        # Destroy the window instead of quit(). quit() sets a process-wide
+        # flag, and on some Python builds the next mainloop returns at once,
+        # so the desk appears and immediately closes.
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
 
     def apply_result(name: str | None, reason: str) -> None:
         state["busy"] = False

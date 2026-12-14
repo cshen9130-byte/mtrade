@@ -5,42 +5,19 @@ last refreshed. These option rows are not that account. The dates live in
 mom_options_position_details on the system Postgres (8.154.33.143), reached
 from this PC through the local tunnel.
 
-The connection string is DATABASE_URL, or one line in database.url next to
-the desk data, or the market site's .env.local on this machine.
+The connection string is DATABASE_URL, one line in database.url, or a
+DATABASE_URL line in a market site .env.local. Those files are read from the
+desk data folder and from the usual project locations, not from one computer's
+folder layout. A URL on 127.0.0.1 opens the SSH tunnel itself.
 """
 
 from __future__ import annotations
 
 import logging
-import os
-from pathlib import Path
 
-import app_paths
+import desk_link
 
 _MISSING_URL = False
-
-
-def _url() -> str:
-    env = os.environ.get("DATABASE_URL", "").strip()
-    if env:
-        return env
-    local = app_paths.data_dir() / "database.url"
-    try:
-        if local.is_file():
-            line = local.read_text(encoding="utf-8").strip().splitlines()[0].strip()
-            if line and not line.startswith("#"):
-                return line
-    except OSError:
-        logging.exception("option opens url file")
-    sibling = Path(__file__).resolve().parent.parent / "market_website" / ".env.local"
-    try:
-        if sibling.is_file():
-            for line in sibling.read_text(encoding="utf-8").splitlines():
-                if line.startswith("DATABASE_URL="):
-                    return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        logging.exception("option opens env file")
-    return ""
 
 
 def _lots(text) -> int:
@@ -72,7 +49,7 @@ def load() -> tuple[dict | None, str]:
     it, and the per-date lot counts.
     """
     global _MISSING_URL
-    url = _url()
+    url = desk_link.prepare_database()
     if not url:
         if not _MISSING_URL:
             logging.info("option opens: no database url")

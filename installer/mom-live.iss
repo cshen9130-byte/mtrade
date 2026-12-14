@@ -31,6 +31,16 @@ Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+[InstallDelete]
+; A previous build shipped Python 3.12. Replacing the folder does not remove
+; those files, and a leftover _psycopg from that build must not stay beside
+; the new one.
+Type: files; Name: "{app}\_internal\python312.dll"
+Type: files; Name: "{app}\_internal\psycopg2\_psycopg.cp312-win_amd64.pyd"
+Type: files; Name: "{app}\_internal\psycopg2_binary.libs\libcrypto-3-x64-00fd260ae72c744ee1352e64a568f454.dll"
+Type: files; Name: "{app}\_internal\psycopg2_binary.libs\libpq-59fb91041b8033400b68b6f333423fb2.dll"
+Type: files; Name: "{app}\_internal\psycopg2_binary.libs\libssl-3-x64-42d016cedaa8505e1c2f3866222613c3.dll"
+
 [Files]
 Source: "..\dist\MomLive\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

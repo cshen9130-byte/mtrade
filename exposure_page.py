@@ -1634,9 +1634,10 @@ class ExposurePage(tk.Frame):
         self._chip_sig = None
         self._chip_widgets: list[tk.Label] = []
         self._menu_open = False
+        self._suppress_open = False
+        self._armed_account: str | None = None
         self._queued = False
         self._dirty = False
-        self._account_var = tk.StringVar(value="")
         self._build()
 
     def _build(self) -> None:
@@ -1922,42 +1923,64 @@ class ExposurePage(tk.Frame):
             self._acct_meta.configure(text=meta)
         if self._menu_open:
             return
-        frozen = tuple(accounts)
+        frozen = (tuple(accounts), self._account)
         if getattr(self._menu, "_choices", None) == frozen:
             return
         self._menu.delete(0, "end")
-        self._account_var.set(self._account)
         for name in accounts:
-            self._menu.add_radiobutton(label=name, value=name, variable=self._account_var)
+            mark = "  ●" if name == self._account else ""
+            self._menu.add_command(label=f"{name}{mark}", command=lambda n=name: self._arm_account(n))
         self._menu._choices = frozen
         self._menu.configure(
             bg=colors["BAR"], fg=colors["INK"], activebackground=colors["PICK"],
             activeforeground=colors["INK"], bd=0,
         )
 
+    def _arm_account(self, name: str) -> None:
+        # Windows delivers this after tk_popup has returned, and a radio entry
+        # often ignores the first click. Remember the row and switch once.
+        self._armed_account = name
+        if not self._menu_open:
+            self.after_idle(self._finish_account_menu)
+
     def _open_account_menu(self) -> None:
-        if self._menu_open or not self._account:
+        if self._menu_open or self._suppress_open or not self._account:
             return
         self._menu_open = True
+        self._armed_account = None
         self.after_idle(self._popup_account_menu)
 
     def _popup_account_menu(self) -> None:
-        previous = self._account
         try:
+            if not self.winfo_exists():
+                self._menu_open = False
+                return
             self._menu.tk_popup(
                 self._acct_btn.winfo_rootx(),
                 self._acct_btn.winfo_rooty() + self._acct_btn.winfo_height(),
             )
         except tk.TclError:
             pass
-        finally:
-            self._menu_open = False
-        chosen = self._account_var.get()
-        if chosen and chosen != previous:
+        self.after_idle(self._finish_account_menu)
+
+    def _finish_account_menu(self) -> None:
+        if not self.winfo_exists():
+            return
+        chosen = self._armed_account
+        self._armed_account = None
+        # The click that closes the menu is also handed to the button under it.
+        # Swallow that extra click so the list does not open again.
+        self._suppress_open = True
+        self._menu_open = False
+        if chosen and chosen != self._account:
             self._account = chosen
             self._picked = ""
             self._sig = None
             self._refresh()
+        self.after_idle(self._release_account_click)
+
+    def _release_account_click(self) -> None:
+        self._suppress_open = False
 
 
 def _view_sig(books: list[Book], account: str, picked: str) -> tuple:
@@ -2110,6 +2133,12 @@ def self_check() -> None:
     force(page._payoff, 980, 320)
     _check(page._payoff._mode == "list", "all-books list")
     _check(any(key == "rb2701" for _y0, _y1, key in page._payoff._hits), "list rows")
+    page._menu_open = True
+    page._arm_account("rx003")
+    page._finish_account_menu()
+    _check(page._account == "rx003", f"one pick switches, got {page._account}")
+    _check(page._acct_btn.cget("text").startswith("rx003"), page._acct_btn.cget("text"))
+    page._release_account_click()
     root.destroy()
     print(
         "exposure ok "

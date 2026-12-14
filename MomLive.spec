@@ -7,12 +7,12 @@ from pathlib import Path
 
 root = Path(SPECPATH)
 meta = json.loads((root / "version.json").read_text(encoding="utf-8"))
-version_name = str(meta.get("versionName") or "1.0.0")
+version_name = str(meta.get("versionName") or "1.0.1")
 parts = [int(piece) if piece.isdigit() else 0 for piece in version_name.split(".")]
 while len(parts) < 4:
     parts.append(0)
 file_vers = tuple(parts[:4])
-product = "子账户深度观测分析及量化交易系统"
+product = "事件视界量化系统"
 
 png = (root / "assets" / "logo.png").read_bytes()
 if png[12:16] != b"IHDR":
@@ -76,7 +76,7 @@ datas = [
     (str(root / "quant_catalog.json"), "."),
     (str(root / "assets"), "assets"),
 ]
-hidden = ["app_paths", "desk_auth", "desk_update", "live_positions", "option_open_dates", "psycopg2", "quant_page", "var_page"]
+hidden = ["app_paths", "desk_auth", "desk_update", "exposure_page", "live_positions", "option_open_dates", "psycopg2", "quant_page", "var_page"]
 
 a = Analysis(
     [str(root / "win_desk.py")],

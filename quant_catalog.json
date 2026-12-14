@@ -2,7 +2,7 @@
   "strategies": [
     {
       "id": "follow",
-      "name": "日间跟单策略"
+      "name": "跟日间信号"
     }
   ]
 }

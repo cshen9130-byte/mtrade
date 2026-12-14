@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 
 import app_paths
+import desk_update
 
 AUTH_URL = "https://8.154.33.143/api/auth/login"
 REMEMBERED = app_paths.data_dir() / "desk_login.json"
@@ -52,7 +53,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _palette() -> dict[str, str]:
-    name = "dark"
+    name = "light"
     try:
         saved = json.loads((app_paths.data_dir() / "desk_theme.json").read_text(encoding="utf-8"))
         if saved.get("theme") in _PALETTES:
@@ -202,7 +203,7 @@ def require_login() -> str | None:
     titles.pack(side="left")
     tk.Label(
         titles,
-        text="子账户深度观测分析及量化交易系统",
+        text=desk_update.app_title(),
         bg=colors["BAR"],
         fg=colors["INK"],
         font=("Microsoft YaHei UI", 12),

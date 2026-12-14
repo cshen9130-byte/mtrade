@@ -21,6 +21,7 @@ import app_paths
 
 SERVER = "https://8.154.33.143"
 VERSION_URL = SERVER + "/app/desk/version.json"
+APP_NAME = "事件视界量化系统"
 INSTALLER_NAME = "mom-live-setup.exe"
 LOCAL_VERSION = app_paths.bundle_dir() / "version.json"
 PREFS = app_paths.data_dir() / "desk_update.json"
@@ -48,6 +49,13 @@ def local_version() -> tuple[int, str]:
     if not isinstance(name, str) or not name.strip():
         name = str(code) if code else "未标明"
     return code, name.strip()
+
+
+def app_title() -> str:
+    _code, name = local_version()
+    if name and name != "未标明":
+        return f"{APP_NAME} v{name}"
+    return APP_NAME
 
 
 def auto_enabled() -> bool:
@@ -276,7 +284,7 @@ def open_dialog(
     titles.pack(side="left", fill="x")
     tk.Label(
         titles,
-        text="子账户深度观测分析及量化交易系统",
+        text=APP_NAME,
         bg=colors["BAR"], fg=colors["INK"],
         font=("Microsoft YaHei UI", 12),
     ).pack(anchor="w")

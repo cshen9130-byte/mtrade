@@ -89,6 +89,13 @@ SORTS = (
     ("按品种代码", "prod"),
 )
 SORT_KEY = {label: key for label, key in SORTS}
+ACCT_SORTS = (
+    ("按账户边际贡献", "marginal"),
+    ("按保证金占用", "margin"),
+    ("账户名", "name"),
+)
+ACCT_SORT_KEY = {label: key for label, key in ACCT_SORTS}
+MOD_BAR = "#f59e0b"
 
 ROW_H = 32
 NAME_W = 196
@@ -230,30 +237,39 @@ def save_model(model: RiskModel) -> None:
     temp.replace(path)
 
 
+def _signed_position(row: dict) -> tuple[str, float, float] | None:
+    """Product code, signed market value, signed lots. Options stay out."""
+    instrument = row.get("instrument") or ""
+    if not instrument or lp._is_option(instrument):
+        return None
+    product = lp.product_of(instrument).upper()
+    if not product:
+        return None
+    side = row.get("side")
+    sign = 1 if side == "买" else -1 if side == "卖" else 0
+    if not sign:
+        return None
+    volume = float(row.get("volume") or 0)
+    value = float(row.get("market_value") or 0)
+    if value <= 0:
+        last = float(row.get("last_price") or 0)
+        mult = float(row.get("mult") or 0)
+        if last > 0 and mult > 0 and volume:
+            value = last * mult * volume
+    return product, sign * value, sign * volume
+
+
 def live_book(positions: list[dict]) -> list[dict]:
     """Net futures by product. Options stay out, the same cut as the sandbox API."""
     totals: dict[str, dict] = {}
     for row in positions:
-        instrument = row.get("instrument") or ""
-        if not instrument or lp._is_option(instrument):
+        signed = _signed_position(row)
+        if signed is None:
             continue
-        product = lp.product_of(instrument).upper()
-        if not product:
-            continue
-        side = row.get("side")
-        sign = 1 if side == "买" else -1 if side == "卖" else 0
-        if not sign:
-            continue
-        volume = float(row.get("volume") or 0)
-        value = float(row.get("market_value") or 0)
-        if value <= 0:
-            last = float(row.get("last_price") or 0)
-            mult = float(row.get("mult") or 0)
-            if last > 0 and mult > 0 and volume:
-                value = last * mult * volume
+        product, mv, lots = signed
         slot = totals.setdefault(product, {"mv": 0.0, "lots": 0.0})
-        slot["mv"] += sign * value
-        slot["lots"] += sign * volume
+        slot["mv"] += mv
+        slot["lots"] += lots
     book = []
     for product, slot in totals.items():
         mv = js_round(slot["mv"])
@@ -264,6 +280,111 @@ def live_book(positions: list[dict]) -> list[dict]:
         book.append({"prod": product, "mv": mv, "lots": lots, "lot_mv": lot_mv})
     book.sort(key=lambda item: abs(item["mv"]), reverse=True)
     return book
+
+
+def live_accounts(positions: list[dict]) -> list[dict]:
+    """One row per account: margin, and each product's signed market value.
+
+    Same cut as the risk-report sandbox. Accounts with 1,000 or less of
+    margin are left out. A multiple on the row scales that account's
+    product values inside the portfolio.
+    """
+    margins: dict[str, float] = {}
+    contribs: dict[str, dict[str, float]] = {}
+    for row in positions:
+        signed = _signed_position(row)
+        if signed is None:
+            continue
+        account = str(row.get("account") or "").strip()
+        if not account:
+            continue
+        product, mv, _lots = signed
+        bucket = contribs.setdefault(account, {})
+        bucket[product] = bucket.get(product, 0.0) + mv
+        margins[account] = margins.get(account, 0.0) + float(row.get("margin") or 0)
+    accounts = []
+    for account, used in margins.items():
+        if used <= 1000:
+            continue
+        parts = []
+        for product, mv in contribs.get(account, {}).items():
+            rounded = js_round(mv)
+            if rounded:
+                parts.append({"prod": product, "mv": rounded})
+        parts.sort(key=lambda item: abs(item["mv"]), reverse=True)
+        accounts.append({"account": account, "margin": js_round(used), "contribs": parts})
+    accounts.sort(key=lambda item: item["margin"], reverse=True)
+    return accounts
+
+
+def scaled_book(book: list[dict], accounts: list[dict], mults: dict[str, float]) -> list[dict]:
+    """Product book after each account's multiple. 1× leaves the book as it is."""
+    active = any(abs(mults.get(row["account"], 1.0) - 1.0) > 0.001 for row in accounts)
+    if not active:
+        return [dict(row) for row in book]
+    totals: dict[str, float] = {}
+    seen: set[str] = set()
+    for acct in accounts:
+        mult = mults.get(acct["account"], 1.0)
+        for part in acct["contribs"]:
+            prod = part["prod"]
+            seen.add(prod)
+            totals[prod] = totals.get(prod, 0.0) + part["mv"] * mult
+    scaled = []
+    for row in book:
+        item = dict(row)
+        if row["prod"] in seen:
+            mv = js_round(totals.get(row["prod"], 0.0))
+            lot = float(item.get("lot_mv") or 0)
+            item["mv"] = mv
+            item["lots"] = js_round(mv / lot) if lot else item["lots"]
+        scaled.append(item)
+    return scaled
+
+
+def account_shares(
+    accounts: list[dict],
+    weights: dict[str, float],
+    totals: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Each account's piece of product marginal risk, split by |market value|."""
+    if totals is None:
+        totals = {}
+        for acct in accounts:
+            for part in acct["contribs"]:
+                totals[part["prod"]] = totals.get(part["prod"], 0.0) + abs(part["mv"])
+    scores: dict[str, float] = {}
+    for acct in accounts:
+        score = 0.0
+        for part in acct["contribs"]:
+            total = totals.get(part["prod"], 0.0)
+            if total > 0:
+                score += abs(part["mv"]) / total * weights.get(part["prod"], 0.0)
+        scores[acct["account"]] = score
+    return scores
+
+
+def sort_accounts(accounts: list[dict], how: str, scores: dict[str, float]) -> list[dict]:
+    rows = list(accounts)
+    if how == "margin":
+        rows.sort(key=lambda row: row["margin"], reverse=True)
+    elif how == "name":
+        rows.sort(key=lambda row: row["account"].upper())
+    else:
+        rows.sort(key=lambda row: scores.get(row["account"], 0.0), reverse=True)
+    return rows
+
+
+def _account_label(account: str) -> str:
+    text = account.strip()
+    return text.upper() if text.isascii() else text
+
+
+def _mult_text(mult: float) -> str:
+    rounded = round(mult * 10) / 10
+    if abs(rounded - round(rounded)) < 1e-9:
+        return f"{int(round(rounded))}×"
+    return f"{rounded:.1f}×"
 
 
 def marginal_abs(rows: list[dict], model: RiskModel) -> list[float]:
@@ -296,6 +417,179 @@ def portfolio_var(rows: list[dict], model: RiskModel) -> int:
     if variance <= 0:
         return 0
     return js_round(model.z * math.sqrt(variance))
+
+
+def _component_vars(positions: list[dict], model: RiskModel) -> tuple[dict[str, float], dict[int, float]] | None:
+    """Euler yuan shares of the live portfolio 1-day VaR, by account and by row.
+
+    Same cut as the sandbox: futures only, and a product whose net market
+    value rounds to 1,000 or less is left out. A product's piece is split
+    across accounts, then across that account's rows of the product, so the
+    rows of one account add up to the account. A negative number reduces the book.
+    None when the model is not ready. Keys of the row map are id(row).
+    """
+    if not model.ready:
+        return None
+    by_acct: dict[str, dict[str, float]] = {}
+    # id(row) -> (account, product, signed market value). One row is one contract.
+    by_pos: dict[int, tuple[str, str, float]] = {}
+    net: dict[str, float] = {}
+    for row in positions:
+        signed = _signed_position(row)
+        if signed is None:
+            continue
+        product, mv, _lots = signed
+        account = str(row.get("account") or "").strip()
+        if not account:
+            continue
+        bucket = by_acct.setdefault(account, {})
+        bucket[product] = bucket.get(product, 0.0) + mv
+        by_pos[id(row)] = (account, product, mv)
+        net[product] = net.get(product, 0.0) + mv
+
+    products: list[tuple[str, int]] = []
+    for product, mv in net.items():
+        rounded = js_round(mv)
+        if abs(rounded) <= 1000:
+            continue
+        products.append((product, rounded))
+    accounts = {account: 0.0 for account in by_acct}
+    rows = {key: 0.0 for key in by_pos}
+    if not products:
+        return accounts, rows
+
+    codes = [code for code, _mv in products]
+    net_mv = {code: mv for code, mv in products}
+    dv = [model.sigma.get(code, 0.0) * net_mv[code] for code in codes]
+    cov = [0.0] * len(codes)
+    variance = 0.0
+    for i, code in enumerate(codes):
+        if dv[i] == 0:
+            continue
+        for j, other in enumerate(codes):
+            if dv[j] == 0:
+                continue
+            term = dv[j] * model.corr(code, other)
+            cov[i] += term
+            variance += dv[i] * term
+    if variance <= 0:
+        return accounts, rows
+
+    def split_rows(account: str, code: str, account_piece: float) -> None:
+        parts: list[tuple[int, int]] = []
+        for key, (owner, product, mv) in by_pos.items():
+            if owner != account or product != code:
+                continue
+            rounded = js_round(mv)
+            if rounded:
+                parts.append((key, rounded))
+        part_sum = sum(value for _key, value in parts)
+        if part_sum == 0:
+            owned = [
+                key for key, (owner, product, mv) in by_pos.items()
+                if owner == account and product == code and mv
+            ]
+            if owned:
+                winner = max(owned, key=lambda key: abs(by_pos[key][2]))
+                rows[winner] += account_piece
+            return
+        for key, rounded in parts:
+            rows[key] += account_piece * (rounded / part_sum)
+
+    sigma = math.sqrt(variance)
+    for i, code in enumerate(codes):
+        if dv[i] == 0:
+            continue
+        piece = model.z * dv[i] * cov[i] / sigma
+        parts: list[tuple[str, int]] = []
+        for account, bucket in by_acct.items():
+            rounded = js_round(bucket.get(code, 0.0))
+            if rounded:
+                parts.append((account, rounded))
+        part_sum = sum(value for _account, value in parts)
+        if part_sum == 0:
+            winner = max(by_acct, key=lambda account: abs(by_acct[account].get(code, 0.0)))
+            if by_acct[winner].get(code, 0.0):
+                accounts[winner] += piece
+                split_rows(winner, code, piece)
+            continue
+        for account, rounded in parts:
+            account_piece = piece * (rounded / part_sum)
+            accounts[account] += account_piece
+            split_rows(account, code, account_piece)
+    return accounts, rows
+
+
+def account_component_vars(positions: list[dict], model: RiskModel) -> dict[str, float]:
+    """Each account's yuan share of the live portfolio 1-day VaR."""
+    found = _component_vars(positions, model)
+    if found is None:
+        return {}
+    accounts, _rows = found
+    return accounts
+
+
+def position_component_vars(positions: list[dict], model: RiskModel) -> dict[int, float]:
+    """Each 当前持仓 row's yuan share of the live portfolio 1-day VaR.
+
+    Keyed by id(row). Rows of one account add up to that account's VaR.
+    """
+    found = _component_vars(positions, model)
+    if found is None:
+        return {}
+    _accounts, rows = found
+    return rows
+
+
+def own_component_vars(positions: list[dict], model: RiskModel) -> tuple[dict[str, float], dict[int, float]]:
+    """Same Euler split as `_component_vars`, with each account as the portfolio.
+
+    An account's value is that account's standalone 1-day VaR. A row's value
+    is its share of its own account, so the rows of one account add up to
+    the account. Keys of the row map are id(row). Empty maps when the model
+    is not ready.
+    """
+    accounts: dict[str, float] = {}
+    rows: dict[int, float] = {}
+    if not model.ready:
+        return accounts, rows
+    grouped: dict[str, list[dict]] = {}
+    for row in positions:
+        account = str(row.get("account") or "").strip()
+        if not account:
+            continue
+        grouped.setdefault(account, []).append(row)
+    for account, book in grouped.items():
+        found = _component_vars(book, model)
+        if found is None:
+            continue
+        acct_values, row_values = found
+        accounts[account] = float(acct_values.get(account, 0.0))
+        rows.update(row_values)
+    return accounts, rows
+
+
+def component_shares(values: dict[str, float], accounts: list[str]) -> dict[str, float]:
+    """var / sum(var) as a fraction. Shown to 0.01%, the rows add to 100%."""
+    picked = [float(values.get(name, 0.0)) for name in accounts]
+    total = math.fsum(picked)
+    if not accounts or total == 0:
+        return {name: 0.0 for name in accounts}
+    scaled = [value / total * 10000.0 for value in picked]
+    floors = [math.floor(item + 1e-9) for item in scaled]
+    fracs = [item - base for item, base in zip(scaled, floors)]
+    leftover = 10000 - sum(floors)
+    if abs(leftover) > len(picked):
+        return {name: value / total for name, value in zip(accounts, picked)}
+    if leftover > 0:
+        order = sorted(range(len(picked)), key=lambda i: (fracs[i], abs(picked[i])), reverse=True)
+        for step in range(leftover):
+            floors[order[step % len(order)]] += 1
+    elif leftover < 0:
+        order = sorted(range(len(picked)), key=lambda i: (fracs[i], abs(picked[i])))
+        for step in range(-leftover):
+            floors[order[step % len(order)]] -= 1
+    return {accounts[i]: floors[i] / 10000.0 for i in range(len(accounts))}
 
 
 def sort_codes(rows: list[dict], how: str, model: RiskModel) -> list[str]:
@@ -393,11 +687,19 @@ class PieView(tk.Canvas):
             self._wedge(cx, cy, radius, angle, -extent, color)
             angle -= extent
         row_h = 18
-        legend_top = top
-        legend_h = height - legend_top - 8
-        visible = max(int(legend_h / row_h), 1)
-        max_scroll = max(len(self.slices) - visible, 0) * row_h
-        self._scroll = min(max(self._scroll, 0.0), max_scroll)
+        legend_h = height - top - 8
+        block_h = len(self.slices) * row_h
+        # A short legend, such as the sector pie, sits beside the pie.
+        # A long one stays at the top and scrolls.
+        if block_h <= legend_h:
+            legend_top = top + (legend_h - block_h) / 2
+            self._scroll = 0.0
+            max_scroll = 0
+        else:
+            legend_top = top
+            visible = max(int(legend_h / row_h), 1)
+            max_scroll = max(len(self.slices) - visible, 0) * row_h
+            self._scroll = min(max(self._scroll, 0.0), max_scroll)
         for index, (name, value) in enumerate(self.slices):
             y = legend_top + index * row_h - self._scroll
             if y < legend_top - row_h or y > height - 8:
@@ -418,13 +720,22 @@ class PieView(tk.Canvas):
 
 
 class VarPage(tk.Frame):
-    def __init__(self, master, palette: dict, start_model: bool = True):
+    def __init__(self, master, palette: dict, start_model: bool = True, on_model=None):
         super().__init__(master, bg=palette["BG"])
         self.palette = dict(palette)
+        self.on_model = on_model
         self.model = load_cached_model() or RiskModel()
         self._book: list[dict] = []
         self._live: list[dict] = []
         self._basis: list[dict] = []
+        self._accounts: list[dict] = []
+        self._live_accounts: list[dict] = []
+        self._acct_mult: dict[str, float] = {}
+        self._acct_scores: dict[str, float] = {}
+        self._acct_members: tuple = ()
+        self._desk_accounts = 0
+        self._group = "all"
+        self._view_mode = "product"
         self._order: list[str] = []
         self._book_key: tuple = ()
         self._basis_codes: tuple = ()
@@ -479,6 +790,18 @@ class VarPage(tk.Frame):
             relief="flat", bd=0, padx=16, pady=6, cursor="hand2", font=self._bold,
         )
         self._freeze_btn.pack(side="right", padx=12, pady=8)
+        self._view_box = tk.Frame(head, bg=colors["LINE"], padx=1, pady=1)
+        self._view_box.pack(side="right", padx=(0, 4), pady=10)
+        self._view_prod = tk.Button(
+            self._view_box, text="按品种", command=lambda: self._set_view("product"),
+            relief="flat", bd=0, padx=12, pady=4, cursor="hand2", font=self._bold,
+        )
+        self._view_acct = tk.Button(
+            self._view_box, text="按账户", command=lambda: self._set_view("account"),
+            relief="flat", bd=0, padx=12, pady=4, cursor="hand2", font=self._font,
+        )
+        self._view_prod.pack(side="left")
+        self._view_acct.pack(side="left", padx=(1, 0))
         self._head = head
         self._titles = titles
 
@@ -496,7 +819,8 @@ class VarPage(tk.Frame):
         tools.pack(fill="x", padx=8, pady=(8, 4))
         self._tools = tools
         self._query = tk.StringVar()
-        tk.Label(tools, text="品种", bg=colors["PANEL"], fg=colors["MUTED"], font=self._font).pack(side="left", padx=(0, 4))
+        self._query_label = tk.Label(tools, text="品种", bg=colors["PANEL"], fg=colors["MUTED"], font=self._font)
+        self._query_label.pack(side="left", padx=(0, 4))
         self._search = tk.Entry(
             tools, textvariable=self._query, width=16, font=self._font,
             bg=colors["FIELD"], fg=colors["INK"], insertbackground=colors["TEAL"],
@@ -504,18 +828,27 @@ class VarPage(tk.Frame):
         )
         self._search.pack(side="left", ipady=3)
         self._search.bind("<Return>", lambda _event: self._search_product())
+        self._search.bind("<KeyRelease>", self._query_typed)
         self._search_btn = self._tool_button(tools, "搜索", self._search_product)
         self._reset_btn = self._tool_button(tools, "重置为默认", self._reset)
         self._sort = tk.StringVar(value=SORTS[0][0])
         self._cat = tk.StringVar(value="全部")
         self._sector = tk.StringVar(value="全部")
         self._dir = tk.StringVar(value="全部")
-        self._sort_box = self._combo(tools, "排序", self._sort, [label for label, _key in SORTS], 16)
-        self._cat_box = self._combo(tools, "类别", self._cat, ["全部", "商品", "股指", "国债"], 6)
-        self._sector_box = self._combo(tools, "板块", self._sector, ["全部"], 8)
-        self._dir_box = self._combo(tools, "方向", self._dir, ["全部", "多", "空"], 4)
+        self._acct_sort = tk.StringVar(value=ACCT_SORTS[0][0])
+        self._product_tools = tk.Frame(tools, bg=colors["PANEL"])
+        self._product_tools.pack(side="left")
+        self._account_tools = tk.Frame(tools, bg=colors["PANEL"])
+        self._sort_box = self._combo(self._product_tools, "排序", self._sort, [label for label, _key in SORTS], 16)
+        self._cat_box = self._combo(self._product_tools, "类别", self._cat, ["全部", "商品", "股指", "国债"], 6)
+        self._sector_box = self._combo(self._product_tools, "板块", self._sector, ["全部"], 8)
+        self._dir_box = self._combo(self._product_tools, "方向", self._dir, ["全部", "多", "空"], 4)
+        self._acct_sort_box = self._combo(
+            self._account_tools, "排序", self._acct_sort, [label for label, _key in ACCT_SORTS], 16,
+        )
         for variable in (self._sort, self._cat, self._sector, self._dir):
             variable.trace_add("write", self._filters_changed)
+        self._acct_sort.trace_add("write", self._account_sort_changed)
 
         grid = tk.Frame(left, bg=colors["PANEL"])
         grid.pack(fill="both", expand=True, padx=8, pady=(0, 4))
@@ -559,6 +892,7 @@ class VarPage(tk.Frame):
         self._prod_pie.pack(fill="both", expand=True)
         self._sector_pie.pack(fill="both", expand=True, pady=(8, 0))
         self._paint_freeze()
+        self._paint_view()
         self._paint_status()
 
     def _tool_button(self, parent, text: str, command) -> tk.Button:
@@ -629,29 +963,47 @@ class VarPage(tk.Frame):
                 bg=colors["FIELD"], fg=colors["INK"], activebackground=colors["PICK"],
                 activeforeground=colors["INK"], highlightbackground=colors["LINE"],
             )
-        for child in self._tools.winfo_children():
-            if isinstance(child, tk.Label):
-                child.configure(bg=colors["PANEL"], fg=colors["MUTED"])
+        self._paint_tools()
         self._prod_pie.apply_theme(colors)
         self._sector_pie.apply_theme(colors)
         self._paint_freeze()
+        self._paint_view()
         self._redraw()
 
-    def feed(self, positions: list[dict], ready: bool = False) -> None:
-        """Replace the sandbox with the latest memory book, unless it is frozen."""
+    def feed(self, positions: list[dict], ready: bool = False, account_count: int = 0, group: str = "all") -> None:
+        """Replace the sandbox with the latest memory book, unless it is frozen.
+
+        A new RC/RX choice drops the freeze. The frozen book was the other set of accounts.
+        """
         became_ready = ready and not self._ready
         self._ready = ready
+        group = group if group in ("rc", "rx") else "all"
+        switched = group != self._group
+        self._group = group
+        if switched and self._frozen:
+            self._frozen = False
+            self._paint_freeze()
+        self._desk_accounts = account_count
         book = live_book(positions)
+        accounts = live_accounts(positions)
         self._live = book
+        self._live_accounts = accounts
         if self._frozen:
             return
-        key = tuple((row["prod"], row["mv"], row["lots"]) for row in book)
+        key = (
+            tuple((row["prod"], row["mv"], row["lots"]) for row in book),
+            tuple(
+                (row["account"], row["margin"], tuple((part["prod"], part["mv"]) for part in row["contribs"]))
+                for row in accounts
+            ),
+        )
         if key == self._book_key:
             if became_ready and self.winfo_ismapped():
                 self._redraw()
             return
         self._book = [dict(row) for row in book]
         self._book_key = key
+        self._take_accounts(accounts)
         self._sync_basis()
         if self.winfo_ismapped():
             self._redraw()
@@ -688,8 +1040,14 @@ class VarPage(tk.Frame):
             self.model = latest
             self._model_error = ""
             self._order_dirty = True
+            self._refresh_account_scores()
             if not self._frozen:
                 self._sync_basis(force=True)
+            if self.on_model is not None:
+                try:
+                    self.on_model()
+                except Exception:
+                    LOG.exception("on_model")
             if self.winfo_ismapped():
                 self._redraw()
             else:
@@ -714,7 +1072,14 @@ class VarPage(tk.Frame):
             self._locked_scale = None
             self._drag = None
             self._book = [dict(row) for row in self._live]
-            self._book_key = tuple((row["prod"], row["mv"], row["lots"]) for row in self._book)
+            self._take_accounts(self._live_accounts)
+            self._book_key = (
+                tuple((row["prod"], row["mv"], row["lots"]) for row in self._book),
+                tuple(
+                    (row["account"], row["margin"], tuple((part["prod"], part["mv"]) for part in row["contribs"]))
+                    for row in self._accounts
+                ),
+            )
             self._order_dirty = True
             self._sync_basis(force=True)
         self._paint_freeze()
@@ -727,15 +1092,53 @@ class VarPage(tk.Frame):
             self._cat.set("全部")
             self._sector.set("全部")
             self._dir.set("全部")
+            self._acct_sort.set(ACCT_SORTS[0][0])
             self._query.set("")
         finally:
             self._mute = False
         self._hit_prod = ""
+        self._acct_mult.clear()
         if self._frozen and self._basis:
             self._book = [dict(row) for row in self._basis]
         self._order_dirty = True
         self._sync_basis(force=True)
         self._redraw()
+
+    def _account_sort_changed(self, *_args) -> None:
+        if self._mute or self._view_mode != "account":
+            return
+        if self.winfo_ismapped():
+            self._redraw()
+
+    def _query_typed(self, _event) -> None:
+        if self._mute or self._view_mode != "account":
+            return
+        if self.winfo_ismapped():
+            self._redraw()
+
+    def _set_view(self, mode: str) -> None:
+        if mode == self._view_mode:
+            return
+        self._drag = None
+        try:
+            self._list.grab_release()
+        except tk.TclError:
+            pass
+        self._list.configure(cursor="")
+        self._view_mode = mode
+        self._mute = True
+        try:
+            self._query.set("")
+        finally:
+            self._mute = False
+        self._hit_prod = ""
+        self._scroll_to_hit = False
+        self._order_dirty = True
+        if mode == "product":
+            self._sync_basis(force=True)
+        self._paint_view()
+        if self.winfo_ismapped():
+            self._redraw()
 
     def _filters_changed(self, *_args) -> None:
         if self._mute:
@@ -830,6 +1233,10 @@ class VarPage(tk.Frame):
         return max((abs(row["mv"]) for row in source), default=1) or 1
 
     def _search_product(self) -> None:
+        if self._view_mode == "account":
+            self._scroll_to_hit = bool(self._query.get().strip())
+            self._redraw()
+            return
         raw = self._query.get().strip()
         key = raw.upper()
         self._hit_prod = ""
@@ -865,6 +1272,15 @@ class VarPage(tk.Frame):
     def _paint_status(self) -> None:
         if time.time() < self._hint_until:
             self._subtitle.configure(text=self._hint_text)
+        elif self._view_mode == "account":
+            shown = len(self._accounts)
+            if self._desk_accounts > shown:
+                count = f"{shown} 户有期货持仓，账户表共 {self._desk_accounts} 户。"
+            else:
+                count = f"{shown} 户有期货持仓。"
+            self._subtitle.configure(
+                text=count + "条是保证金，所以不怎么动。右侧净市值和下面的 VaR 随融航行情变。",
+            )
         elif self._frozen:
             self._subtitle.configure(text="已冻结，可以拖动圆点或用加减改手数。再点「恢复实时」回到融航持仓。")
         elif not self._ready and not self._book:
@@ -884,7 +1300,10 @@ class VarPage(tk.Frame):
         self._model_label.configure(text=note)
 
     def _paint_footer(self, rows: list[dict], var_value: int) -> None:
-        filtered = self._cat.get() != "全部" or self._sector.get() != "全部" or self._dir.get() != "全部"
+        filtered = (
+            self._view_mode != "account"
+            and (self._cat.get() != "全部" or self._sector.get() != "全部" or self._dir.get() != "全部")
+        )
         net = sum(row["mv"] for row in rows)
         suffix = "（当前筛选）" if filtered else ""
         self._net_label.configure(text=f"组合净市值{suffix}： {_comma(net)}")
@@ -912,6 +1331,15 @@ class VarPage(tk.Frame):
     def _redraw(self) -> None:
         if not self.winfo_exists():
             return
+        if self._view_mode == "account":
+            book = self._scenario_book()
+            weights = self._risk(book, book)
+            self._paint_status()
+            self._draw_accounts(book, weights)
+            self._draw_pies(book, weights)
+            var_rows = self._with_sigma(book)
+            self._paint_footer(book, portfolio_var(var_rows, self.model) if self.model.ready else 0)
+            return
         rows = self._visible()
         weights = self._risk(rows)
         self._paint_status()
@@ -928,20 +1356,93 @@ class VarPage(tk.Frame):
             tagged.append(item)
         return tagged
 
-    def _risk(self, rows: list[dict]) -> dict[str, float]:
-        """Marginal weight of each visible product against the whole sandbox book."""
-        if not self.model.ready or not self._book:
+    def _risk(self, rows: list[dict], book: list[dict] | None = None) -> dict[str, float]:
+        """Marginal weight of each visible product against the sandbox book."""
+        source = self._book if book is None else book
+        if not self.model.ready or not source:
             return {}
-        full = self._with_sigma(self._book)
+        full = self._with_sigma(source)
         weights = marginal_abs(full, self.model)
         by_code = {row["prod"]: weight for row, weight in zip(full, weights)}
         return {row["prod"]: by_code.get(row["prod"], 0.0) for row in rows}
+
+    def _copy_accounts(self, accounts: list[dict]) -> list[dict]:
+        return [
+            {
+                "account": row["account"],
+                "margin": row["margin"],
+                "contribs": [dict(part) for part in row["contribs"]],
+            }
+            for row in accounts
+        ]
+
+    def _take_accounts(self, accounts: list[dict]) -> None:
+        self._accounts = self._copy_accounts(accounts)
+        members = tuple(sorted(row["account"] for row in self._accounts))
+        if members != self._acct_members or not self._acct_scores:
+            self._acct_members = members
+            self._refresh_account_scores()
+
+    def _refresh_account_scores(self) -> None:
+        weights: dict[str, float] = {}
+        if self.model.ready and self._book:
+            full = self._with_sigma(self._book)
+            raw = marginal_abs(full, self.model)
+            weights = {row["prod"]: value for row, value in zip(full, raw)}
+        self._acct_scores = account_shares(self._accounts, weights)
+
+    def _scenario_book(self) -> list[dict]:
+        return scaled_book(self._book, self._accounts, self._acct_mult)
+
+    def _visible_accounts(self) -> list[dict]:
+        query = self._query.get().strip().upper()
+        rows = [row for row in self._accounts if not query or query in row["account"].upper()]
+        how = ACCT_SORT_KEY.get(self._acct_sort.get(), "marginal")
+        return sort_accounts(rows, how, self._acct_scores)
+
+    def _set_mult(self, account: str, mult: float) -> None:
+        mult = min(5.0, max(0.0, mult))
+        if abs(mult - 1.0) < 1e-9:
+            self._acct_mult.pop(account, None)
+        else:
+            self._acct_mult[account] = mult
+        self._redraw()
+
+    def _paint_tools(self) -> None:
+        colors = self.palette
+        for frame in (self._tools, self._product_tools, self._account_tools):
+            frame.configure(bg=colors["PANEL"])
+            for child in frame.winfo_children():
+                if isinstance(child, tk.Label):
+                    child.configure(bg=colors["PANEL"], fg=colors["MUTED"])
+        self._query_label.configure(bg=colors["PANEL"], fg=colors["MUTED"])
+
+    def _paint_view(self) -> None:
+        colors = self.palette
+        account = self._view_mode == "account"
+        self._view_box.configure(bg=colors["LINE"])
+        if account:
+            self._product_tools.pack_forget()
+            self._account_tools.pack(side="left")
+            self._query_label.configure(text="账户")
+        else:
+            self._account_tools.pack_forget()
+            self._product_tools.pack(side="left")
+            self._query_label.configure(text="品种")
+        picked = dict(bg=colors["INK"], fg=colors["PANEL"], activebackground=colors["INK"], activeforeground=colors["PANEL"])
+        idle = dict(bg=colors["FIELD"], fg=colors["MUTED"], activebackground=colors["PICK"], activeforeground=colors["INK"])
+        self._view_prod.configure(**(idle if account else picked), font=self._font if account else self._bold)
+        self._view_acct.configure(**(picked if account else idle), font=self._bold if account else self._font)
 
     def _on_list_resize(self, event) -> None:
         if event.width < 10 or event.width == self._list_width or self._drag:
             return
         self._list_width = event.width
-        self._draw_list(self._visible())
+        if self._view_mode == "account":
+            book = self._scenario_book()
+            self._draw_accounts(book, self._risk(book, book))
+        else:
+            self._draw_list(self._visible())
 
     def _draw_list(self, rows: list[dict]) -> None:
         canvas = self._list
@@ -984,6 +1485,107 @@ class VarPage(tk.Frame):
             self._scroll_to_hit = False
         else:
             canvas.yview_moveto(y0)
+
+    def _draw_accounts(self, book: list[dict], weights: dict[str, float]) -> None:
+        canvas = self._list
+        y0 = canvas.yview()[0] if canvas.winfo_height() > 1 else 0
+        canvas.delete("all")
+        self._hits = []
+        colors = self.palette
+        width = max(canvas.winfo_width(), 10)
+        name_w = 248
+        num_w = 340
+        need = name_w + 140 + num_w
+        if width >= need:
+            content_w = width
+            self._hsb.grid_remove()
+        else:
+            content_w = need
+            self._hsb.grid(row=1, column=0, sticky="ew")
+        bar_right = content_w - num_w
+        bar_left = name_w
+        self._bar_box = (bar_left, bar_right)
+        rows = self._visible_accounts()
+        if not rows:
+            message = "正在读取融航…" if not self._ready else "暂无账户保证金"
+            canvas.create_text(16, 24, text=message, anchor="w", fill=colors["MUTED"], font=self._font)
+            canvas.configure(scrollregion=(0, 0, content_w, 48))
+            return
+        scaled_abs = {row["prod"]: abs(row["mv"]) for row in book}
+        live = account_shares(self._accounts, weights, scaled_abs)
+        live_total = sum(live.values())
+        scale = max((row["margin"] for row in self._accounts), default=1) or 1
+        for index, row in enumerate(rows):
+            top = index * ROW_H
+            mid = top + ROW_H / 2
+            share = live.get(row["account"], 0.0)
+            background = colors["ROW_ALT"] if index % 2 else colors["ROW"]
+            canvas.create_rectangle(0, top, content_w, top + ROW_H, fill=background, outline="")
+            self._draw_account_name(canvas, 8, mid, index, row, share, live_total)
+            self._draw_account_bar(canvas, bar_left, bar_right, mid, row, scale)
+            self._draw_account_editors(canvas, bar_right, top, row)
+        height = max(len(rows) * ROW_H, 1)
+        canvas.configure(scrollregion=(0, 0, content_w, height))
+        if self._scroll_to_hit:
+            canvas.yview_moveto(0)
+            self._scroll_to_hit = False
+        else:
+            canvas.yview_moveto(y0)
+
+    def _draw_account_name(self, canvas, x, mid, index, row, share, total) -> None:
+        colors = self.palette
+        prefix = f"{index + 1:02d}账户："
+        canvas.create_text(x, mid, text=prefix, anchor="w", fill=colors["MUTED"], font=self._small)
+        x += self._small.measure(prefix) + 2
+        label = _account_label(row["account"])
+        canvas.create_text(x, mid, text=label, anchor="w", fill=colors["INK"], font=self._bold)
+        x += self._bold.measure(label)
+        if share > 0 and total > 0:
+            canvas.create_text(
+                x, mid, text=f" 边际{share / total * 100:.1f}%",
+                anchor="w", fill=VAR_ORANGE, font=self._small,
+            )
+
+    def _draw_account_bar(self, canvas, left, right, mid, row, scale) -> None:
+        colors = self.palette
+        if right - left < 8:
+            return
+        mult = self._acct_mult.get(row["account"], 1.0)
+        width = right - left
+        scaled = row["margin"] * mult
+        pct = min(scaled / (scale * 3), 1) if scale else 0
+        length = pct * width
+        modified = abs(mult - 1) > 0.05
+        color = MOD_BAR if modified else LONG_BAR
+        canvas.create_rectangle(left, mid - 4, right, mid + 4, fill=colors["BAR"], outline="")
+        if length > 0:
+            canvas.create_rectangle(left, mid - 4, left + length, mid + 4, fill=color, outline="")
+        mark = left + width / 3
+        canvas.create_line(mark, mid - 12, mark, mid + 12, fill=colors["MUTED"])
+        handle_x = left + length
+        canvas.create_oval(handle_x - 6, mid - 6, handle_x + 6, mid + 6, fill=colors["PANEL"], outline=color, width=2)
+        self._hits.append((handle_x - 10, mid - 12, handle_x + 10, mid + 12, "mult-handle", row["account"]))
+
+    def _draw_account_editors(self, canvas, origin, top, row) -> None:
+        colors = self.palette
+        mid = top + ROW_H / 2
+        mult = self._acct_mult.get(row["account"], 1.0)
+        modified = abs(mult - 1) > 0.05
+        ink = "#d97706" if modified else colors["INK"]
+        x = origin + 8
+        mult_label = _mult_text(mult)
+        canvas.create_text(x, mid, text=mult_label, anchor="w", fill=ink, font=self._bold)
+        x += self._bold.measure(mult_label) + 6
+        net = js_round(sum(part["mv"] for part in row["contribs"]) * mult)
+        net_label = f"净{_comma(net)}"
+        net_color = LONG_BAR if net > 0 else SHORT_BAR if net < 0 else colors["MUTED"]
+        canvas.create_text(x, mid, text=net_label, anchor="w", fill=net_color, font=self._num_small)
+        x += self._num_small.measure(net_label) + 8
+        margin_label = f"保{_comma(row['margin'] * mult)}"
+        canvas.create_text(x, mid, text=margin_label, anchor="w", fill=colors["MUTED"], font=self._num_small)
+        x += self._num_small.measure(margin_label) + 8
+        x = self._step_button(canvas, x, top, "−", "mult-", row["account"], colors["FIELD"], colors["INK"])
+        self._step_button(canvas, x + 2, top, "+", "mult+", row["account"], colors["FIELD"], colors["INK"])
 
     def _draw_name(self, canvas: tk.Canvas, x: float, mid: float, index: int, row: dict) -> None:
         colors = self.palette
@@ -1059,6 +1661,23 @@ class VarPage(tk.Frame):
         if hit is None:
             return
         kind, prod = hit
+        if kind == "mult-handle":
+            row = self._account_row(prod)
+            if row is None:
+                return
+            self._drag = {
+                "mode": "acct",
+                "account": prod,
+                "x": event.x_root,
+                "mult": self._acct_mult.get(prod, 1.0),
+                "width": self._bar_box[1] - self._bar_box[0],
+            }
+            self._list.configure(cursor="sb_h_double_arrow")
+            self._list.grab_set()
+            return
+        if kind in ("mult-", "mult+"):
+            self._nudge_mult(prod, kind)
+            return
         if not self._frozen:
             self._hint("请先点右上角「冻结」，再拖动或改手数。")
             return
@@ -1081,6 +1700,19 @@ class VarPage(tk.Frame):
     def _drag_move(self, event) -> None:
         drag = self._drag
         if not drag:
+            return
+        if drag.get("mode") == "acct":
+            width = drag["width"]
+            if width < 1:
+                return
+            delta = ((event.x_root - drag["x"]) / (width * 0.9)) * 3
+            mult = min(5.0, max(0.0, drag["mult"] + delta))
+            mult = round(mult * 10) / 10
+            if abs(mult - self._acct_mult.get(drag["account"], 1.0)) < 1e-9 and (
+                mult == 1.0 or drag["account"] in self._acct_mult
+            ):
+                return
+            self._set_mult(drag["account"], mult)
             return
         half = (self._bar_box[1] - self._bar_box[0]) * 0.47
         if half < 1:
@@ -1109,14 +1741,26 @@ class VarPage(tk.Frame):
         if self._drag:
             return
         hit = self._hit_at(self._list.canvasx(event.x), self._list.canvasy(event.y))
-        if hit and hit[0] == "handle" and self._frozen:
+        account_hit = bool(hit) and str(hit[0]).startswith("mult")
+        if hit and hit[0] in ("handle", "mult-handle") and (self._frozen or account_hit):
             cursor = "sb_h_double_arrow"
-        elif hit and self._frozen:
+        elif hit and (self._frozen or account_hit):
             cursor = "hand2"
         else:
             cursor = ""
         if str(self._list.cget("cursor")) != cursor:
             self._list.configure(cursor=cursor)
+
+    def _nudge_mult(self, account: str, kind: str) -> None:
+        current = self._acct_mult.get(account, 1.0)
+        step = 1 if kind == "mult+" else -1
+        self._set_mult(account, float(max(0, min(5, js_round(current) + step))))
+
+    def _account_row(self, account: str) -> dict | None:
+        for row in self._accounts:
+            if row["account"] == account:
+                return row
+        return None
 
     def _nudge(self, prod: str, kind: str) -> None:
         row = self._row(prod)

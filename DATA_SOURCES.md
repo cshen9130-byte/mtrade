@@ -54,6 +54,12 @@ The night of 2026-12-10 is the example. The server filled it at 21:00:02 and rec
 
 Showing that run in the quant page means displaying the server’s message (`买 pb2701 13 手，成 13；卖 cu2701 2 手，成 2`) and the pending close. It does not mean submitting the pair again from this PC.
 
+## 子层观测 → 净值曲线
+
+History is the settlement book on the Postgres at 8.154.33.143: `mom_daily_reports` for 当日盈亏, 保证金占用 and 客户权益, `mom_advisor_info` for 名义本金, and `raw_nanhua_indices_daily` for the 南华指数. The desk reaches that database through the same `DATABASE_URL` tunnel as the option open dates.
+
+The last point is the current trading day, and it moves with this PC's Ronghang memory. 当日盈亏 for that point is 平盈 + 持盈. 保证金 and 动态权益 are the live account row. Do not replace that point with a query to the trading server, and do not freeze it on the last settlement row while the client is open.
+
 ## What is not either of those sources
 
 设置 → 更新 checks the desk installer at `https://8.154.33.143`. That host is not the trading server and it does not hold strategy state. Its Postgres does hold the settlement 期权持仓明细, and the option screen reads 实际成交日期 from there when Ronghang memory has no open date for the row.

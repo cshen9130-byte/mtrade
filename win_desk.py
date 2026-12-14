@@ -100,10 +100,10 @@ def use_theme(name: str) -> None:
 
 def load_theme() -> str:
     try:
-        name = json.loads(THEME_FILE.read_text(encoding="utf-8")).get("theme", "dark")
+        name = json.loads(THEME_FILE.read_text(encoding="utf-8")).get("theme", "light")
     except (OSError, json.JSONDecodeError):
-        name = "dark"
-    return name if name in THEMES else "dark"
+        name = "light"
+    return name if name in THEMES else "light"
 
 
 def save_theme(name: str) -> None:
@@ -113,7 +113,37 @@ def save_theme(name: str) -> None:
         logging.exception("could not save theme")
 
 
-use_theme("dark")
+WATCH_FILE = app_paths.data_dir() / "watch_accounts.json"
+
+
+def load_watch() -> list[str]:
+    try:
+        raw = json.loads(WATCH_FILE.read_text(encoding="utf-8")).get("accounts", [])
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    names: list[str] = []
+    for item in raw:
+        name = str(item).strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def save_watch(accounts: list[str]) -> None:
+    try:
+        WATCH_FILE.write_text(
+            json.dumps({"accounts": accounts}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        logging.exception("could not save watch list")
+
+
+use_theme("light")
 
 
 def enable_dpi() -> None:
@@ -151,6 +181,14 @@ def risk_tone(value: float) -> str:
         return UP
     if value >= 0.2:
         return GOLD
+    return INK
+
+
+def var_tone(value: float) -> str:
+    if value > 0.5:
+        return GOLD
+    if value < -0.5:
+        return TEAL
     return INK
 
 
@@ -1221,6 +1259,10 @@ ACCT_COLS = [
     ("risk", "风险度", 72, "e"),
     ("ratio", "持盈比例", 78, "e"),
     ("net", "净盈利", 96, "e"),
+    ("var", "母层VaR", 118, "e"),
+    ("var_share", "母层风贡", 96, "e"),
+    ("own_var", "子层VaR", 118, "e"),
+    ("own_var_share", "子层风贡", 96, "e"),
     ("withdraw", "可取", 110, "e"),
     ("cash", "总出入金", 120, "e"),
     ("cost", "净持仓成本", 120, "e"),
@@ -1238,6 +1280,10 @@ POS_COLS = [
     ("yesterday", "昨仓", 64, "e"),
     ("volume", "持仓量", 72, "e"),
     ("margin", "占用保证金", 120, "e"),
+    ("var", "母层VaR", 118, "e"),
+    ("var_share", "母层风贡", 96, "e"),
+    ("own_var", "子层VaR", 118, "e"),
+    ("own_var_share", "子层风贡", 96, "e"),
     ("frozen_vol", "冻结持仓", 80, "e"),
     ("day_avg", "逐日开仓均价", 120, "e"),
     ("trade_avg", "逐笔开仓均价", 120, "e"),
@@ -1356,6 +1402,17 @@ OPT_COLS = [
 ]
 
 
+def var_cells(row: dict, value_key: str, share_key: str):
+    """Money cell, percent cell, and the two numbers. Blank when either is missing."""
+    var_value = row.get(value_key)
+    share = row.get(share_key)
+    if var_value is None or share is None:
+        return cell(""), cell(""), None, None
+    var_num = float(var_value)
+    share_num = float(share)
+    return cell(money(var_num), var_tone(var_num)), cell(pct(share_num)), var_num, share_num
+
+
 def account_row(row: dict) -> dict:
     equity = row["equity"]
     margin = row["margin"]
@@ -1387,7 +1444,25 @@ def account_row(row: dict) -> dict:
         "cash": cell(money(row["cash"])),
         "cost": cell(money(row["cost"])),
     }
-    return {"key": row["account"], "cells": cells, "mark": mark, "raw": row, "risk": risk, "ratio": ratio, "net": net}
+    var_cell, share_cell, var_num, share_num = var_cells(row, "var", "var_share")
+    own_cell, own_share_cell, own_var, own_share = var_cells(row, "own_var", "own_var_share")
+    cells["var"] = var_cell
+    cells["var_share"] = share_cell
+    cells["own_var"] = own_cell
+    cells["own_var_share"] = own_share_cell
+    return {
+        "key": row["account"],
+        "cells": cells,
+        "mark": mark,
+        "raw": row,
+        "risk": risk,
+        "ratio": ratio,
+        "net": net,
+        "var": var_num,
+        "var_share": share_num,
+        "own_var": own_var,
+        "own_var_share": own_share,
+    }
 
 
 def blank_money(value) -> str:
@@ -1542,6 +1617,12 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
         "delta_value": cell(""),
         "arb": cell(qty(arb)),
     }
+    var_cell, share_cell, var_num, share_num = var_cells(row, "var", "var_share")
+    own_cell, own_share_cell, own_var, own_share = var_cells(row, "own_var", "own_var_share")
+    cells["var"] = var_cell
+    cells["var_share"] = share_cell
+    cells["own_var"] = own_cell
+    cells["own_var_share"] = own_share_cell
     return {
         "key": (row["account"], row["instrument"], row["side"]),
         "cells": cells,
@@ -1557,6 +1638,10 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
         "spec": spec,
         "hedge_vol": hedge_vol,
         "arb": arb,
+        "var": var_num,
+        "var_share": share_num,
+        "own_var": own_var,
+        "own_var_share": own_share,
     }
 
 
@@ -1699,6 +1784,16 @@ def local_row(row: dict, name: str) -> dict:
     }
 
 
+def var_scope(rows: list[dict], group: str) -> list[dict]:
+    """Accounts or positions in the RC/RX book. 全部 keeps the whole list."""
+    if group not in ("rc", "rx"):
+        return rows
+    return [
+        row for row in rows
+        if str(row.get("account") or "").strip().lower().startswith(group)
+    ]
+
+
 def sum_accounts(rows: list[dict]) -> dict:
     fields = (
         "equity", "margin", "pos", "close", "fee", "frozen_m", "frozen_f",
@@ -1708,6 +1803,11 @@ def sum_accounts(rows: list[dict]) -> dict:
     raw["account"] = f"合计 {len(rows)}"
     raw["warn"] = 0.0
     raw["force"] = 0.0
+    if any("var" in row["raw"] for row in rows):
+        raw["var"] = math.fsum(float(row["raw"].get("var") or 0.0) for row in rows)
+        raw["var_share"] = math.fsum(float(row["raw"].get("var_share") or 0.0) for row in rows)
+        raw["own_var"] = math.fsum(float(row["raw"].get("own_var") or 0.0) for row in rows)
+        raw["own_var_share"] = math.fsum(float(row["raw"].get("own_var_share") or 0.0) for row in rows)
     built = account_row(raw)
     built["key"] = None
     built["mark"] = ""
@@ -1725,7 +1825,7 @@ class Desk(tk.Tk):
         use_theme(self._theme)
         self.configure(bg=BG)
         self._client = self._ensure_client()
-        title = "子账户深度观测分析及量化交易系统"
+        title = desk_update.app_title()
         if operator:
             title = f"{title}    {operator}"
         self.title(title)
@@ -1761,6 +1861,7 @@ class Desk(tk.Tk):
         self.live_sort_key = "when"
         self.live_sort_dir = -1
         self.live_filter = "all"
+        self.watch_accounts = set(load_watch())
         self.local_sort_key = "order_id"
         self.local_sort_dir = -1
         self._proc = None
@@ -1938,6 +2039,24 @@ class Desk(tk.Tk):
 
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add("write", lambda *_: self._draw_accounts())
+        self.group_var = tk.StringVar(value="all")
+        self._group_box = tk.Frame(bar, bg=BAR)
+        self._bars.append(self._group_box)
+        self._group_buttons: list[tuple[tk.Label, str]] = []
+        for key, label in (("all", "全部"), ("rc", "RC"), ("rx", "RX")):
+            button = tk.Label(
+                self._group_box,
+                text=label,
+                bg=BAR,
+                fg=MUTED,
+                padx=10,
+                pady=3,
+                font=("Microsoft YaHei UI", 9),
+                cursor="hand2",
+            )
+            button.pack(side="left")
+            button.bind("<Button-1>", lambda _event, name=key: self._set_group(name))
+            self._group_buttons.append((button, key))
         self._entry = tk.Entry(
             bar,
             textvariable=self.filter_var,
@@ -1958,6 +2077,21 @@ class Desk(tk.Tk):
         self.scan_label.pack(side="right", padx=16)
         self._bars.append(self.scan_label)
         self._mutes.append(self.scan_label)
+        self._mcr_button = tk.Button(
+            bar,
+            text="风贡时序",
+            command=self._open_mcr,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=4,
+            font=("Microsoft YaHei UI", 9),
+            cursor="hand2",
+            bg=FIELD,
+            fg=INK,
+            activebackground=PICK,
+            activeforeground=INK,
+        )
         self._show_account_search(True)
 
         self._content = tk.Frame(self, bg=BG)
@@ -1990,9 +2124,11 @@ class Desk(tk.Tk):
         self._bars.append(self.pos_caption)
         self._inks.append(self.pos_caption)
         self.all_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
+        self._all_check = ttk.Checkbutton(
             cap, text="全部账户", variable=self.all_var, command=self._draw_positions, style="Desk.TCheckbutton",
-        ).pack(side="left", padx=8)
+        )
+        self._all_check.pack(side="left", padx=8)
+        self._paint_group_filter()
         tabs = tk.Frame(left, bg=BAR)
         tabs.pack(fill="x")
         self._bars.append(tabs)
@@ -2026,6 +2162,9 @@ class Desk(tk.Tk):
         self._build_option_page()
         self._build_trade_pages()
         self._build_var_page()
+        self._build_mcr_page()
+        self._build_nav_page()
+        self._build_exposure_page()
 
         right = tk.Frame(middle, bg=PANEL)
         middle.add(right, stretch="always", minsize=480)
@@ -2041,16 +2180,26 @@ class Desk(tk.Tk):
         self._bars.append(quote_title)
         self._inks.append(quote_title)
         self._live_buttons: list[tuple[tk.Label, str]] = []
-        for key, label in (("all", "全部报单"), ("filled", "已成交")):
+        for key, label in (("all", "全部报单"), ("filled", "已成交"), ("watch", "关注")):
             button = tk.Label(
                 quote_cap, text=label, bg=BAR, fg=MUTED, padx=12, pady=6,
                 font=("Microsoft YaHei UI", 9), cursor="hand2",
             )
             button.pack(side="left")
             button.bind("<Button-1>", lambda _e, name=key: self._set_live_filter(name))
+            if key == "watch":
+                button.bind("<Button-3>", lambda _e: self._edit_watch())
             self._live_buttons.append((button, key))
             self._bars.append(button)
             self._mutes.append(button)
+        self._watch_setup = tk.Label(
+            quote_cap, text="设置", bg=BAR, fg=TEAL, padx=10, pady=6,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        )
+        self._watch_setup.bind("<Button-1>", lambda _e: self._edit_watch())
+        self._watch_setup.bind("<Enter>", lambda _e: self._watch_setup.configure(fg=INK))
+        self._watch_setup.bind("<Leave>", lambda _e: self._watch_setup.configure(fg=TEAL))
+        self._bars.append(self._watch_setup)
         self._paint_live_filter()
         self.live_sheet = Sheet(right, LIVE_ORDER_COLS, on_sort=self._sort_live_orders)
         self._sheets.append(self.live_sheet)
@@ -2156,6 +2305,16 @@ class Desk(tk.Tk):
         function.add_radiobutton(
             label="组合VaR", value="var", variable=self._view_var, command=self._choose_view,
         )
+        function.add_radiobutton(
+            label="风贡时序", value="mcr", variable=self._view_var, command=self._choose_view,
+        )
+        child = tk.Menu(root, tearoff=0)
+        child.add_radiobutton(
+            label="净值曲线", value="nav", variable=self._view_var, command=self._choose_view,
+        )
+        child.add_radiobutton(
+            label="期权敞口", value="exposure", variable=self._view_var, command=self._choose_view,
+        )
         trade = tk.Menu(root, tearoff=0)
         quant = tk.Menu(trade, tearoff=0)
         quant.add_radiobutton(
@@ -2165,13 +2324,14 @@ class Desk(tk.Tk):
             label="rx222", value="rx222", variable=self._view_var, command=self._choose_view,
         )
         trade.add_cascade(label="量化交易", menu=quant)
-        root.add_cascade(label="观测", menu=function)
+        root.add_cascade(label="母层观测", menu=function)
+        root.add_cascade(label="子层观测", menu=child)
         root.add_cascade(label="交易", menu=trade)
         root.add_cascade(label="系统", menu=system)
         root.add_cascade(label="设置", menu=settings)
         root.add_cascade(label="帮助", menu=help_menu)
         self.config(menu=root)
-        built = (root, function, trade, quant, system, settings, help_menu)
+        built = (root, function, child, trade, quant, system, settings, help_menu)
         kept = [menu for menu in self._menus if menu not in built]
         self._menus = [*built, *kept]
         self._paint_menus()
@@ -2375,27 +2535,220 @@ class Desk(tk.Tk):
     def _build_var_page(self) -> None:
         from var_page import VarPage
 
-        self._var_page = VarPage(self._content, self._palette())
+        self._var_page = VarPage(self._content, self._palette(), on_model=self._on_var_model)
+
+    def _stamp_var(self, accounts: list[dict], positions: list[dict]) -> None:
+        """Write component VaR for the book the RC/RX filter is showing.
+
+        母层VaR / 母层风贡 use that book. 全部 is every account. RC or RX
+        rebuilds the 1-day VaR on that group alone, so the visible 母层风贡
+        rows add up to 100%.
+
+        子层VaR / 子层风贡 use the same split, but each account is its own
+        portfolio. An account's 子层风贡 is 100% of itself. A position's
+        子层风贡 is its share of that account, so one account's rows add
+        up to 100%.
+        """
+        from var_page import account_component_vars, component_shares, own_component_vars, position_component_vars
+
+        def clear(raw: dict) -> None:
+            raw.pop("var", None)
+            raw.pop("var_share", None)
+            raw.pop("own_var", None)
+            raw.pop("own_var_share", None)
+
+        model = getattr(getattr(self, "_var_page", None), "model", None)
+        if model is None or not model.ready:
+            for raw in accounts:
+                clear(raw)
+            for raw in positions:
+                clear(raw)
+            return
+        group = self._group()
+        book_accounts = var_scope(accounts, group)
+        book_positions = var_scope(positions, group)
+        values = account_component_vars(book_positions, model)
+        names = [raw["account"] for raw in book_accounts]
+        shares = component_shares(values, names)
+        own_accounts, own_rows = own_component_vars(book_positions, model)
+        in_book = set(names)
+        for raw in accounts:
+            name = raw["account"]
+            if name not in in_book:
+                clear(raw)
+                continue
+            raw["var"] = values.get(name, 0.0)
+            raw["var_share"] = shares.get(name, 0.0)
+            own_value = own_accounts.get(name, 0.0)
+            raw["own_var"] = own_value
+            raw["own_var_share"] = component_shares({name: own_value}, [name]).get(name, 0.0)
+        row_values = position_component_vars(book_positions, model)
+        row_ids = [id(raw) for raw in book_positions]
+        row_shares = component_shares(row_values, row_ids)
+        own_ids: dict[str, list[int]] = {}
+        for raw in book_positions:
+            own_ids.setdefault(str(raw.get("account") or "").strip(), []).append(id(raw))
+        own_shares: dict[int, float] = {}
+        for ids in own_ids.values():
+            own_shares.update(component_shares(own_rows, ids))
+        booked = set(row_ids)
+        for raw in positions:
+            key = id(raw)
+            if key not in booked:
+                clear(raw)
+                continue
+            raw["var"] = row_values.get(key, 0.0)
+            raw["var_share"] = row_shares.get(key, 0.0)
+            raw["own_var"] = own_rows.get(key, 0.0)
+            raw["own_var_share"] = own_shares.get(key, 0.0)
+
+    def _on_var_model(self) -> None:
+        if not self.accounts:
+            return
+        self._stamp_var([row["raw"] for row in self.accounts], self.positions)
+        for row in self.accounts:
+            fresh = account_row(row["raw"])
+            row["cells"] = fresh["cells"]
+            row["var"] = fresh["var"]
+            row["var_share"] = fresh["var_share"]
+            row["own_var"] = fresh["own_var"]
+            row["own_var_share"] = fresh["own_var_share"]
+        visible = self._visible_accounts()
+        sheet = self.accounts_sheet
+        same_order = [row["key"] for row in visible] == [row["key"] for row in sheet.rows]
+        if same_order and sheet.rows:
+            sheet.total = sum_accounts(visible) if visible else None
+            sheet._paint_body()
+            sheet._paint_foot()
+            self._fast_positions()
+            self._status(visible)
+        elif visible or sheet.rows:
+            self._draw_accounts()
+
+    def _build_mcr_page(self) -> None:
+        from mcr_page import McrPage
+
+        self._mcr_page = McrPage(self._content, self._palette())
+
+    def _build_nav_page(self) -> None:
+        from nav_page import NavPage
+
+        self._nav_page = NavPage(self._content, self._palette())
+
+    def _build_exposure_page(self) -> None:
+        from exposure_page import ExposurePage
+
+        self._exposure_page = ExposurePage(self._content, self._palette(), PROD_NAMES)
+
+    def _open_mcr(self) -> None:
+        if self._view_var.get() == "mcr":
+            return
+        self._view_var.set("mcr")
+        self._choose_view()
+
+    def _paint_mcr_button(self) -> None:
+        button = getattr(self, "_mcr_button", None)
+        if button is None or not hasattr(self, "_view_var"):
+            return
+        if self._view_var.get() != "var":
+            if button.winfo_ismapped():
+                button.pack_forget()
+            return
+        button.configure(bg=FIELD, fg=INK, activebackground=PICK, activeforeground=INK)
+        if not button.winfo_ismapped():
+            button.pack(side="right", padx=(0, 8))
 
     def _hide_views(self) -> None:
         self._desk_outer.pack_forget()
         self._option_page.pack_forget()
         self._var_page.pack_forget()
+        self._mcr_page.pack_forget()
+        self._nav_page.pack_forget()
+        self._exposure_page.pack_forget()
         for page in self._trade_pages.values():
             page.pack_forget()
 
     def _show_account_search(self, show: bool) -> None:
+        # Search belongs to the account grid. RC/RX stays up on every page,
+        # because that choice filters the book those pages draw.
+        self._entry.pack_forget()
+        self._search_label.pack_forget()
+        self._group_box.pack_forget()
         if show:
             self._entry.pack(side="left", padx=(4, 0), ipady=3)
             self._search_label.pack(side="left", padx=(8, 0))
+        self._group_box.pack(side="left", padx=(12, 0))
+
+    def _set_group(self, key: str) -> None:
+        if key not in ("all", "rc", "rx") or key == self.group_var.get():
             return
-        self._entry.pack_forget()
-        self._search_label.pack_forget()
+        self.group_var.set(key)
+        self._paint_group_filter()
+        if self.accounts:
+            self._on_var_model()
+        else:
+            self._draw_accounts()
+        self._publish_views()
+
+    def _paint_group_filter(self) -> None:
+        box = getattr(self, "_group_box", None)
+        if box is None:
+            return
+        current = self.group_var.get()
+        for button, key in self._group_buttons:
+            if key == current:
+                button.configure(bg=PICK, fg=INK)
+            else:
+                button.configure(bg=BAR, fg=MUTED)
+        check = getattr(self, "_all_check", None)
+        if check is not None:
+            check.configure(text={"rc": "全部RC", "rx": "全部RX"}.get(current, "全部账户"))
+
+    def _group(self) -> str:
+        return self.group_var.get() if hasattr(self, "group_var") else "all"
+
+    def _account_in_group(self, account: str) -> bool:
+        group = self._group()
+        if group == "all":
+            return True
+        return str(account or "").strip().lower().startswith(group)
+
+    def _publish_views(self) -> None:
+        """Send the selected book to every page. 全部 is the whole book."""
+        group = self._group()
+        positions = var_scope(self.positions, group)
+        accounts = [row for row in self.accounts if self._account_in_group(row.get("key") or "")]
+        ready = bool(self.accounts)
+        self._draw_options()
+        if hasattr(self, "_var_page"):
+            self._var_page.feed(positions, ready=ready, account_count=len(accounts), group=group)
+        if hasattr(self, "_mcr_page"):
+            self._mcr_page.set_group(group)
+            self._mcr_page.feed(positions, ready=ready)
+        if hasattr(self, "_nav_page"):
+            self._nav_page.set_group(group)
+            self._nav_page.feed(accounts, ready=ready)
+        if hasattr(self, "_exposure_page"):
+            self._exposure_page.feed(positions, ready=ready)
+        self._feed_quant_accounts([row["raw"] for row in accounts if isinstance(row.get("raw"), dict)])
+
+    def _rows_for_detail(self, rows: list[dict]) -> list[dict]:
+        if not self.all_var.get():
+            return [row for row in rows if row.get("account") == self.picked]
+        if self.group_var.get() == "all":
+            return list(rows)
+        return [row for row in rows if self._account_in_group(row.get("account"))]
+
+    def _account_empty(self, rows: list[dict]) -> str:
+        if rows or not self.accounts:
+            return "" if rows else "正在读取融航…"
+        return "没有符合条件的账户"
 
     def _choose_view(self) -> None:
         view = self._view_var.get()
         self._hide_views()
         self._show_account_search(view == "main")
+        self._paint_mcr_button()
         if view == "option":
             self._option_page.pack(fill="both", expand=True)
             self.update_idletasks()
@@ -2405,6 +2758,21 @@ class Desk(tk.Tk):
             self._var_page.pack(fill="both", expand=True)
             self.update_idletasks()
             self._var_page.notify_shown()
+            return
+        if view == "mcr":
+            self._mcr_page.pack(fill="both", expand=True)
+            self.update_idletasks()
+            self._mcr_page.notify_shown()
+            return
+        if view == "nav":
+            self._nav_page.pack(fill="both", expand=True)
+            self.update_idletasks()
+            self._nav_page.notify_shown()
+            return
+        if view == "exposure":
+            self._exposure_page.pack(fill="both", expand=True)
+            self.update_idletasks()
+            self._exposure_page.notify_shown()
             return
         page = self._trade_pages.get(view)
         if page is not None:
@@ -2601,9 +2969,10 @@ class Desk(tk.Tk):
         if not hasattr(self, "option_sheet") or self._option_menu_open:
             return
         self._kick_option_opens()
+        group = self._group()
         records = build_option_rows(
-            self.positions,
-            self.fills,
+            var_scope(self.positions, group),
+            var_scope(self.fills, group),
             self.mults,
             self.exchanges,
             self._option_opens,
@@ -2680,6 +3049,13 @@ class Desk(tk.Tk):
             page.apply_theme(self._palette())
         if hasattr(self, "_var_page"):
             self._var_page.apply_theme(self._palette())
+        if hasattr(self, "_mcr_page"):
+            self._mcr_page.apply_theme(self._palette())
+        if hasattr(self, "_nav_page"):
+            self._nav_page.apply_theme(self._palette())
+        if hasattr(self, "_exposure_page"):
+            self._exposure_page.apply_theme(self._palette())
+        self._paint_mcr_button()
         for pane in self._panes:
             pane.configure(bg=BG)
         for widget in self._bars:
@@ -2727,13 +3103,19 @@ class Desk(tk.Tk):
         waiting = "正在" in self.scan_label.cget("text")
         self.scan_label.configure(fg=MUTED if waiting else TEAL)
         self._paint_live_filter()
+        self._paint_group_filter()
         self._draw_options()
 
     def _place_sashes(self, outer, middle) -> None:
-        height = max(self.winfo_height(), 800)
-        outer.sash_place(0, 0, int(height * 0.42))
-        middle.update_idletasks()
-        middle.sash_place(0, int(max(self.winfo_width(), 1100) * 0.55), 0)
+        outer.update_idletasks()
+        height = outer.winfo_height()
+        width = middle.winfo_width()
+        if height < 120 or width < 200:
+            self.after(150, lambda: self._place_sashes(outer, middle))
+            return
+        # Account grid on top. Bottom row: positions left, orders right.
+        outer.sash_place(0, 0, int(height * 0.44))
+        middle.sash_place(0, int(width * 0.60), 0)
 
     def _show_page(self, sheet: Sheet, button: tk.Label) -> None:
         self._active_tab = button
@@ -2763,7 +3145,7 @@ class Desk(tk.Tk):
         where = str(self._client) if self._client else "未设置"
         messagebox.showinfo(
             "关于",
-            "子账户深度观测分析及量化交易系统\n布局对照融航风控端。\n账户和当前持仓读自本机正在运行的风控端。\n\n"
+            f"{desk_update.app_title()}\n布局对照融航风控端。\n账户和当前持仓读自本机正在运行的风控端。\n\n"
             f"登录账户：{self._operator}\n\n融航目录：\n" + where,
         )
 
@@ -2913,13 +3295,17 @@ class Desk(tk.Tk):
 
     def _visible_accounts(self) -> list[dict]:
         text = self.filter_var.get().strip().lower()
-        rows = [row for row in self.accounts if not text or text in row["key"].lower()]
+        rows = [
+            row for row in self.accounts
+            if self._account_in_group(row["key"]) and (not text or text in row["key"].lower())
+        ]
 
         def value(row: dict):
             if self.sort_key == "account":
                 return row["key"]
-            if self.sort_key in ("risk", "ratio", "net"):
-                return row[self.sort_key]
+            if self.sort_key in ("risk", "ratio", "net", "var", "var_share", "own_var", "own_var_share"):
+                value = row.get(self.sort_key)
+                return 0.0 if value is None else value
             return row["raw"].get(self.sort_key, 0)
 
         rows.sort(key=value, reverse=self.sort_dir < 0)
@@ -2938,17 +3324,16 @@ class Desk(tk.Tk):
         self.accounts_sheet.sort_key = self.sort_key
         self.accounts_sheet.sort_dir = self.sort_dir
         total = sum_accounts(rows) if rows else None
-        self.accounts_sheet.set_rows(rows, total, empty="" if rows else "正在读取融航…")
+        self.accounts_sheet.set_rows(rows, total, empty=self._account_empty(rows))
         self._draw_positions()
         self._status(rows)
 
     def _draw_positions(self) -> None:
         equity_of = {row["key"]: row["raw"]["equity"] for row in self.accounts}
-        if self.all_var.get():
-            rows = [position_row(row, equity_of.get(row["account"], 0.0)) for row in self.positions]
-        else:
-            picked = [row for row in self.positions if row["account"] == self.picked]
-            rows = [position_row(row, equity_of.get(row["account"], 0.0)) for row in picked]
+        rows = [
+            position_row(row, equity_of.get(row["account"], 0.0))
+            for row in self._rows_for_detail(self.positions)
+        ]
         self._caption()
         rows = self._order_positions(rows)
         self.pos_sheet.sort_key = self.pos_sort_key
@@ -2962,7 +3347,10 @@ class Desk(tk.Tk):
         self._draw_local()
 
     def _caption(self) -> None:
-        account = "全部账户" if self.all_var.get() else self.picked
+        if self.all_var.get():
+            account = {"rc": "全部RC账户", "rx": "全部RX账户"}.get(self.group_var.get(), "全部账户")
+        else:
+            account = self.picked
         prefix = "成交明细"
         for button, sheet in self._tab_buttons:
             if button is self._active_tab and sheet is self.detail_sheet:
@@ -2998,22 +3386,15 @@ class Desk(tk.Tk):
         # The risk client only keeps per-fill 持仓明细 for the account it last
         # queried. Other accounts still have a 当前持仓 row; show that rather
         # than an empty detail grid.
-        covered = {row["account"] for row in self.fills}
-        if self.all_var.get():
-            raws = list(self.fills)
-            raws.extend(
-                self._fill_from_position(row)
-                for row in self.positions
-                if row["account"] not in covered
-            )
-        else:
-            raws = [row for row in self.fills if row["account"] == self.picked]
-            if not raws:
-                raws = [
-                    self._fill_from_position(row)
-                    for row in self.positions
-                    if row["account"] == self.picked
-                ]
+        fills = self._rows_for_detail(self.fills)
+        positions = self._rows_for_detail(self.positions)
+        covered = {row["account"] for row in fills}
+        raws = list(fills)
+        raws.extend(
+            self._fill_from_position(row)
+            for row in positions
+            if row["account"] not in covered
+        )
         prices = self._last_prices()
         rows = [
             fill_row(
@@ -3138,6 +3519,16 @@ class Desk(tk.Tk):
         equity = sum(basis.values())
         trade = summed("trade_pnl")
         day = summed("day_pnl")
+        def var_total(value_key: str, share_key: str):
+            values = [row[value_key] for row in rows if row.get(value_key) is not None]
+            shares = [row[share_key] for row in rows if row.get(share_key) is not None]
+            if not values:
+                return cell(""), cell("")
+            total_var = math.fsum(values)
+            return cell(money(total_var), var_tone(total_var)), cell(pct(math.fsum(shares)))
+
+        var_cell, share_cell = var_total("var", "var_share")
+        own_cell, own_share_cell = var_total("own_var", "own_var_share")
         return {
             "key": None,
             "mark": "",
@@ -3153,6 +3544,10 @@ class Desk(tk.Tk):
                 "yesterday": cell(blank_qty(summed("yesterday"))),
                 "volume": cell(qty(volume)),
                 "margin": cell(money(margin)),
+                "var": var_cell,
+                "var_share": share_cell,
+                "own_var": own_cell,
+                "own_var_share": own_share_cell,
                 "frozen_vol": cell(qty(sum(row["raw"].get("frozen_vol") or 0 for row in rows))),
                 "day_avg": cell(""),
                 "trade_avg": cell(""),
@@ -3178,6 +3573,19 @@ class Desk(tk.Tk):
             },
         }
 
+    def _portfolio_var_ratio(self, rows: list[dict]) -> float | None:
+        """1-day portfolio VaR / 累计净资本, the same ratio the VaR page footer shows."""
+        page = getattr(self, "_var_page", None)
+        model = getattr(page, "model", None)
+        if model is None or not model.ready or model.net_capital <= 0:
+            return None
+        keys = {row["key"] for row in rows}
+        positions = [row for row in self.positions if row.get("account") in keys]
+        from var_page import live_book, portfolio_var
+
+        value = portfolio_var(live_book(positions), model)
+        return value / model.net_capital
+
     def _status(self, rows: list[dict]) -> None:
         if not rows:
             self.status_left.configure(text="")
@@ -3186,16 +3594,14 @@ class Desk(tk.Tk):
         margin = sum(row["raw"]["margin"] for row in rows)
         pos = sum(row["raw"]["pos"] for row in rows)
         close = sum(row["raw"]["close"] for row in rows)
-        risk = (margin / equity) if equity else 0.0
+        share = self._portfolio_var_ratio(rows)
+        var_text = "—" if share is None else pct(share)
         self.status_left.configure(
-            text=f"动态权益 {money(equity)}    保证金 {money(margin)}    持盈 {money(pos)}    平盈 {money(close)}    风险度 {pct(risk)}"
+            text=f"动态权益 {money(equity)}    保证金 {money(margin)}    持盈 {money(pos)}    平盈 {money(close)}    组合VaR {var_text}"
         )
 
     def _draw_trades(self) -> None:
-        if self.all_var.get():
-            raws = self.trades
-        else:
-            raws = [row for row in self.trades if row["account"] == self.picked]
+        raws = self._rows_for_detail(self.trades)
         rows = [trade_row(row, self.names.get(row["instrument"], "")) for row in raws]
         rows = self._order_trades(rows)
         self.trade_sheet.sort_key = self.trade_sort_key
@@ -3235,10 +3641,7 @@ class Desk(tk.Tk):
         }
 
     def _draw_orders(self) -> None:
-        if self.all_var.get():
-            raws = self.orders
-        else:
-            raws = [row for row in self.orders if row["account"] == self.picked]
+        raws = self._rows_for_detail(self.orders)
         rows = [order_row(row, self.names.get(row["instrument"], "")) for row in raws]
         rows = self._order_orders(rows)
         self.blot_sheet.sort_key = self.order_sort_key
@@ -3249,19 +3652,215 @@ class Desk(tk.Tk):
         self._draw_live_orders()
 
     def _paint_live_filter(self) -> None:
+        count = len(self.watch_accounts)
         for button, key in self._live_buttons:
+            text = f"关注 {count}" if key == "watch" and count else None
             if key == self.live_filter:
                 button.configure(bg=PICK, fg=INK)
             else:
                 button.configure(bg=BAR, fg=MUTED)
+            if text:
+                button.configure(text=text)
+            elif key == "watch":
+                button.configure(text="关注")
+        if self.live_filter == "watch":
+            if not self._watch_setup.winfo_ismapped():
+                self._watch_setup.pack(side="left")
+        elif self._watch_setup.winfo_ismapped():
+            self._watch_setup.pack_forget()
+        self._watch_setup.configure(bg=BAR, fg=TEAL)
 
     def _set_live_filter(self, key: str) -> None:
-        if key not in ("all", "filled") or key == self.live_filter:
+        if key not in ("all", "filled", "watch") or key == self.live_filter:
             return
         self.live_filter = key
         self._paint_live_filter()
         self._draw_live_orders()
         self.live_sheet.body.yview_moveto(0)
+
+    def _edit_watch(self) -> None:
+        existing = getattr(self, "_watch_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    return
+            except tk.TclError:
+                pass
+        known = [row["key"] for row in self.accounts if row.get("key")]
+        seen = set(known)
+        names = known + sorted(name for name in self.watch_accounts if name not in seen)
+        if not names:
+            messagebox.showinfo("关注账户", "还没有读到账户。等风控端账户出现后再设置。", parent=self)
+            return
+        dialog = tk.Toplevel(self)
+        self._watch_dialog = dialog
+        dialog.title("关注账户")
+        dialog.configure(bg=BG)
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        dialog.geometry("320x520")
+        tk.Label(
+            dialog,
+            text="勾选要在「关注」里显示报单的账户",
+            bg=BG,
+            fg=INK,
+            font=("Microsoft YaHei UI", 10),
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+        query = tk.StringVar()
+        search = tk.Frame(dialog, bg=BG)
+        search.pack(fill="x", padx=16, pady=(0, 8))
+        tk.Label(
+            search, text="搜索", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(0, 8))
+        entry = tk.Entry(
+            search,
+            textvariable=query,
+            bg=FIELD,
+            fg=INK,
+            insertbackground=TEAL,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=LINE,
+            highlightcolor=TEAL,
+            font=("Microsoft YaHei UI", 9),
+        )
+        entry.pack(side="left", fill="x", expand=True, ipady=3)
+        shell = tk.Frame(dialog, bg=LINE, padx=1, pady=1)
+        shell.pack(fill="both", expand=True, padx=16)
+        canvas = tk.Canvas(shell, bg=PANEL, highlightthickness=0, bd=0, width=276, height=340)
+        vsb = ttk.Scrollbar(shell, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=PANEL)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        checks: dict[str, tk.BooleanVar] = {}
+        boxes: list[tuple[str, tk.Checkbutton]] = []
+
+        def refresh_count() -> None:
+            picked = sum(var.get() for var in checks.values())
+            count.configure(text=f"已选 {picked}")
+
+        for name in names:
+            var = tk.BooleanVar(value=name in self.watch_accounts)
+            checks[name] = var
+            box = tk.Checkbutton(
+                inner,
+                text=name,
+                variable=var,
+                anchor="w",
+                bg=PANEL,
+                fg=INK,
+                selectcolor=FIELD,
+                activebackground=PANEL,
+                activeforeground=INK,
+                font=("Microsoft YaHei UI", 9),
+                command=refresh_count,
+            )
+            box.pack(fill="x", padx=8, pady=1)
+            boxes.append((name, box))
+
+        def fit(_event=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0))
+            canvas.itemconfigure(window, width=canvas.winfo_width())
+
+        inner.bind("<Configure>", fit)
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+
+        def apply_query(*_args) -> None:
+            text = query.get().strip().lower()
+            for _name, box in boxes:
+                box.pack_forget()
+            for name, box in boxes:
+                if not text or text in name.lower():
+                    box.pack(fill="x", padx=8, pady=1)
+            fit()
+
+        query.trace_add("write", apply_query)
+
+        def on_wheel(event) -> None:
+            try:
+                pointer = dialog.winfo_containing(dialog.winfo_pointerx(), dialog.winfo_pointery())
+            except tk.TclError:
+                return
+            widget = pointer
+            while widget is not None:
+                if widget is dialog:
+                    canvas.yview_scroll(int(-event.delta / 120), "units")
+                    return
+                widget = widget.master
+
+        def release_wheel(_event=None) -> None:
+            try:
+                dialog.unbind_all("<MouseWheel>")
+            except tk.TclError:
+                pass
+
+        dialog.bind_all("<MouseWheel>", on_wheel)
+        dialog.bind("<Destroy>", lambda event: release_wheel() if event.widget is dialog else None)
+
+        def close() -> None:
+            release_wheel()
+            if dialog.winfo_exists():
+                dialog.destroy()
+
+        foot = tk.Frame(dialog, bg=BG)
+        foot.pack(fill="x", padx=16, pady=(10, 4))
+        count = tk.Label(
+            foot,
+            text=f"已选 {sum(1 for name in names if name in self.watch_accounts)}",
+            bg=BG,
+            fg=MUTED,
+            font=("Microsoft YaHei UI", 9),
+        )
+        count.pack(side="left")
+
+        def select_shown(value: bool) -> None:
+            text = query.get().strip().lower()
+            for name, var in checks.items():
+                if not text or text in name.lower():
+                    var.set(value)
+            refresh_count()
+
+        def accept() -> None:
+            chosen = [name for name in names if checks[name].get()]
+            self.watch_accounts = set(chosen)
+            save_watch(chosen)
+            close()
+            if self.live_filter != "watch":
+                self._set_live_filter("watch")
+            else:
+                self._paint_live_filter()
+                self._draw_live_orders()
+
+        actions = tk.Frame(dialog, bg=BG)
+        actions.pack(pady=(4, 14))
+        for label, command in (
+            ("全选", lambda: select_shown(True)),
+            ("清空", lambda: select_shown(False)),
+            ("确定", accept),
+            ("取消", close),
+        ):
+            tk.Button(
+                actions,
+                text=label,
+                command=command,
+                bg=PANEL,
+                fg=INK,
+                activebackground=PICK,
+                activeforeground=INK,
+                relief="flat",
+                padx=12,
+                pady=3,
+            ).pack(side="left", padx=4)
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        dialog.bind("<Escape>", lambda _e: close())
+        dialog.grab_set()
+        dialog.update_idletasks()
+        dialog.geometry(f"320x520+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 80}")
+        entry.focus_set()
+        fit()
 
     def _sort_live_orders(self, key: str) -> None:
         if self.live_sort_key == key:
@@ -3273,9 +3872,12 @@ class Desk(tk.Tk):
         self.live_sheet.body.yview_moveto(0)
 
     def _draw_live_orders(self) -> None:
-        raws = self.orders
+        raws = [row for row in self.orders if self._account_in_group(row.get("account"))]
         if self.live_filter == "filled":
             raws = [row for row in raws if order_dealt(row)]
+        elif self.live_filter == "watch":
+            watched = self.watch_accounts
+            raws = [row for row in raws if row.get("account") in watched]
         rows = [live_order_row(row) for row in raws]
         rows = self._order_live(rows)
         self.live_sheet.sort_key = self.live_sort_key
@@ -3283,10 +3885,14 @@ class Desk(tk.Tk):
         total = self._live_total(rows) if rows else None
         if not self.accounts:
             empty = ""
+        elif self.live_filter == "watch" and not self.watch_accounts:
+            empty = "点击「设置」选择关注账户"
         elif not self.orders:
             empty = "风控端当前没有报单"
         elif self.live_filter == "filled":
             empty = "无成交"
+        elif self.live_filter == "watch":
+            empty = "关注账户无报单"
         else:
             empty = "无报单"
         self.live_sheet.set_rows(rows, total, empty=empty if not rows else "")
@@ -3381,10 +3987,7 @@ class Desk(tk.Tk):
         }
 
     def _draw_local(self) -> None:
-        if self.all_var.get():
-            raws = self.local_orders
-        else:
-            raws = [row for row in self.local_orders if row["account"] == self.picked]
+        raws = self._rows_for_detail(self.local_orders)
         rows = [local_row(row, self.names.get(row["instrument"], "")) for row in raws]
         rows = self._order_local(rows)
         self.local_sheet.sort_key = self.local_sort_key
@@ -3465,6 +4068,7 @@ class Desk(tk.Tk):
         if local_orders is not None:
             self.local_orders = local_orders
         self._stamp_expiry(positions)
+        self._stamp_var(accounts, positions)
         same = self._same_book(accounts, positions)
         if same:
             self._merge_book(accounts, positions)
@@ -3486,9 +4090,12 @@ class Desk(tk.Tk):
         stamp = time.strftime("%H:%M:%S")
         took = f"{elapsed:.2f}s" if elapsed < 1 else f"{elapsed:.1f}s"
         self.scan_label.configure(text=f"{stamp}    {took}    {len(accounts)} 户", fg=TEAL)
-        self._draw_options()
-        if hasattr(self, "_var_page"):
-            self._var_page.feed(self.positions, ready=bool(self.accounts))
+        self._publish_views()
+
+    def _feed_quant_accounts(self, accounts: list[dict]) -> None:
+        names = [str(row.get("account") or "") for row in var_scope(accounts, self._group())]
+        for page in (getattr(self, "_quant_pages", None) or {}).values():
+            page.set_accounts(names)
 
     def _same_book(self, accounts: list[dict], positions: list[dict]) -> bool:
         if len(self.accounts) != len(accounts) or len(self.positions) != len(positions):
@@ -3510,9 +4117,19 @@ class Desk(tk.Tk):
             row["risk"] = fresh["risk"]
             row["ratio"] = fresh["ratio"]
             row["net"] = fresh["net"]
+            row["var"] = fresh["var"]
+            row["var_share"] = fresh["var_share"]
+            row["own_var"] = fresh["own_var"]
+            row["own_var_share"] = fresh["own_var_share"]
         by_pos = {(row["account"], row["instrument"], row["side"]): row for row in self.positions}
         for raw in positions:
-            by_pos[(raw["account"], raw["instrument"], raw["side"])].update(raw)
+            stored = by_pos[(raw["account"], raw["instrument"], raw["side"])]
+            stored.update(raw)
+            if "var" not in raw:
+                stored.pop("var", None)
+                stored.pop("var_share", None)
+                stored.pop("own_var", None)
+                stored.pop("own_var_share", None)
 
     def _redraw_fast(self) -> None:
         visible = self._visible_accounts()
@@ -3524,16 +4141,13 @@ class Desk(tk.Tk):
             sheet._paint_foot()
         else:
             sheet.selected = self.picked
-            sheet.set_rows(visible, sum_accounts(visible) if visible else None, empty="" if visible else "正在读取融航…")
+            sheet.set_rows(visible, sum_accounts(visible) if visible else None, empty=self._account_empty(visible))
         self._status(visible)
         self._fast_positions()
 
     def _fast_positions(self) -> None:
         equity_of = {row["key"]: row["raw"]["equity"] for row in self.accounts}
-        if self.all_var.get():
-            raws = self.positions
-        else:
-            raws = [row for row in self.positions if row["account"] == self.picked]
+        raws = self._rows_for_detail(self.positions)
         self._caption()
         rows = [position_row(row, equity_of.get(row["account"], 0.0)) for row in raws]
         rows = self._order_positions(rows)
@@ -3687,6 +4301,12 @@ class Desk(tk.Tk):
         page = getattr(self, "_var_page", None)
         if page is not None:
             page.shutdown()
+        page = getattr(self, "_mcr_page", None)
+        if page is not None:
+            page.shutdown()
+        page = getattr(self, "_nav_page", None)
+        if page is not None:
+            page.shutdown()
         proc = self._proc
         if proc is not None and proc.poll() is None:
             proc.kill()
@@ -3720,10 +4340,12 @@ def _emit(
         payload["orders"] = [plain(row) for row in orders]
     if local_orders is not None:
         payload["local_orders"] = [plain(row) for row in local_orders]
+    # The frozen scanner's text stdout uses the system code page. Chinese such
+    # as 买 then arrives as replacement diamonds. Write UTF-8 bytes instead.
+    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     try:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False))
-        sys.stdout.write("\n")
-        sys.stdout.flush()
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
     except BrokenPipeError:
         raise SystemExit(0)
 

@@ -5,6 +5,10 @@ ronghang.json
 var_model.json
 desk_login.json
 desk_update.json
+quant_emergency.json
+mcr_bars.json
+mcr_history.json
+nav_history.json
 build/
 dist/
 assets/logo.ico

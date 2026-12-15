@@ -16,7 +16,7 @@ The client path is the one saved under 设置 → 融航路径. The reader is `l
 | 主界面, 成交明细 | Fills the risk client already has |
 | 主界面, 所有报单 and 全部报单 / 已成交 | Orders the risk client already has |
 | 主界面, 本地报单 | Local orders from the same client |
-| 观测 → 期权 | Option rows from the same client. 成交日期 is the open date on the position-detail row in that memory. The client only keeps that detail for the account it last refreshed, so the other rows take 实际成交日期 from `mom_options_position_details` on the system Postgres at 8.154.33.143, through the local tunnel. A contract the statement does not list was opened after that statement, and the date is the current trading day. |
+| 观测 → 期权 | Option rows from the same client. 成交日期 is the open date on the position-detail row in that memory. The client only keeps that detail for the account it last refreshed, so the other rows take 实际成交日期 from `https://8.154.33.143/ma/api/mom-analysis/option-positions`, the same statement the risk report shows. Any computer that can open the site can read it. The local database is only the fallback when that request fails. A contract the statement does not list was opened after that statement, and the date is the current trading day. |
 
 Do not replace these with a query to `47.102.251.152`. Do not invent a second copy of the book from the server’s order service.
 
@@ -62,4 +62,4 @@ The last point is the current trading day, and it moves with this PC's Ronghang 
 
 ## What is not either of those sources
 
-设置 → 更新 checks the desk installer at `https://8.154.33.143`. That host is not the trading server and it does not hold strategy state. Its Postgres does hold the settlement 期权持仓明细, and the option screen reads 实际成交日期 from there when Ronghang memory has no open date for the row.
+设置 → 更新 checks the desk installer at `https://8.154.33.143`. That host is not the trading server and it does not hold strategy state. The option screen reads 实际成交日期 from that host's option-positions API when Ronghang memory has no open date for the row. A local database tunnel is only the fallback when the site request fails.

@@ -33,7 +33,26 @@ PAGE_READWRITE = 0x04
 PAGE_GUARD = 0x100
 ACCT = re.compile(rb"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,11})\x00")
 ACCT_ID = re.compile(rb"^[A-Za-z][A-Za-z0-9]{1,11}$")
-INST = re.compile(rb"^[A-Za-z]{1,3}\d{3,4}(?:[CP]\d{1,6}|-[CP]-\d{1,6})?$")
+_LEG = rb"[A-Za-z]{1,3}\d{3,4}(?:[CP]\d{1,6}|-[CP]-\d{1,6})?"
+INST = re.compile(rb"^" + _LEG + rb"$")
+# A spread such as ``SP m2705&m2709``. The position grid shows the two legs.
+COMBO = re.compile(rb"^(?:(?:SP[CSD]?|IPS|STD|STG|PRT) )?" + _LEG + rb"&" + _LEG + rb"$")
+
+
+def instrument_id(raw: bytes) -> bool:
+    """An outright contract, or a spread order id. Position rows stay outrights."""
+    return bool(INST.fullmatch(raw) or COMBO.fullmatch(raw))
+
+
+def _price_ok(price: float, instrument: bytes) -> bool:
+    """Outrights are positive. A spread trades at the leg difference, which can be negative."""
+    if price != price or not -1e7 < price < 1e7:
+        return False
+    if COMBO.fullmatch(instrument):
+        return True
+    return 0.01 <= price < 1e7
+
+
 SIDE = {"0": "买", "1": "卖"}
 HEDGE = {"1": "投机", "2": "套利", "3": "套保"}
 # 当前持仓 is a std::map keyed by "合约+账号+方向". Its row object points at
@@ -1118,9 +1137,13 @@ _POS_CB = re.compile(
 )
 _LOG_BOOK: dict[tuple, tuple] = {}
 _LOG_CLOSED: set[tuple] = set()
+_LOG_HEDGES: dict[tuple, set] = {}
 _LOG_STAMP: tuple | None = None
 _LOG_PATHS: list[Path] = []
 _LOG_SCAN = 0.0
+_LOG_NEXT: dict[str, int] = {}
+_LOG_FILES: tuple[str, ...] = ()
+_LOG_CHECK = 0.0
 
 
 def _monitor_logs() -> list[Path]:
@@ -1149,7 +1172,121 @@ def _monitor_logs() -> list[Path]:
     return logs
 
 
-def _logged_opens() -> dict[tuple, tuple]:
+def _apply_pos_chunk(data: bytes, book: dict, closed: set, hedges: dict) -> None:
+    """Fold callback lines into the open-price book. Later lines win."""
+    for match in _POS_CB.finditer(data):
+        account = match.group("account").decode("ascii", "ignore")
+        inst = match.group("instrument").decode("ascii", "ignore")
+        side = SIDE.get(chr(match.group("direction")[0]), "")
+        hedge = HEDGE.get(chr(match.group("hedge")[0]), "")
+        volume = int(match.group("volume"))
+        day = float(match.group("day"))
+        trade = float(match.group("trade"))
+        if not account or not inst or not side or not hedge:
+            continue
+        key = (account, inst, side, hedge)
+        # A close prints volume 0 and zero prices. That line has to drop
+        # the contract. Skipping it left the old size in the book, and the
+        # leftover struct still became a 当前持仓 row after VirPosDlg
+        # removed the map record. rx084 pp2705 closed at 10:35 this way.
+        if volume <= 0:
+            book.pop(key, None)
+            closed.add(key)
+            used = hedges.get((account, inst, side))
+            if used is not None:
+                used.discard(hedge)
+            continue
+        if not (0 < day < 1e7 and 0 < trade < 1e7):
+            continue
+        today = int(match.group("today"))
+        frozen = int(match.group("frozen"))
+        book[key] = (day, trade, volume, today, frozen)
+        closed.discard(key)
+        hedges.setdefault((account, inst, side), set()).add(hedge)
+
+
+def _alias_opens(book: dict, hedges: dict) -> None:
+    """One hedge on a contract is also stored without the hedge byte."""
+    for key in [key for key in book if not key[3]]:
+        book.pop(key, None)
+    for (account, inst, side), used in hedges.items():
+        if len(used) == 1:
+            row = book.get((account, inst, side, next(iter(used))))
+            if row is not None:
+                book[(account, inst, side, "")] = row
+
+
+def _consume_log(path: Path, start: int) -> tuple[bytes, int]:
+    """Complete lines appended after `start`. A partial last line stays put."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(start)
+            data = handle.read()
+    except OSError:
+        return b"", start
+    if not data:
+        return b"", start
+    if data[-1:] != b"\n":
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            return b"", start
+        data = data[: cut + 1]
+    return data, start + len(data)
+
+
+def _refresh_logged_opens() -> None:
+    """Bring the open-price book up to the logs.
+
+    The first pass reads every RHMonitor file, oldest first, the same way a
+    full scan does. After that only appended lines are applied, so a tick
+    does not reread the history. A new file or a shortened file is read
+    again from the start, because those are no longer a pure append.
+    """
+    global _LOG_BOOK, _LOG_CLOSED, _LOG_HEDGES, _LOG_STAMP, _LOG_NEXT, _LOG_FILES
+    paths = _monitor_logs()
+    if not paths:
+        return
+    names = tuple(str(path) for path in paths)
+    try:
+        sizes = [path.stat().st_size for path in paths]
+    except OSError:
+        return
+    shrunk = any(sizes[index] < _LOG_NEXT.get(names[index], 0) for index in range(len(paths)))
+    if names != _LOG_FILES or shrunk or _LOG_STAMP is None:
+        book: dict[tuple, tuple] = {}
+        closed: set[tuple] = set()
+        hedges: dict[tuple, set] = {}
+        nxt: dict[str, int] = {}
+        for path, name in zip(paths, names):
+            data, offset = _consume_log(path, 0)
+            _apply_pos_chunk(data, book, closed, hedges)
+            nxt[name] = offset
+        if not book and not closed:
+            return
+        _alias_opens(book, hedges)
+        _LOG_BOOK = book
+        _LOG_CLOSED = closed
+        _LOG_HEDGES = hedges
+        _LOG_NEXT = nxt
+        _LOG_FILES = names
+        _LOG_STAMP = names
+        return
+    changed = False
+    for path, name, size in zip(paths, names, sizes):
+        done = _LOG_NEXT.get(name, 0)
+        if size <= done:
+            continue
+        data, offset = _consume_log(path, done)
+        if not data:
+            continue
+        _apply_pos_chunk(data, _LOG_BOOK, _LOG_CLOSED, _LOG_HEDGES)
+        _LOG_NEXT[name] = offset
+        changed = True
+    if changed:
+        _alias_opens(_LOG_BOOK, _LOG_HEDGES)
+
+
+def _logged_opens(force: bool = False) -> dict[tuple, tuple]:
     """Latest callback open prices, keyed by account, contract, side, hedge.
 
     The line is `[account][broker][instrument], direction, hedge, volume,
@@ -1158,65 +1295,16 @@ def _logged_opens() -> dict[tuple, tuple]:
     struct left in memory often keeps the first price and replaces the second
     with it, so 逐笔浮盈 collapses toward 逐日浮盈 and the footer runs high.
     Later files override earlier ones.
+
+    One refresh serves every position on the tick. The bytes applied are the
+    same lines a full reread would see.
     """
-    global _LOG_BOOK, _LOG_CLOSED, _LOG_STAMP
-    paths = _monitor_logs()
-    if not paths:
-        return _LOG_BOOK
-    try:
-        stamp = tuple((str(path), path.stat().st_mtime_ns) for path in paths)
-    except OSError:
-        return _LOG_BOOK
-    if stamp == _LOG_STAMP:
-        return _LOG_BOOK
-    book: dict[tuple, tuple] = {}
-    closed: set[tuple] = set()
-    hedges: dict[tuple, set] = {}
-    for path in paths:
-        try:
-            data = path.read_bytes()
-        except OSError:
-            continue
-        for match in _POS_CB.finditer(data):
-            account = match.group("account").decode("ascii", "ignore")
-            inst = match.group("instrument").decode("ascii", "ignore")
-            side = SIDE.get(chr(match.group("direction")[0]), "")
-            hedge = HEDGE.get(chr(match.group("hedge")[0]), "")
-            volume = int(match.group("volume"))
-            day = float(match.group("day"))
-            trade = float(match.group("trade"))
-            if not account or not inst or not side or not hedge:
-                continue
-            key = (account, inst, side, hedge)
-            # A close prints volume 0 and zero prices. That line has to drop
-            # the contract. Skipping it left the old size in the book, and the
-            # leftover struct still became a 当前持仓 row after VirPosDlg
-            # removed the map record. rx084 pp2705 closed at 10:35 this way.
-            if volume <= 0:
-                book.pop(key, None)
-                closed.add(key)
-                used = hedges.get((account, inst, side))
-                if used is not None:
-                    used.discard(hedge)
-                continue
-            if not (0 < day < 1e7 and 0 < trade < 1e7):
-                continue
-            today = int(match.group("today"))
-            frozen = int(match.group("frozen"))
-            book[key] = (day, trade, volume, today, frozen)
-            closed.discard(key)
-            hedges.setdefault((account, inst, side), set()).add(hedge)
-    if not book:
-        return _LOG_BOOK
-    for (account, inst, side), used in hedges.items():
-        if len(used) == 1:
-            row = book.get((account, inst, side, next(iter(used))))
-            if row is not None:
-                book[(account, inst, side, "")] = row
-    _LOG_BOOK = book
-    _LOG_CLOSED = closed
-    _LOG_STAMP = stamp
-    return book
+    global _LOG_CHECK
+    now = time.perf_counter()
+    if force or _LOG_STAMP is None or now - _LOG_CHECK >= 0.05:
+        _LOG_CHECK = now
+        _refresh_logged_opens()
+    return _LOG_BOOK
 
 
 def _position_closed(pos: dict) -> bool:
@@ -1445,7 +1533,7 @@ def parse_trade(data: bytes, tm: int) -> dict | None:
     direction = data[tm - 99]
     if offset not in _TRADE_OFFSET or chr(hedge) not in HEDGE or direction not in (ord("0"), ord("1")):
         return None
-    if not (0 < volume <= 100000 and price == price and 0.01 <= price < 1e7):
+    if not (0 < volume <= 100000 and price == price and -1e7 < price < 1e7):
         return None
     trade_id = cstr(data[tm - 120 : tm - 99]).decode("ascii", "ignore").strip()
     order_id = cstr(data[tm - 98 : tm - 77]).decode("ascii", "ignore").strip()
@@ -1453,7 +1541,7 @@ def parse_trade(data: bytes, tm: int) -> dict | None:
     account = cstr(data[tm - 202 : tm - 189])
     if not (trade_id.isdigit() and order_id.isdigit()):
         return None
-    if not (INST.fullmatch(instrument) and ACCT_ID.fullmatch(account)):
+    if not (instrument_id(instrument) and ACCT_ID.fullmatch(account) and _price_ok(price, instrument)):
         return None
     return {
         "account": account.decode(),
@@ -1514,7 +1602,7 @@ def parse_order(data: bytes, tm: int) -> dict | None:
     if status not in _ORDER_STATUS and not (local and status in _LOCAL_STATUS):
         return None
     price = struct.unpack_from("<d", data, tm - 241)[0]
-    if not (price == price and 0.01 <= price < 1e7):
+    if not (price == price and -1e7 < price < 1e7):
         return None
     direction, offset, hedge = data[tm - 252], data[tm - 251], data[tm - 246]
     if direction not in (ord("0"), ord("1")) or offset not in _TRADE_OFFSET or chr(hedge) not in HEDGE:
@@ -1527,7 +1615,7 @@ def parse_order(data: bytes, tm: int) -> dict | None:
     exchange = cstr(data[tm - 152 : tm - 143])
     if exchange not in FILL_EXCHANGE:
         return None
-    if not (INST.fullmatch(instrument) and ACCT_ID.fullmatch(account)):
+    if not (instrument_id(instrument) and ACCT_ID.fullmatch(account) and _price_ok(price, instrument)):
         return None
     opened = data[tm - 9 : tm - 1]
     if not (opened.isdigit() and opened.startswith(b"20")):
@@ -1600,6 +1688,71 @@ def deal_book(handle, pump=None, live_accounts: list | None = None) -> tuple[lis
     return pack_deals(trades, orders, local_orders)
 
 
+def _leg_names(instrument: str) -> list[str]:
+    """Near and far legs of a spread. Empty for an outright."""
+    text = str(instrument or "").strip()
+    if "&" not in text:
+        return []
+    legs = []
+    for index, part in enumerate(text.split("&")):
+        part = part.strip()
+        if index == 0 and " " in part:
+            part = part.split()[-1]
+        if part:
+            legs.append(part)
+    return legs
+
+
+def _vwap(rows: list[dict]) -> float | None:
+    cash = 0.0
+    volume = 0
+    for row in rows:
+        lots = int(row.get("volume") or 0)
+        price = row.get("price")
+        if lots <= 0 or isinstance(price, bool) or not isinstance(price, (int, float)) or price != price:
+            continue
+        cash += float(price) * lots
+        volume += lots
+    if not volume:
+        return None
+    return cash / volume
+
+
+def _deal_prices(orders: dict, fills: dict) -> None:
+    """成交均价 for the 关注 column. The order limit in 价格 is left alone.
+
+    A spread's fills are the two legs. Their average is not the spread:
+    2842 and 2960 is -118, not 2901. An outright uses its own fills.
+    """
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for fill in fills.values():
+        account = str(fill.get("account") or "")
+        order_id = str(fill.get("order_id") or "")
+        if not account or not order_id or order_id in ("-1", "0"):
+            continue
+        grouped.setdefault((account, order_id), []).append(fill)
+    for order in orders.values():
+        if int(order.get("traded") or 0) <= 0 or str(order.get("order_id") or "") == "-1":
+            order["deal_price"] = None
+            continue
+        bucket = grouped.get((str(order.get("account") or ""), str(order.get("order_id") or "")), [])
+        instrument = str(order.get("instrument") or "")
+        legs = _leg_names(instrument)
+        price = None
+        if len(legs) == 2:
+            near = _vwap([row for row in bucket if str(row.get("instrument") or "") == legs[0]])
+            far = _vwap([row for row in bucket if str(row.get("instrument") or "") == legs[1]])
+            if near is not None and far is not None:
+                price = near - far
+            else:
+                # A fill already stored as the spread, not as the two legs.
+                price = _vwap([row for row in bucket if str(row.get("instrument") or "") == instrument])
+        else:
+            same = [row for row in bucket if str(row.get("instrument") or "") == instrument]
+            price = _vwap(same or bucket)
+        order["deal_price"] = price
+
+
 def _order_averages(orders: dict, trades: dict) -> None:
     """成交均价 is the volume-weighted price of the trades under that 报单编号."""
     dealt: dict[tuple, tuple[float, int]] = {}
@@ -1623,9 +1776,9 @@ def _order_averages(orders: dict, trades: dict) -> None:
 # written to Rohonlog. One query replaces that account's rows.
 _QRY_REQ = re.compile(r"\[(0x[0-9A-Fa-f]+)\]<Req> ReqQryOrder \[([A-Za-z0-9]+)\]")
 _QRY_ROW = re.compile(
-    r"\[(0x[0-9A-Fa-f]+)\]<Rsp> QryOrder \[([A-Za-z0-9]+)\]\[([A-Za-z0-9]+)\]"
+    r"\[(0x[0-9A-Fa-f]+)\]<Rsp> QryOrder \[([A-Za-z0-9]+)\]\[([^\[\]]+)\]"
     r"\[orderSysID:(-?\d+)\]\[Status:\s*([0-9a-d])\]\[offset:\s*(\d)\]\[direc:\s*([01])\]"
-    r"\[price:\s*([0-9.]+)\]\[total:\s*(\d+)\]\[origa:\s*(\d+)\]\[traded:\s*(\d+)\]"
+    r"\[price:\s*(-?[0-9.]+)\]\[total:\s*(\d+)\]\[origa:\s*(\d+)\]\[traded:\s*(\d+)\]"
     r"\[([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]\[([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]\[hf:([123])\]"
 )
 _QRY_DONE = re.compile(r"\[(0x[0-9A-Fa-f]+)\]<Rsp> QryOrder finished")
@@ -1633,8 +1786,8 @@ _QRY_ERR = re.compile(r"\[(0x[0-9A-Fa-f]+)\]<Error> OnRspQryOrder")
 # Live pushes. Ronghang writes every OnRtnOrder into RHMonitor, including
 # accounts it never opened in 所有报单. The last line for an order is its state.
 _RTN_ORDER = re.compile(
-    r"RtnOrder- \[[^\]]*\]\[([A-Za-z0-9]+)\]\[([A-Za-z0-9]+)\]\[([^\]]*)\]\[[^\]]*\] "
-    r"'[^']*''([01])'\[(\d)\]\[(\d)\] ([0-9.]+)\s+(\d+) "
+    r"RtnOrder- \[[^\]]*\]\[([A-Za-z0-9]+)\]\[([^\[\]]+)\]\[([^\]]*)\]\[[^\]]*\] "
+    r"'[^']*''([01])'\[(\d)\]\[(\d)\] (-?[0-9.]+)\s+(\d+) "
     r".*?\[(-?\d+)\]'([0-9a-d])''([0-9a-d])'\s+'[0-9]'\s+(\d+)\s+(\d+)\s+"
     r"\[(\d{8})\]\[([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]\s+\[[^\]]*\]\[[^\]]*\]\[([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]"
 )
@@ -1642,8 +1795,8 @@ _RTN_ORDER = re.compile(
 # every fill of it is in this response. Grouped later by 报单编号.
 _TRD_REQ = re.compile(r"\[(0x[0-9A-Fa-f]+)\] ReqQryTrade \[([A-Za-z0-9]+)\]")
 _TRD_ROW = re.compile(
-    r"\[(0x[0-9A-Fa-f]+)\] OnRspQryTrade \[([ 0-9]+)\]\[([A-Za-z0-9]+)\]\[([A-Za-z0-9]+)\]"
-    r"\['([01])'\]\[(\d+)\]\[Pri:([0-9.]+)\]\[Of:(\d)\]\[hed:(\d)\]\[sys:(-?\d+)\]"
+    r"\[(0x[0-9A-Fa-f]+)\] OnRspQryTrade \[([ 0-9]+)\]\[([A-Za-z0-9]+)\]\[([^\[\]]+)\]"
+    r"\['([01])'\]\[(\d+)\]\[Pri:(-?[0-9.]+)\]\[Of:(\d)\]\[hed:(\d)\]\[sys:(-?\d+)\]"
     r"\[time:([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\]"
 )
 _TRD_END = re.compile(r"\[(0x[0-9A-Fa-f]+)\].*OnRspQryTrade \[(-?\d+)\]")
@@ -1704,8 +1857,9 @@ def _order_record(
     updated: str,
     order_ref: str = "",
     avg_price: float | None = None,
+    from_fills: bool = False,
 ) -> dict:
-    return {
+    row = {
         "account": account,
         "instrument": instrument,
         "side": side,
@@ -1727,6 +1881,10 @@ def _order_record(
         "order_ref": order_ref,
         "avg_price": avg_price,
     }
+    # A row built only from 成交 has fill clocks in `when`. It has no insert time.
+    if from_fills:
+        row["from_fills"] = True
+    return row
 
 
 def _order_key(row: dict) -> tuple:
@@ -1797,6 +1955,9 @@ class _OrderLog:
         row = _QRY_ROW.search(line)
         if row is not None:
             ident, account = row.group(1), row.group(2)
+            instrument = row.group(3)
+            if not instrument_id(instrument.encode()):
+                return
             self.batch_account[ident] = account
             self.batches.setdefault(ident, []).append(_order_from_log(row))
             return
@@ -1830,7 +1991,10 @@ class _OrderLog:
             ident = row.group(1)
             account, instrument = row.group(3), row.group(4)
             self.trade_account[ident] = account
-            if not (ACCT_ID.fullmatch(account.encode()) and INST.fullmatch(instrument.encode())):
+            if not (ACCT_ID.fullmatch(account.encode()) and instrument_id(instrument.encode())):
+                return
+            price = float(row.group(7))
+            if not _price_ok(price, instrument.encode()):
                 return
             offset = _TRADE_OFFSET.get(ord(row.group(8)), row.group(8))
             self.trade_batches.setdefault(ident, []).append({
@@ -1838,7 +2002,7 @@ class _OrderLog:
                 "instrument": instrument,
                 "side": SIDE.get(row.group(5), "?"),
                 "offset": offset,
-                "price": float(row.group(7)),
+                "price": price,
                 "volume": int(row.group(6)),
                 "hedge": HEDGE.get(row.group(9), ""),
                 "trade_id": row.group(2).strip(),
@@ -1862,7 +2026,9 @@ class _OrderLog:
             account, instrument, order_ref, direc, offset, hedge, price, original,
             order_id, _source, status, traded, remain, _day, when, updated,
         ) = match.groups()
-        if not (ACCT_ID.fullmatch(account.encode()) and INST.fullmatch(instrument.encode())):
+        if not (ACCT_ID.fullmatch(account.encode()) and instrument_id(instrument.encode())):
+            return
+        if not _price_ok(float(price), instrument.encode()):
             return
         if order_id != "-1" and not order_id.isdigit():
             return
@@ -1982,9 +2148,43 @@ def _orders_from_fills(fills: dict) -> list[dict]:
         built.append(_order_record(
             account, head["instrument"], head["side"], head["offset"], price,
             head.get("hedge") or "", volume, order_id, "全部成交", 0, volume,
-            when, updated, avg_price=price,
+            when, updated, avg_price=price, from_fills=True,
         ))
     return built
+
+
+def _latest_clock(times: list[str]) -> str:
+    """Latest HH:MM:SS. A clock before 06:00 still belongs to the night session."""
+    best = ""
+    best_key = None
+    for text in times:
+        try:
+            hour, minute, second = (int(part) for part in str(text).split(":"))
+        except ValueError:
+            continue
+        if not (0 <= hour < 24 and 0 <= minute < 60 and 0 <= second < 60):
+            continue
+        clock = hour * 3600 + minute * 60 + second
+        key = clock + 86400 if clock < 6 * 3600 else clock
+        if best_key is None or key > best_key:
+            best_key = key
+            best = str(text)
+    return best
+
+
+def _stamp_dealt(orders: dict, fills: dict) -> None:
+    """成交时间 is the last fill under that 报单编号. Blank when nothing has traded."""
+    clocks: dict[tuple[str, str], list[str]] = {}
+    for fill in fills.values():
+        order_id = str(fill.get("order_id") or "")
+        when = str(fill.get("when") or "")
+        account = str(fill.get("account") or "")
+        if not account or not order_id or order_id in ("-1", "0") or not when:
+            continue
+        clocks.setdefault((account, order_id), []).append(when)
+    for order in orders.values():
+        times = clocks.get((str(order.get("account") or ""), str(order.get("order_id") or "")))
+        order["dealt"] = _latest_clock(times or [])
 
 
 def _blend_logged_orders(orders: dict, trades: dict | None = None) -> None:
@@ -2022,6 +2222,8 @@ def _blend_logged_orders(orders: dict, trades: dict | None = None) -> None:
         if index.get(ident):
             continue
         _put_order(orders, index, row)
+    _stamp_dealt(orders, fills)
+    _deal_prices(orders, fills)
 
 
 def pack_deals(trades: dict, orders: dict, local_orders: dict) -> tuple[list[dict], list[dict], list[dict]]:
@@ -2417,8 +2619,12 @@ def _read_stored_pnl(handle, pos: dict):
     return day, trade, value
 
 
-def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
-    """Reread the located account and position records. False means the addresses moved."""
+def retick_accounts(handle, accounts: list[dict]) -> bool:
+    """Reread 操作账户 money, including 持盈. False means the addresses moved.
+
+    This is the block Ronghang adds into the 合计 row. It does not depend on
+    the position walk or the monitor logs.
+    """
     bad = 0
     for row in accounts:
         addr = row.get("_addr") or 0
@@ -2431,8 +2637,12 @@ def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
         parsed["_addr"] = addr
         row.clear()
         row.update(parsed)
-    if accounts and bad > max(3, len(accounts) // 8):
-        return False
+    return not accounts or bad <= max(3, len(accounts) // 8)
+
+
+def retick_positions(handle, positions: list[dict]) -> bool:
+    """Reread located position cells and quotes. False means the addresses moved."""
+    _logged_opens(force=True)
     bad_pos = 0
     watched = 0
     for pos in positions:
@@ -2487,6 +2697,13 @@ def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
     if watched and bad_pos > max(8, watched // 5):
         return False
     return True
+
+
+def retick(handle, accounts: list[dict], positions: list[dict]) -> bool:
+    """Reread the located account and position records. False means the addresses moved."""
+    if not retick_accounts(handle, accounts):
+        return False
+    return retick_positions(handle, positions)
 
 
 def remember_prices(positions: list[dict]) -> dict:

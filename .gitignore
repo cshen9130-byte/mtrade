@@ -9,6 +9,7 @@ quant_emergency.json
 mcr_bars.json
 mcr_history.json
 nav_history.json
+nav_intraday.json
 build/
 dist/
 assets/logo.ico

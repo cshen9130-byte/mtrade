@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import tkinter as tk
+import tkinter.ttk as ttk
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -182,6 +183,7 @@ class QuantPage(tk.Frame):
         self._multiple_dirty = False
         self._ticks_dirty = False
         self._delay_dirty = False
+        self._sp_delay_dirty = False
         self._signal_scale_dirty = False
         self._suspend = False
         self._draft = {}
@@ -588,6 +590,63 @@ class QuantPage(tk.Frame):
         )
         self.delay_hint.pack(fill="x", pady=(8, 0))
         self._panels.append(self.delay_hint)
+        sp_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
+        sp_row.pack(fill="x", pady=(8, 0))
+        self._panels.append(sp_row)
+        sp_label = tk.Label(sp_row, text="跟SP单", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
+        sp_label.pack(side="left")
+        self._inks.append(sp_label)
+        self.b_sp_on = self._button(sp_row, "开", self._toggle_sp)
+        self.sp_hint = tk.Label(
+            self.mirror_form,
+            text="套利单一并跟",
+            bg=colors["PANEL"],
+            fg=colors["TEAL"],
+            font=UI,
+            anchor="w",
+        )
+        self.sp_hint.pack(fill="x", pady=(8, 0))
+        self._panels.append(self.sp_hint)
+        sp_delay_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
+        sp_delay_row.pack(fill="x", pady=(8, 0))
+        self._panels.append(sp_delay_row)
+        sp_delay_label = tk.Label(sp_delay_row, text="SP延迟", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
+        sp_delay_label.pack(side="left")
+        self._inks.append(sp_delay_label)
+        self.b_sp_delay_on = self._button(sp_delay_row, "关", self._toggle_sp_delay)
+        self.sp_delay_var = tk.StringVar(value="1")
+        self.sp_delay_var.trace_add("write", self._mark_sp_delay)
+        self.sp_delay_box = tk.Spinbox(
+            sp_delay_row,
+            from_=0,
+            to=30,
+            textvariable=self.sp_delay_var,
+            width=6,
+            font=UI,
+            bg=colors["FIELD"],
+            fg=colors["INK"],
+            buttonbackground=colors["BAR"],
+            relief="flat",
+            justify="center",
+            highlightthickness=1,
+            highlightbackground=colors["LINE"],
+        )
+        self.sp_delay_box.pack(side="left", padx=(10, 4))
+        self._fields.append(self.sp_delay_box)
+        sp_delay_unit = tk.Label(sp_delay_row, text="秒", bg=colors["PANEL"], fg=colors["INK"], font=UI)
+        sp_delay_unit.pack(side="left", padx=(0, 8))
+        self._inks.append(sp_delay_unit)
+        self.b_sp_delay = self._button(sp_delay_row, "应用延迟", self._apply_sp_delay, primary=True)
+        self.sp_delay_hint = tk.Label(
+            self.mirror_form,
+            text="SP延迟关着：套利单看到成交马上跟",
+            bg=colors["PANEL"],
+            fg=colors["TEAL"],
+            font=UI,
+            anchor="w",
+        )
+        self.sp_delay_hint.pack(fill="x", pady=(8, 0))
+        self._panels.append(self.sp_delay_hint)
         self.mirror_hint = tk.Label(
             self.mirror_form,
             text="rx000 下 1 手，本账户下 1 手",
@@ -920,6 +979,7 @@ class QuantPage(tk.Frame):
         self._multiple_dirty = False
         self._ticks_dirty = False
         self._delay_dirty = False
+        self._sp_delay_dirty = False
         self._apply_draft()
         self._strategy_sig = None
         self._run_sig = None
@@ -941,6 +1001,7 @@ class QuantPage(tk.Frame):
             "multiple": self.multiple_var.get() if self._multiple_dirty else None,
             "ticks": self.ticks_var.get() if self._ticks_dirty else None,
             "delay": self.delay_var.get() if self._delay_dirty else None,
+            "sp_delay": self.sp_delay_var.get() if self._sp_delay_dirty else None,
         }
 
     def _apply_draft(self) -> None:
@@ -954,6 +1015,9 @@ class QuantPage(tk.Frame):
         if draft.get("delay") is not None:
             self._set_var(self.delay_var, draft["delay"])
             self._delay_dirty = True
+        if draft.get("sp_delay") is not None:
+            self._set_var(self.sp_delay_var, draft["sp_delay"])
+            self._sp_delay_dirty = True
 
     def _paint_switch(self, button: tk.Button, on: bool) -> None:
         colors = self.palette
@@ -1063,7 +1127,7 @@ class QuantPage(tk.Frame):
             width=16,
             exportselection=False,
         )
-        scroll = tk.Scrollbar(row, command=self._source_list.yview)
+        scroll = ttk.Scrollbar(row, command=self._source_list.yview)
         self._source_list.configure(yscrollcommand=scroll.set)
         self._source_list.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
@@ -1252,6 +1316,7 @@ class QuantPage(tk.Frame):
                 "倍数开着才按倍数放大。跳数开着，单腿开仓才被动让这些跳，价差单才等同样的跳数有利再一起下。"
                 "开关关着时按 1 手对 1 手，并且不让跳。上面选择要看哪一个账户。"
                 "已经跟出的单不因改开关而改量改价。rx000 的开关马上作用在正在跑的跟单上。"
+                "跟SP单和SP延迟会记下。rx000 这一路仍按价差规则，不看这两个开关。"
             )
         else:
             text = (
@@ -1259,6 +1324,7 @@ class QuantPage(tk.Frame):
                 "启动前已经在簿上的单不跟。跳数开关和暂停写在服务器上，重新启动跟单之后才改。"
                 "倍数会记下，这一路仍按 1 手对 1 手，避免平仓手数和开仓对不上。"
                 "延迟下单开着时，成交看到后再等这几秒才下。改秒数要重新启动跟单才换。"
+                "跟SP单开着才复制套利单。SP延迟关着时，套利单看到成交马上跟。这两个开关重新启动跟单之后才改。"
                 % source
             )
         self.mirror_rules.configure(text=text)
@@ -1268,6 +1334,8 @@ class QuantPage(tk.Frame):
             self.mirror_hint.configure(text="先选账户，再设倍数")
             self.ticks_hint.configure(text="先选账户，再设跳数")
             self.delay_hint.configure(text="先选账户，再设延迟")
+            self.sp_hint.configure(text="先选账户，再设是否跟SP")
+            self.sp_delay_hint.configure(text="先选账户，再设SP延迟")
             return
         mult_on = self.b_multiple_on.cget("text") == "开"
         tick_on = self.b_ticks_on.cget("text") == "开"
@@ -1302,6 +1370,24 @@ class QuantPage(tk.Frame):
             self.delay_hint.configure(text="成交看到后等 %s 秒再下" % delay)
         else:
             self.delay_hint.configure(text="延迟关着：看到成交马上跟")
+        sp_on = self.b_sp_on.cget("text") == "开"
+        if sp_on:
+            self.sp_hint.configure(text="套利单一并跟")
+        else:
+            self.sp_hint.configure(text="不跟套利单")
+        sp_delay_on = self.b_sp_delay_on.cget("text") == "开"
+        try:
+            sp_delay = int(float(self.sp_delay_var.get()))
+        except (TypeError, ValueError):
+            sp_delay = 1
+        if sp_delay < 0:
+            sp_delay = 0
+        if not sp_on:
+            self.sp_delay_hint.configure(text="不跟套利单，延迟用不上")
+        elif sp_delay_on:
+            self.sp_delay_hint.configure(text="套利单成交看到后等 %s 秒再下" % sp_delay)
+        else:
+            self.sp_delay_hint.configure(text="SP延迟关着：套利单看到成交马上跟")
 
     def _sync_blank(self) -> None:
         if not hasattr(self, "b_multiple_on"):
@@ -1311,12 +1397,16 @@ class QuantPage(tk.Frame):
         self._paint_switch(self.b_multiple_on, False)
         self._paint_switch(self.b_ticks_on, False)
         self._paint_switch(self.b_delay_on, True)
+        self._paint_switch(self.b_sp_on, True)
+        self._paint_switch(self.b_sp_delay_on, False)
         if not self._multiple_dirty:
             self._set_var(self.multiple_var, "1")
         if not self._ticks_dirty:
             self._set_var(self.ticks_var, "3")
         if not self._delay_dirty:
             self._set_var(self.delay_var, "1")
+        if not self._sp_delay_dirty:
+            self._set_var(self.sp_delay_var, "1")
         self._refresh_hints("")
 
     def _sync_source(self, run: dict) -> None:
@@ -1328,6 +1418,8 @@ class QuantPage(tk.Frame):
         self._paint_switch(self.b_multiple_on, bool(run.get("multiple_on", source == "rx000")))
         self._paint_switch(self.b_ticks_on, bool(run.get("ticks_on", source == "rx000")))
         self._paint_switch(self.b_delay_on, bool(run.get("delay_on", True)))
+        self._paint_switch(self.b_sp_on, bool(run.get("sp_on", True)))
+        self._paint_switch(self.b_sp_delay_on, bool(run.get("sp_delay_on", False)))
         if not self._multiple_dirty:
             number = int(run.get("multiple_set") or run.get("multiple") or 1)
             self._set_var(self.multiple_var, str(number))
@@ -1339,6 +1431,10 @@ class QuantPage(tk.Frame):
             number = run.get("delay_set", run.get("delay"))
             number = 1 if number is None else int(number)
             self._set_var(self.delay_var, str(number))
+        if not self._sp_delay_dirty:
+            number = run.get("sp_delay_set", run.get("sp_delay"))
+            number = 1 if number is None else int(number)
+            self._set_var(self.sp_delay_var, str(number))
         self._refresh_hints(source)
 
     def _mark_multiple(self, *_args) -> None:
@@ -1512,6 +1608,47 @@ class QuantPage(tk.Frame):
         self._refresh_hints(source)
         self._jobs.put(("switch", source, "delay", turning_on))
 
+    def _mark_sp_delay(self, *_args) -> None:
+        if getattr(self, "_suspend", False) or not hasattr(self, "sp_delay_hint"):
+            return
+        self._sp_delay_dirty = True
+        self._refresh_hints(self._current_source() or "rx000")
+
+    def _apply_sp_delay(self) -> None:
+        source = self._current_source()
+        if not source:
+            self._set_notice("先选要跟的账户")
+            return
+        try:
+            number = int(float(self.sp_delay_var.get()))
+        except (TypeError, ValueError):
+            self._set_notice("延迟要是 0 到 30 的整数秒")
+            return
+        if number < 0 or number > 30:
+            self._set_notice("延迟要是 0 到 30 的整数秒")
+            return
+        self._jobs.put(("sp-delay", source, number))
+
+    def _toggle_sp(self) -> None:
+        source = self._current_source()
+        if not source:
+            self._set_notice("先选要跟的账户")
+            return
+        turning_on = self.b_sp_on.cget("text") != "开"
+        self._paint_switch(self.b_sp_on, turning_on)
+        self._refresh_hints(source)
+        self._jobs.put(("switch", source, "sp", turning_on))
+
+    def _toggle_sp_delay(self) -> None:
+        source = self._current_source()
+        if not source:
+            self._set_notice("先选要跟的账户")
+            return
+        turning_on = self.b_sp_delay_on.cget("text") != "开"
+        self._paint_switch(self.b_sp_delay_on, turning_on)
+        self._refresh_hints(source)
+        self._jobs.put(("switch", source, "sp_delay", turning_on))
+
     def _fill_strategies(self, items: list[dict], selected: str) -> None:
         colors = self.palette
         for child in self.strategy_box.winfo_children():
@@ -1620,6 +1757,14 @@ class QuantPage(tk.Frame):
                 delay = run.get("delay_set", run.get("delay"))
                 delay = 1 if delay is None else int(delay)
                 when = when + ("。延迟 %s 秒" % delay if delay_on else "。延迟关")
+                if not bool(run.get("sp_on", True)):
+                    when = when + "。不跟SP"
+                elif bool(run.get("sp_delay_on", False)):
+                    sp_delay = run.get("sp_delay_set", run.get("sp_delay"))
+                    sp_delay = 1 if sp_delay is None else int(sp_delay)
+                    when = when + ("。SP延迟 %s 秒" % sp_delay)
+                else:
+                    when = when + "。SP不延迟"
             else:
                 signal = run.get("signal") or {}
                 if signal:
@@ -2129,6 +2274,7 @@ class QuantPage(tk.Frame):
         self._multiple_dirty = False
         self._ticks_dirty = False
         self._delay_dirty = False
+        self._sp_delay_dirty = False
         self._strategy_sig = None
         self._run_sig = None
         self._set_notice("已放进运行区。再拖一次再多一张。")
@@ -2294,9 +2440,17 @@ class QuantPage(tk.Frame):
             payload = self._post("/api/runs/%s/delay" % self._run_id(source), {"delay": number})
             if payload.get("ok"):
                 run = payload.get("run") or {}
-                self._inbox.put(("delay-saved", {"source": source, "value": run.get("delay_set", number), "run": run}))
+                self._inbox.put(("delay-saved", {"source": source, "value": run.get("delay_set", number), "field": "delay", "run": run}))
             else:
                 self._inbox.put(("notice", payload.get("error") or "延迟没有改成"))
+        elif kind == "sp-delay":
+            source, number = job[1], job[2]
+            payload = self._post("/api/runs/%s/delay" % self._run_id(source), {"delay": number, "kind": "sp"})
+            if payload.get("ok"):
+                run = payload.get("run") or {}
+                self._inbox.put(("delay-saved", {"source": source, "value": run.get("sp_delay_set", number), "field": "sp_delay", "run": run}))
+            else:
+                self._inbox.put(("notice", payload.get("error") or "SP延迟没有改成"))
         elif kind == "switch":
             source, field, on = job[1], job[2], job[3]
             payload = self._post("/api/runs/%s/switch" % self._run_id(source), {"field": field, "on": bool(on)})
@@ -2404,6 +2558,10 @@ class QuantPage(tk.Frame):
                 self._delay_dirty = False
                 self._set_var(self.delay_var, str(value))
                 self._delay_dirty = False
+            elif field == "sp_delay":
+                self._sp_delay_dirty = False
+                self._set_var(self.sp_delay_var, str(value))
+                self._sp_delay_dirty = False
             else:
                 self._ticks_dirty = False
                 self._set_var(self.ticks_var, str(value))
@@ -2422,6 +2580,11 @@ class QuantPage(tk.Frame):
                 self._set_notice("延迟下单已改为 %s 秒。成交看到后等 %s 秒再下" % (value, value))
             else:
                 self._set_notice("延迟仍关着，数字已记下为 %s 秒。打开后按这个秒数。" % value)
+        elif field == "sp_delay":
+            if run.get("sp_delay_on", False):
+                self._set_notice("SP延迟已改为 %s 秒。套利单成交看到后等 %s 秒再下" % (value, value))
+            else:
+                self._set_notice("SP延迟仍关着，数字已记下为 %s 秒。打开后按这个秒数。" % value)
         elif run.get("ticks_on", True):
             self._set_notice("跳数偏好已改为 %s。单腿被动 %s 跳，价差有利 %s 跳才一起下" % (value, value, value))
         else:
@@ -2436,6 +2599,10 @@ class QuantPage(tk.Frame):
                 button = self.b_multiple_on
             elif field == "delay":
                 button = self.b_delay_on
+            elif field == "sp":
+                button = self.b_sp_on
+            elif field == "sp_delay":
+                button = self.b_sp_delay_on
             else:
                 button = self.b_ticks_on
             self._paint_switch(button, bool(payload.get("on")))
@@ -2443,7 +2610,7 @@ class QuantPage(tk.Frame):
         if source != "rx000":
             self._set_notice(run.get("message") or "已写在服务器上")
             return
-        label = {"multiple": "倍数", "ticks": "跳数", "delay": "延迟下单"}.get(payload.get("field"), "跳数")
+        label = {"multiple": "倍数", "ticks": "跳数", "delay": "延迟下单", "sp": "跟SP单", "sp_delay": "SP延迟"}.get(payload.get("field"), "跳数")
         self._set_notice("%s %s已%s" % (source, label, "开" if payload.get("on") else "关"))
 
     def _drain(self) -> None:
@@ -2471,7 +2638,7 @@ class QuantPage(tk.Frame):
                 elif kind == "ticks-saved":
                     self._accept_saved("ticks", payload)
                 elif kind == "delay-saved":
-                    self._accept_saved("delay", payload)
+                    self._accept_saved(payload.get("field") or "delay", payload)
                 elif kind == "switch-saved":
                     self._accept_switch(payload)
                 elif kind == "emergency-done":

@@ -7,8 +7,15 @@ that can open the site can draw the curves. The last point is the current
 trading day, and it moves with this PC's Ronghang memory when the client
 is open: 当日盈亏 is 平盈 + 持盈, 保证金 and 权益 are the live account row.
 
-The five charts match the 盘手收益曲线 page: return, 20-day annualised
-volatility, drawdown, margin yield, and margin utilisation.
+今日 draws those five charts from that same memory, one point per minute
+for the current trading day, night session after 20:00 included. The
+client only holds the current row, so the path starts when this desk is
+open and is kept in nav_intraday.json until the session date changes.
+Volatility there is the 20-minute return, annualised as a 240-minute
+session, in place of the 20-day settlement vol.
+
+The five charts match the 盘手收益曲线 page: return, volatility,
+drawdown, margin yield, and margin utilisation.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import tkinter.ttk as ttk
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -31,6 +39,9 @@ LOG = logging.getLogger("nav_page")
 
 INITIAL_CAPITAL = 10_000_000.0
 VOL_WIN = 20
+# One-minute pnl changes. 240 minutes stands in for a futures session so
+# the annualised figure sits on the same scale as the 20-day chart.
+MINUTE_YEAR = 252 * 240
 
 BENCHMARKS = (
     ("none", "无基准"),
@@ -253,6 +264,52 @@ def rebase(days: list[Day]) -> list[Day]:
     return [Day(day.date, day.cum - base, day.pnl, day.margin, day.equity) for day in days]
 
 
+def minute_stamp(now: datetime) -> str:
+    return now.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M")
+
+
+def clock_label(stamp: str, with_day: bool = False) -> str:
+    text = str(stamp or "")
+    if len(text) >= 16 and text[10] == " ":
+        return text[5:16] if with_day else text[11:16]
+    return text
+
+
+def in_session(stamp: str, day: str) -> bool:
+    try:
+        moment = datetime.strptime(str(stamp), "%Y-%m-%d %H:%M")
+    except ValueError:
+        return False
+    return trading_day(moment) == day
+
+
+def write_sample(series: list, stamp: str, pnl: float, margin: float, equity: float) -> bool:
+    """One row per minute. The open minute is replaced as memory moves."""
+    point = (stamp, float(pnl), float(margin), float(equity))
+    if series and series[-1][0] == stamp:
+        if series[-1] == point:
+            return False
+        series[-1] = point
+        return True
+    for index, old in enumerate(series):
+        if old[0] == stamp:
+            if old == point:
+                return False
+            series[index] = point
+            return True
+    series.append(point)
+    return True
+
+
+def samples_to_days(series: list) -> list[Day]:
+    """Cum is that minute's 当日盈亏. It is a level, not an increment to add."""
+    ordered = sorted(series, key=lambda row: row[0])
+    return [
+        Day(str(stamp), float(pnl), float(pnl), float(margin), float(equity))
+        for stamp, pnl, margin, equity in ordered
+    ]
+
+
 def range_start(key: str, today: str) -> str:
     year, month, day = (int(part) for part in today.split("-"))
     if key == "today":
@@ -287,8 +344,8 @@ def fmt_wan(yuan: float) -> str:
     return f"{wan:.1f}万"
 
 
-def compute_vol(days: list[Day], capital: float, win: int = VOL_WIN) -> list[tuple[str, float]]:
-    if capital <= 0 or len(days) <= win:
+def compute_vol(days: list[Day], capital: float, win: int = VOL_WIN, annual: float = 252) -> list[tuple[str, float]]:
+    if capital <= 0 or len(days) <= win or annual <= 0:
         return []
     out = []
     for index in range(win, len(days)):
@@ -296,7 +353,7 @@ def compute_vol(days: list[Day], capital: float, win: int = VOL_WIN) -> list[tup
         rets = [(chunk[pos + 1].cum - chunk[pos].cum) / capital for pos in range(win)]
         mean = sum(rets) / len(rets)
         var = sum((item - mean) ** 2 for item in rets) / (len(rets) - 1)
-        out.append((days[index].date, math.sqrt(var * 252) * 100.0))
+        out.append((days[index].date, math.sqrt(var * annual) * 100.0))
     return out
 
 
@@ -497,6 +554,57 @@ def load_cache() -> Book:
     return build_book(rows, nominals, benchmarks)
 
 
+def _tape_path() -> Path:
+    return app_paths.data_dir() / "nav_intraday.json"
+
+
+def load_tape() -> tuple[str, dict[str, list]]:
+    """Minute rows for the current trading day. Older sessions are dropped."""
+    day = trading_day()
+    try:
+        raw = json.loads(_tape_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return day, {}
+    if not isinstance(raw, dict) or raw.get("v") != 1:
+        return day, {}
+    accounts: dict[str, list] = {}
+    for name, rows in (raw.get("accounts") or {}).items():
+        if not isinstance(rows, list):
+            continue
+        series = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) < 4:
+                continue
+            stamp = str(row[0])
+            if not in_session(stamp, day):
+                continue
+            try:
+                series.append((stamp, float(row[1]), float(row[2]), float(row[3])))
+            except (TypeError, ValueError):
+                continue
+        if series:
+            accounts[str(name).strip().lower()] = series
+    return day, accounts
+
+
+def save_tape(day: str, tape: dict[str, list]) -> None:
+    if not any(tape.values()):
+        return
+    path = _tape_path()
+    payload = {
+        "v": 1,
+        "day": day,
+        "accounts": {
+            name: [list(row) for row in series]
+            for name, series in tape.items()
+            if series
+        },
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(path)
+
+
 def save_cache(book: Book) -> None:
     path = _cache_path()
     payload = {
@@ -686,10 +794,43 @@ def check() -> None:
     assert [day.pnl for day in sample.accounts["rx000"].days] == [130, 40]
     assert sample.accounts["rx000"].days[-1].cum == 170
     assert sample.benchmarks["NHCI.NH"][0] == ("2026-01-01", 100.0)
+    assert minute_stamp(datetime(2026, 12, 15, 10, 42, 24)) == "2026-12-15 10:42"
+    assert clock_label("2026-12-15 10:42") == "10:42"
+    assert clock_label("2026-12-14 21:05", with_day=True) == "12-14 21:05"
+    assert in_session("2026-12-14 21:05", "2026-12-15")
+    assert not in_session("2026-12-14 15:00", "2026-12-15")
+    assert in_session("2026-12-18 21:00", "2026-12-21")
+    series = []
+    assert write_sample(series, "2026-12-15 10:42", 1, 2, 3)
+    assert not write_sample(series, "2026-12-15 10:42", 1, 2, 3)
+    assert write_sample(series, "2026-12-15 10:42", 4, 2, 3)
+    assert series == [("2026-12-15 10:42", 4.0, 2.0, 3.0)]
+    assert write_sample(series, "2026-12-15 10:43", 5, 2, 3)
+    assert [row[0] for row in series] == ["2026-12-15 10:42", "2026-12-15 10:43"]
+    path = samples_to_days([
+        ("2026-12-15 09:00", 4, 5, 6),
+        ("2026-12-14 21:05", 1, 2, 3),
+    ])
+    assert [day.date for day in path] == ["2026-12-14 21:05", "2026-12-15 09:00"]
+    assert [day.cum for day in path] == [1.0, 4.0]
+    assert [day.pnl for day in path] == [1.0, 4.0]
+    levels = []
+    total = 0.0
+    for index in range(25):
+        total += index
+        levels.append(total)
+    moving = [Day(f"t{index}", levels[index], levels[index], 1, 1) for index in range(25)]
+    slow = compute_vol(moving, 1000)[-1][1]
+    fast = compute_vol(moving, 1000, annual=MINUTE_YEAR)[-1][1]
+    assert slow > 0 and abs(fast / slow - math.sqrt(MINUTE_YEAR / 252)) < 1e-6
 
 
 class CurveChart(tk.Canvas):
-    """One time-series panel. Click a legend swatch to hide that line."""
+    """One time-series panel. Click a legend swatch to hide that line.
+
+    Linked charts share one cursor: the same date draws a vertical line
+    and a value label on every chart.
+    """
 
     def __init__(self, master, palette: dict):
         super().__init__(
@@ -709,12 +850,22 @@ class CurveChart(tk.Canvas):
         self._plot = (0, 0, 0, 0)
         self._painting = False
         self._ready = False
+        self._group: list[CurveChart] = [self]
+        self._cursor_index: int | None = None
+        self._cursor_frac = 0.0
+        self._gutter = 0
+        self._used_gutter = 0
+        self._forced_gutter = 0
         self._title_font = tkfont.Font(family="Microsoft YaHei UI", size=10, weight="bold")
         self._font = tkfont.Font(family="Microsoft YaHei UI", size=8)
         self.bind("<Configure>", lambda _event: self._draw())
         self.bind("<Motion>", self._motion)
-        self.bind("<Leave>", lambda _event: self.delete("tip"))
+        self.bind("<Enter>", self._motion)
+        self.bind("<Leave>", self._leave)
         self.bind("<Button-1>", self._click)
+
+    def link(self, charts: list) -> None:
+        self._group = charts
 
     def apply_theme(self, palette: dict) -> None:
         self.palette = dict(palette)
@@ -743,20 +894,69 @@ class CurveChart(tk.Canvas):
                 self._draw()
                 return
 
+    def align_gutter(self, left: int) -> None:
+        """Use one left axis width so stacked charts share the same date x."""
+        self._forced_gutter = left
+        if self._gutter and self._used_gutter != left:
+            self._draw()
+
+    def _index_at(self, x: float, y: float) -> int | None:
+        if not self._xs or not self.dates:
+            return None
+        left, top, right, bottom = self._plot
+        if x < left or x > right or y < top or y > bottom:
+            return None
+        slot = abs(self._xs[1] - self._xs[0]) if len(self._xs) > 1 else 24
+        index = min(range(len(self._xs)), key=lambda item: abs(self._xs[item] - x))
+        if abs(self._xs[index] - x) > max(slot * 0.75, 14):
+            return None
+        return index
+
+    def _y_frac(self, y: float) -> float:
+        _left, top, _right, bottom = self._plot
+        span = bottom - top
+        if span <= 0:
+            return 0.0
+        return min(1.0, max(0.0, (y - top) / span))
+
     def _motion(self, event) -> None:
+        index = self._index_at(event.x, event.y)
+        if index is None:
+            if any(chart._cursor_index is not None for chart in self._group):
+                for chart in self._group:
+                    chart.clear_cursor()
+            return
+        frac = self._y_frac(event.y)
+        for chart in self._group:
+            chart.show_cursor(index, frac)
+
+    def _leave(self, _event) -> None:
+        try:
+            hovered = self.winfo_containing(*self.winfo_pointerxy())
+        except tk.TclError:
+            hovered = None
+        if hovered in self._group:
+            return
+        for chart in self._group:
+            chart.clear_cursor()
+
+    def show_cursor(self, index: int, y_frac: float) -> None:
+        self._cursor_index = index
+        self._cursor_frac = y_frac
+        if self._painting:
+            return
         self.delete("tip")
+        self._paint_tip(index, y_frac)
+
+    def clear_cursor(self) -> None:
+        self._cursor_index = None
+        self.delete("tip")
+
+    def _paint_tip(self, index: int, y_frac: float) -> None:
         if not self._xs or not self.dates:
             return
-        left, top, right, bottom = self._plot
-        if event.x < left or event.x > right or event.y < top or event.y > bottom:
+        if index < 0 or index >= len(self._xs) or index >= len(self.dates):
             return
-        slot = abs(self._xs[1] - self._xs[0]) if len(self._xs) > 1 else 24
-        index = min(range(len(self._xs)), key=lambda item: abs(self._xs[item] - event.x))
-        if abs(self._xs[index] - event.x) > max(slot * 0.75, 14):
-            return
-        self._tip(index, event.x, event.y)
-
-    def _tip(self, index: int, x: float, y: float) -> None:
         colors = self.palette
         rows = []
         for line in self.series:
@@ -766,29 +966,30 @@ class CurveChart(tk.Canvas):
             if value is None:
                 continue
             rows.append((value, line))
-        if not rows:
-            return
         if self.kind in ("return", "pnl", "yield"):
             rows.sort(key=lambda item: item[0], reverse=True)
-        header = self.dates[index]
-        lines = [header]
+        lines = [self.dates[index]]
         colors_of = []
         for value, line in rows:
             lines.append(f"{_series_label(line.name)}  {_tip_text(value, self.kind)}")
             colors_of.append(line.color)
-        width = max(self._font.measure(line) for line in lines) + 16
+        box_w = max(self._font.measure(line) for line in lines) + 16
         line_h = self._font.metrics("linespace")
-        height = line_h * len(lines) + 8
+        box_h = line_h * len(lines) + 8
+        left, top, _right, bottom = self._plot
+        x = self._xs[index]
+        span = bottom - top
+        y = top + (0.0 if span <= 0 else min(1.0, max(0.0, y_frac)) * span)
         box_x = x + 14
         box_y = y + 14
-        if box_x + width > self.winfo_width() - 4:
-            box_x = x - width - 14
-        if box_y + height > self.winfo_height() - 4:
-            box_y = y - height - 14
+        if box_x + box_w > self.winfo_width() - 4:
+            box_x = x - box_w - 14
+        if box_y + box_h > self.winfo_height() - 4:
+            box_y = y - box_h - 14
         box_x = max(4, box_x)
         box_y = max(4, box_y)
-        self.create_line(self._xs[index], self._plot[1], self._xs[index], self._plot[3], fill=colors["MUTED"], tags="tip")
-        self.create_rectangle(box_x, box_y, box_x + width, box_y + height, fill=colors["BAR"], outline=colors["LINE"], tags="tip")
+        self.create_line(x, top, x, bottom, fill=colors["INK"], tags="tip")
+        self.create_rectangle(box_x, box_y, box_x + box_w, box_y + box_h, fill=colors["BAR"], outline=colors["LINE"], tags="tip")
         for row, text in enumerate(lines):
             fill = colors["MUTED"] if row == 0 else colors_of[row - 1]
             self.create_text(box_x + 8, box_y + 4 + row * line_h, text=text, anchor="nw", fill=fill, font=self._font, tags="tip")
@@ -834,6 +1035,7 @@ class CurveChart(tk.Canvas):
         self.delete("all")
         self._legend = []
         self._xs = []
+        self._gutter = 0
         colors = self.palette
         width = max(self.winfo_width(), 1)
         height = max(self.winfo_height(), 1)
@@ -850,8 +1052,11 @@ class CurveChart(tk.Canvas):
         low, high = _limits(self.kind, values)
         ticks = _ticks(low, high)
         labels = [_axis_text(tick, self.kind) for tick in ticks]
-        left = max(self._font.measure(text) for text in labels) + 14
-        left = max(46, min(left, 78))
+        measured = max(self._font.measure(text) for text in labels) + 14
+        measured = max(46, min(measured, 78))
+        self._gutter = measured
+        left = max(measured, self._forced_gutter)
+        self._used_gutter = left
         right = 12
         bottom = 26
         top = legend_bottom + 8
@@ -878,6 +1083,8 @@ class CurveChart(tk.Canvas):
         for line in visible:
             self._paint_line(line, y_of, colors, stroke=True)
         self._x_labels(colors)
+        if self._cursor_index is not None:
+            self._paint_tip(self._cursor_index, self._cursor_frac)
 
     def _paint_line(self, line: Line, y_of, colors: dict, stroke: bool) -> None:
         runs = []
@@ -973,6 +1180,9 @@ class NavPage(tk.Frame):
         self._live: dict[str, tuple[float, float, float]] = {}
         self._live_at = ""
         self._day = ""
+        self._tape_day, self._tape = load_tape()
+        self._tape_rev = 0
+        self._tape_saved = 0.0
         self._ready = False
         self._error = ""
         self._picked = False
@@ -1005,7 +1215,7 @@ class NavPage(tk.Frame):
         self._title.pack(anchor="w")
         self._subtitle = tk.Label(
             block,
-            text="历史用核算日报的当日盈亏、保证金和权益。当天最后一个点用融航内存的平盈 + 持盈、保证金和动态权益，随行情移动。",
+            text="历史用核算日报的当日盈亏、保证金和权益。当天最后一个点用融航内存的平盈 + 持盈、保证金和动态权益，随行情移动。点「今日」改画当天的分钟路径，从本机打开起每分钟记一次内存。",
             bg=colors["BAR"], fg=colors["MUTED"], font=("Microsoft YaHei UI", 9),
             anchor="w", justify="left",
         )
@@ -1045,8 +1255,10 @@ class NavPage(tk.Frame):
         self._search_placeholder = False
         self._prev_account = None
         self._next_account = None
-        self._account_btn = self._search_picker(controls, "账户", self._account, "account", steps=True)
+        self._account_btn = self._search_picker(controls, "账户", self._account, "account")
         self._compare_btn = self._search_picker(controls, "对比", self._compare, "compare")
+        self._prev_account = self._step_chip(controls, "\u25c0", -1)
+        self._next_account = self._step_chip(controls, "\u25b6", 1)
         more = tk.Frame(block, bg=colors["BAR"])
         more.pack(anchor="w", fill="x", pady=(4, 0))
         self._more = more
@@ -1086,6 +1298,9 @@ class NavPage(tk.Frame):
             chart = CurveChart(body, colors)
             chart.grid(row=row, column=column, rowspan=rowspan, columnspan=columnspan, sticky="nsew", padx=4, pady=4)
             self._charts[key] = chart
+        linked = list(self._charts.values())
+        for chart in linked:
+            chart.link(linked)
         body.grid_rowconfigure(0, weight=3)
         body.grid_rowconfigure(1, weight=3)
         body.grid_rowconfigure(2, weight=4)
@@ -1109,34 +1324,31 @@ class NavPage(tk.Frame):
             chips.append((chip, value))
         return chips
 
-    def _search_picker(self, parent, caption: str, variable: tk.StringVar, key: str, steps: bool = False) -> tk.Label:
+    def _search_picker(self, parent, caption: str, variable: tk.StringVar, key: str) -> tk.Label:
         colors = self.palette
         tk.Label(
             parent, text=caption, bg=colors["BAR"], fg=colors["MUTED"],
             font=("Microsoft YaHei UI", 9),
         ).pack(side="left")
-        if steps:
-            self._prev_account = self._step_chip(parent, "上一", -1)
         button = tk.Label(
             parent, text="", padx=8, pady=2, anchor="w",
             font=("Microsoft YaHei UI", 9), cursor="hand2",
             highlightthickness=1,
         )
-        button.pack(side="left", padx=(2, 2) if steps else (4, 8))
+        button.pack(side="left", padx=(4, 8))
         button.bind(
             "<Button-1>",
             lambda _event, widget=button, var=variable, name=key: self._open_search(widget, var, name),
         )
-        if steps:
-            self._next_account = self._step_chip(parent, "下一", 1)
         return button
 
     def _step_chip(self, parent, text: str, delta: int) -> tk.Label:
         chip = tk.Label(
-            parent, text=text, padx=8, pady=2,
-            font=("Microsoft YaHei UI", 9), cursor="hand2",
+            parent, text=text, padx=6, pady=2,
+            font=("Segoe UI Symbol", 9), cursor="hand2",
+            highlightthickness=1,
         )
-        chip.pack(side="left", padx=(4, 2) if delta < 0 else (2, 8))
+        chip.pack(side="left", padx=(0, 2) if delta < 0 else (0, 0))
         chip.bind("<Button-1>", lambda _event, step=delta: self._step_account(step))
         return chip
 
@@ -1225,7 +1437,7 @@ class NavPage(tk.Frame):
             relief="flat", highlightthickness=0, activestyle="none",
             height=8, width=16, exportselection=False,
         )
-        scroll = tk.Scrollbar(row, command=listed.yview)
+        scroll = ttk.Scrollbar(row, command=listed.yview)
         listed.configure(yscrollcommand=scroll.set)
         listed.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
@@ -1517,7 +1729,11 @@ class NavPage(tk.Frame):
         self._reset_chip.configure(bg=colors["FIELD"], fg=colors["MUTED"])
         for chip in (self._prev_account, self._next_account):
             if chip is not None:
-                chip.configure(bg=colors["FIELD"], fg=colors["INK"])
+                chip.configure(
+                    bg=colors["FIELD"], fg=colors["INK"],
+                    highlightbackground=colors["LINE"],
+                    highlightcolor=colors["LINE"],
+                )
 
     def _wrap(self, _event=None) -> None:
         width = max(self.winfo_width() - 36, 240)
@@ -1533,6 +1749,7 @@ class NavPage(tk.Frame):
     def shutdown(self) -> None:
         self._stop.set()
         self._close_search()
+        self._save_tape(force=True)
 
     def apply_theme(self, palette: dict) -> None:
         self.palette = dict(palette)
@@ -1597,7 +1814,7 @@ class NavPage(tk.Frame):
             if not isinstance(raw, dict):
                 continue
             name = str(raw.get("account") or "").strip().lower()
-            if not name or name.startswith("合计") or not self._in_group(name):
+            if not name or name.startswith("合计"):
                 continue
             try:
                 pnl = float(raw.get("pos") or 0) + float(raw.get("close") or 0)
@@ -1609,11 +1826,46 @@ class NavPage(tk.Frame):
         self._live = live
         self._live_at = time.strftime("%H:%M:%S")
         self._day = trading_day()
+        self._note_tape(live)
         self._dirty = True
         if self._search_pop is None:
             known = {item.strip().lower() for item in self._account_choices if not self._is_all(item)}
             if known != set(self._names()):
                 self._fill_accounts()
+
+    def _note_tape(self, live: dict) -> None:
+        """Fold the current memory row into this trading day's minute path."""
+        day = self._day or trading_day()
+        if self._tape_day != day:
+            self._tape = {}
+            self._tape_day = day
+            self._tape_rev += 1
+            LOG.info("nav intraday session %s", day)
+        stamp = minute_stamp(datetime.now())
+        changed = False
+        for name, values in live.items():
+            try:
+                pnl, margin, equity = (round(float(values[0]), 2), round(float(values[1]), 2), round(float(values[2]), 2))
+            except (TypeError, ValueError, IndexError):
+                continue
+            series = self._tape.setdefault(name, [])
+            if write_sample(series, stamp, pnl, margin, equity):
+                changed = True
+            if len(series) > 1500:
+                del series[:-1500]
+        if changed:
+            self._tape_rev += 1
+            self._save_tape()
+
+    def _save_tape(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - self._tape_saved < 30:
+            return
+        try:
+            save_tape(self._tape_day, self._tape)
+            self._tape_saved = now
+        except OSError:
+            LOG.exception("could not save nav intraday")
 
     def _names(self) -> list[str]:
         names = set(self._book.accounts) | set(self._live)
@@ -1740,7 +1992,7 @@ class NavPage(tk.Frame):
         else:
             parts.append("正在读取核算日报")
         bench_code = self._bench_code()
-        if self._mode.get() == "return" and bench_code != "none":
+        if self._mode.get() == "return" and bench_code != "none" and self._range.get() != "today":
             points = self._book.benchmarks.get(bench_code) or []
             if points:
                 parts.append(f"{BENCH_NAME.get(bench_code, bench_code)} 至 {points[-1][0]}")
@@ -1759,6 +2011,13 @@ class NavPage(tk.Frame):
             parts.append(f"内存 {self._live_at}")
         elif self._ready:
             parts.append("内存里没有这个账户")
+        if self._range.get() == "today":
+            stamps = [row[0] for name in names for row in (self._tape.get(name) or [])]
+            if stamps:
+                stamps.sort()
+                parts.append(f"日内 {clock_label(stamps[0])}–{clock_label(stamps[-1])} · {len(set(stamps))} 分钟")
+            else:
+                parts.append("日内从这一笔开始记")
         mode = "盈亏" if self._mode.get() == "pnl" else "收益率"
         capital = "名义本金" if self._capital.get() == "nominal" else "1000万"
         span = dict(RANGES).get(self._range.get(), "全部")
@@ -1787,6 +2046,7 @@ class NavPage(tk.Frame):
             bool(self._align.get()),
             self._day,
             tuple((name, self._live.get(name)) for name in names),
+            self._tape_rev if self._range.get() == "today" else 0,
             tuple((name, len(item.days), item.days[-1].date if item.days else "") for name, item in self._book.accounts.items()),
         )
         self._dirty = False
@@ -1809,6 +2069,7 @@ class NavPage(tk.Frame):
         self._shown = signature
 
     def _draw_charts(self, names: list[str]) -> None:
+        today = self._range.get() == "today"
         start = range_start(self._range.get(), self._day or trading_day())
         mode = self._mode.get()
         capital_mode = self._capital.get()
@@ -1821,7 +2082,10 @@ class NavPage(tk.Frame):
         for name in names:
             item = self._book.accounts.get(name)
             nominal = item.nominal if item else None
-            opened = window(self._days_for(name), start)
+            if today:
+                opened = samples_to_days(self._tape.get(name) or [])
+            else:
+                opened = window(self._days_for(name), start)
             if opened:
                 prepared.append((name, nominal, opened))
         align_date = ""
@@ -1837,11 +2101,15 @@ class NavPage(tk.Frame):
             account_start = align_date
         elif display:
             account_start = min(shown[0].date for _name, _nominal, _opened, shown in display if shown)
-        bench_code = self._bench_code() if mode == "return" else "none"
+        bench_code = "none" if today or mode != "return" else self._bench_code()
         bench_points = self._book.benchmarks.get(bench_code) or []
         bench_label = BENCH_NAME.get(bench_code, "")
         dates = sorted({day.date for _n, _c, _o, shown in display for day in shown})
-        if not dates and not self._book.accounts and not self._error:
+        crossed = today and len({item[:10] for item in dates}) > 1
+        axis = [clock_label(item, with_day=crossed) for item in dates] if today else dates
+        if not dates and today:
+            empty = "正在读取融航…" if not self._ready and not self._live else "打开后开始记录，每分钟一个点"
+        elif not dates and not self._book.accounts and not self._error:
             empty = "正在读取核算日报…"
         elif not dates and self._error and not self._book.accounts:
             empty = "核算日报暂不可用"
@@ -1870,16 +2138,22 @@ class NavPage(tk.Frame):
         if bench_label and bench_points and account_start:
             equity_lines.append(Line(bench_label, ORANGE, align_to(dates, benchmark_return(bench_points, account_start)), 1.5, dash=(4, 3)))
         fill = "" if show_all or compare or len(display) != 1 else display[0][0].upper()
-        self._charts["equity"].show(return_title, dates, equity_lines, "return" if mode == "return" else "pnl", fill, empty)
+        self._charts["equity"].show(return_title, axis, equity_lines, "return" if mode == "return" else "pnl", fill, empty)
 
         vol_lines = []
         for index, (name, nominal, opened, shown) in enumerate(display):
-            points = compute_vol(opened, capital_of(nominal, capital_mode))
+            points = compute_vol(opened, capital_of(nominal, capital_mode), annual=MINUTE_YEAR if today else 252)
             if align_date:
                 points = [item for item in points if item[0] >= align_date]
             vol_lines.append(Line(name.upper(), color_of(name, index, BLUE), align_to(dates, points), 1.5 if show_all else 1.8))
-        vol_empty = "不足 21 个交易日" if dates else empty
-        self._charts["vol"].show("滚动波动率（20日年化）", dates, vol_lines, "vol", "", vol_empty)
+        if not dates:
+            vol_empty = empty
+        elif today:
+            vol_empty = "不足 21 分钟"
+        else:
+            vol_empty = "不足 21 个交易日"
+        vol_title = "滚动波动率（20分钟年化）" if today else "滚动波动率（20日年化）"
+        self._charts["vol"].show(vol_title, axis, vol_lines, "vol", "", vol_empty)
 
         dd_lines = []
         for index, (name, nominal, _opened, shown) in enumerate(display):
@@ -1888,18 +2162,27 @@ class NavPage(tk.Frame):
         if bench_label and bench_points and account_start:
             dd_lines.append(Line(bench_label, ORANGE, align_to(dates, benchmark_drawdown(bench_points, account_start)), 1.5, dash=(4, 3)))
         dd_fill = "" if show_all or compare or len(display) != 1 else display[0][0].upper()
-        self._charts["dd"].show("最大回撤曲线", dates, dd_lines, "dd", dd_fill, empty)
+        self._charts["dd"].show("最大回撤曲线", axis, dd_lines, "dd", dd_fill, empty)
 
         yield_lines = []
         for index, (name, _nominal, _opened, shown) in enumerate(display):
             yield_lines.append(Line(name.upper(), color_of(name, index, TEAL_LINE), align_to(dates, compute_yield(shown)), 1.5 if show_all else 1.8))
         yield_fill = "" if show_all or compare or len(display) != 1 else display[0][0].upper()
         yield_empty = "没有保证金占用" if dates else empty
-        self._charts["yield"].show(f"保证金收益率（累计盈亏 / 日均占用）（{title_name}）", dates, yield_lines, "yield", yield_fill, yield_empty)
+        self._charts["yield"].show(f"保证金收益率（累计盈亏 / 日均占用）（{title_name}）", axis, yield_lines, "yield", yield_fill, yield_empty)
 
         util_lines = []
         for index, (name, nominal, _opened, shown) in enumerate(display):
             points = compute_util(shown, capital_of(nominal, capital_mode))
             util_lines.append(Line(name.upper(), color_of(name, index, AMBER), align_to(dates, points), 1.5 if show_all else 1.8))
         util_fill = "" if show_all or compare or len(display) != 1 else display[0][0].upper()
-        self._charts["util"].show(f"保证金使用率（占用 / 权益）（{title_name}）", dates, util_lines, "util", util_fill, empty)
+        self._charts["util"].show(f"保证金使用率（占用 / 权益）（{title_name}）", axis, util_lines, "util", util_fill, empty)
+        self._sync_plot_gutters()
+
+    def _sync_plot_gutters(self) -> None:
+        gutters = [chart._gutter for chart in self._charts.values() if chart._gutter]
+        if not gutters:
+            return
+        used = max(gutters)
+        for chart in self._charts.values():
+            chart.align_gutter(used)

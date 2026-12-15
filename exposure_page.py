@@ -1,10 +1,13 @@
-"""子层观测 · 期权敞口.
+"""期权敞口.
 
-One option account, read from the same Ronghang positions as the rest of the
-desk. Each underlying is one book. The curve is the option package held to
-expiry, from the open price, so the shape says which strategy it is. Futures
-in that same contract are a dot on the curve and a separate delta: folding
-their slope into the line hides the option shape.
+子层观测 is one account. Each underlying is one book. The curve is the option
+package held to expiry, from the open price, so the shape says which strategy
+it is. Futures in that same contract are a dot on the curve and a separate
+delta: folding their slope into the line hides the option shape.
+
+母层观测 is the filtered book as one portfolio. It does not draw a payoff.
+It sums the option greeks and shows where that risk sits, by underlying and
+by account. A 1% delta in yuan is comparable across products; lots are not.
 
 The four bars are the options only, in yuan, at this moment:
 Delta is a 1% rise in the future, Theta is one calendar day, Vega is one
@@ -819,8 +822,7 @@ def _make_book(und_key: str, option_piles: list[_Pile], future_piles: list[_Pile
     )
 
 
-def assemble(positions: list[dict], today: date, names: dict | None = None) -> Snapshot:
-    names = names or {}
+def _ingest(positions: list[dict]):
     buckets: dict[str, list[float]] = {}
     spellings: dict[str, str] = {}
     by_account: dict[str, dict[str, dict[tuple, _Pile]]] = {}
@@ -854,23 +856,88 @@ def assemble(positions: list[dict], today: date, names: dict | None = None) -> S
             groups["opt"][(instrument.lower(), side)] = pile
         pile.absorb(lots, entry, mark, mult, expiry)
     spot_of = {key: _median(values) for key, values in buckets.items()}
+    return spot_of, spellings, by_account
+
+
+def _books_from(groups: dict, spot_of: dict[str, float], spellings: dict[str, str], today: date, names: dict) -> list[Book]:
+    option_piles = list(groups["opt"].values())
+    if not option_piles:
+        return []
+    future_piles = list(groups["fut"].values())
+    grouped: dict[str, list[_Pile]] = {}
+    for pile in option_piles:
+        grouped.setdefault(pile.parsed.underlying.lower(), []).append(pile)
+    made = [
+        _make_book(key, group, future_piles, spot_of, spellings, today, names)
+        for key, group in grouped.items()
+    ]
+    made.sort(key=lambda book: (-abs(book.shock.vega_yuan), -abs(book.shock.premium or 0.0), book.underlying))
+    return made
+
+
+def _pour(dest: dict[tuple, _Pile], pile: _Pile) -> None:
+    key = (pile.instrument.lower(), pile.side)
+    into = dest.get(key)
+    if into is None:
+        into = _Pile(pile.instrument, pile.side, pile.parsed)
+        dest[key] = into
+    entry, known = pile.entry()
+    into.absorb(pile.lots, entry if known else 0.0, pile.last(), pile.mult, pile.expiry)
+
+
+def assemble(positions: list[dict], today: date, names: dict | None = None) -> Snapshot:
+    names = names or {}
+    spot_of, spellings, by_account = _ingest(positions)
     books: dict[str, list[Book]] = {}
     for account, groups in by_account.items():
-        option_piles = list(groups["opt"].values())
-        if not option_piles:
-            continue
-        future_piles = list(groups["fut"].values())
-        grouped: dict[str, list[_Pile]] = {}
-        for pile in option_piles:
-            grouped.setdefault(pile.parsed.underlying.lower(), []).append(pile)
-        made = [
-            _make_book(key, group, future_piles, spot_of, spellings, today, names)
-            for key, group in grouped.items()
-        ]
-        made.sort(key=lambda book: (-abs(book.shock.vega_yuan), -abs(book.shock.premium or 0.0), book.underlying))
-        books[account] = made
+        made = _books_from(groups, spot_of, spellings, today, names)
+        if made:
+            books[account] = made
     accounts = sorted(books, key=str.casefold)
     return Snapshot(accounts, books)
+
+
+@dataclass
+class Portfolio:
+    """母层: one net book per underlying, plus each account's own books."""
+
+    accounts: list[str]
+    by_account: dict[str, list[Book]]
+    books: list[Book]
+    holders: dict[str, list[str]]
+
+
+def portfolio(positions: list[dict], today: date, names: dict | None = None) -> Portfolio:
+    """Fold every account into one book per underlying.
+
+    Option lots of the same contract and side add. Futures add the same way,
+    including a future held by an account that itself has no option, because
+    that future still hedges the parent book. Holders are the accounts that
+    actually hold the option.
+    """
+    names = names or {}
+    spot_of, spellings, by_account = _ingest(positions)
+    by_books: dict[str, list[Book]] = {}
+    for account, groups in by_account.items():
+        made = _books_from(groups, spot_of, spellings, today, names)
+        if made:
+            by_books[account] = made
+    merged: dict[str, dict[tuple, _Pile]] = {"opt": {}, "fut": {}}
+    holders: dict[str, list[str]] = {}
+    for account, groups in by_account.items():
+        seen: set[str] = set()
+        for pile in groups["opt"].values():
+            seen.add(pile.parsed.underlying.lower())
+            _pour(merged["opt"], pile)
+        for pile in groups["fut"].values():
+            _pour(merged["fut"], pile)
+        for key in seen:
+            holders.setdefault(key, []).append(account)
+    for names_held in holders.values():
+        names_held.sort(key=str.casefold)
+    parent = _books_from(merged, spot_of, spellings, today, names)
+    accounts = sorted(by_books, key=str.casefold)
+    return Portfolio(accounts, by_books, parent, holders)
 
 
 def _auto_key(books: list[Book]) -> str:
@@ -2002,6 +2069,488 @@ def _view_sig(books: list[Book], account: str, picked: str) -> tuple:
     return tuple(parts)
 
 
+def _portfolio_note(books: list[Book], shock: Shock) -> str:
+    bits = []
+    if len(books) > 1 and shock.priced:
+        top = max(books, key=lambda book: abs(book.shock.vega_yuan))
+        total = sum(abs(book.shock.vega_yuan) for book in books)
+        if total > 0.5:
+            share = abs(top.shock.vega_yuan) / total * 100
+            bits.append(f"Vega 最集中在 {top.underlying}，占 {share:.0f}%")
+    fut_lots = sum(book.fut_lots for book in books)
+    fut_yuan = sum(book.fut_yuan for book in books)
+    if abs(fut_lots) > 1e-9:
+        bits.append(f"期货合计{_fut_words(fut_lots)}，没有算进四项，涨 1% 约 {_signed_money(fut_yuan)}")
+    if shock.priced == 0 and shock.skipped:
+        bits.append("希腊值暂缺。需要对应期货的最新价，以及还能算出隐含波动的报价。")
+    elif shock.skipped:
+        bits.append(f"{shock.skipped} 笔没有算进四项。")
+    return " · ".join(bits)
+
+
+def _holder_label(holders: list[str]) -> str:
+    if len(holders) <= 1:
+        return holders[0] if holders else ""
+    return f"{len(holders)}户"
+
+
+def _risk_rows_from_books(books: list[Book], who_of) -> list[dict]:
+    rows = []
+    for book in books:
+        shock = book.shock
+        known = shock.priced > 0
+        detail = book.strategy or "自定义"
+        if known:
+            detail = f"Δ {_signed_lots(shock.delta_lots)} 手 · {detail}"
+        rows.append({
+            "name": book.underlying,
+            "who": who_of(book),
+            "detail": detail,
+            "delta": shock.delta_yuan if known else None,
+            "vega": shock.vega_yuan if known else None,
+            "theta": shock.theta_yuan if known else None,
+            "gamma": shock.gamma_yuan if known else None,
+        })
+    return rows
+
+
+def _account_rows(view: Portfolio) -> list[dict]:
+    ranked = []
+    for account in view.accounts:
+        books = view.by_account[account]
+        shock = sum_shocks(books)
+        ranked.append((abs(shock.vega_yuan), abs(shock.delta_yuan), account, books, shock))
+    ranked.sort(key=lambda item: (-item[0], -item[1], item[2].casefold()))
+    rows = []
+    for _vega, _delta, account, books, shock in ranked:
+        known = shock.priced > 0
+        names = [book.underlying for book in books]
+        detail = "、".join(names[:4])
+        if len(names) > 4:
+            detail += "…"
+        if known:
+            detail = f"Δ {_signed_lots(shock.delta_lots)} 手 · {detail}"
+        rows.append({
+            "name": account,
+            "who": f"{len(books)}个",
+            "detail": detail,
+            "delta": shock.delta_yuan if known else None,
+            "vega": shock.vega_yuan if known else None,
+            "theta": shock.theta_yuan if known else None,
+            "gamma": shock.gamma_yuan if known else None,
+        })
+    return rows
+
+
+def _portfolio_sig(view: Portfolio) -> tuple:
+    parts: list = [tuple(view.accounts)]
+    for book in view.books:
+        shock = book.shock
+        parts.append((
+            book.key,
+            book.strategy,
+            tuple(view.holders.get(book.key, ())),
+            round(shock.delta_lots, 3),
+            round(shock.delta_yuan, 1),
+            round(shock.vega_yuan, 1),
+            round(shock.theta_yuan, 1),
+            round(shock.gamma_yuan, 1),
+            None if shock.mtm is None else round(shock.mtm, 1),
+            round(book.fut_lots, 3),
+            shock.priced,
+        ))
+    return tuple(parts)
+
+
+class _Tiles(tk.Frame):
+    """Five headlines for the whole option book."""
+
+    def __init__(self, master, palette: dict):
+        super().__init__(master, bg=palette["BG"])
+        self._palette = dict(palette)
+        self._cards: list[tk.Frame] = []
+        self._names: list[tk.Label] = []
+        self._values: list[tk.Label] = []
+        self._hints: list[tk.Label] = []
+        titles = ("期权 Δ", "Vega", "Theta", "Gamma", "浮盈")
+        for index, title in enumerate(titles):
+            card = tk.Frame(self, bg=palette["PANEL"], highlightthickness=1, highlightbackground=palette["LINE"])
+            card.pack(side="left", fill="both", expand=True, padx=(0 if index == 0 else 6, 0))
+            name = tk.Label(card, text=title, bg=palette["PANEL"], fg=palette["MUTED"], font=("Microsoft YaHei UI", 8), anchor="w")
+            name.pack(fill="x", padx=10, pady=(6, 0))
+            value = tk.Label(card, text="—", bg=palette["PANEL"], fg=palette["INK"], font=("Microsoft YaHei UI", 13, "bold"), anchor="w")
+            value.pack(fill="x", padx=10)
+            hint = tk.Label(card, text="", bg=palette["PANEL"], fg=palette["MUTED"], font=("Microsoft YaHei UI", 8), anchor="w")
+            hint.pack(fill="x", padx=10, pady=(0, 6))
+            self._cards.append(card)
+            self._names.append(name)
+            self._values.append(value)
+            self._hints.append(hint)
+
+    def clear(self, palette: dict) -> None:
+        self.show(Shock(), palette, blank=True)
+
+    def show(self, shock: Shock, palette: dict, blank: bool = False) -> None:
+        self.apply_theme(palette)
+        specs = (
+            self._delta_tile(shock, blank),
+            self._money_tile(shock, "vega_yuan", "升 1 点", blank),
+            self._money_tile(shock, "theta_yuan", "过 1 日", blank),
+            self._money_tile(shock, "gamma_yuan", "曲率", blank),
+            self._mtm_tile(shock, blank),
+        )
+        for widget, (text, hint, color) in zip(self._values, specs):
+            widget.configure(text=text, fg=color)
+        for widget, (_text, hint, _color) in zip(self._hints, specs):
+            widget.configure(text=hint)
+
+    def _delta_tile(self, shock: Shock, blank: bool):
+        if blank or shock.priced == 0:
+            return "—", "涨 1%", self._palette["MUTED"]
+        text = f"{_signed_lots(shock.delta_lots)} 手"
+        hint = f"涨 1% {_signed_money(shock.delta_yuan)}"
+        return text, hint, _tone(self._palette, shock.delta_yuan)
+
+    def _money_tile(self, shock: Shock, key: str, hint: str, blank: bool):
+        if blank or shock.priced == 0:
+            return "—", hint, self._palette["MUTED"]
+        value = getattr(shock, key)
+        return _signed_money(value), hint, _tone(self._palette, value)
+
+    def _mtm_tile(self, shock: Shock, blank: bool):
+        if blank or shock.mtm is None:
+            return "—", "权利金 —", self._palette["MUTED"]
+        premium = "权利金 —" if shock.premium is None else f"权利金 {_signed_money(shock.premium)}"
+        return _signed_money(shock.mtm), premium, _tone(self._palette, shock.mtm)
+
+    def apply_theme(self, palette: dict) -> None:
+        self._palette = dict(palette)
+        self.configure(bg=palette["BG"])
+        for card, name, hint in zip(self._cards, self._names, self._hints):
+            card.configure(bg=palette["PANEL"], highlightbackground=palette["LINE"])
+            name.configure(bg=palette["PANEL"], fg=palette["MUTED"])
+            hint.configure(bg=palette["PANEL"], fg=palette["MUTED"])
+        for value in self._values:
+            value.configure(bg=palette["PANEL"])
+
+
+class RiskPane(tk.Frame):
+    """One row per contract or account. Bars share a zero so long and short compare."""
+
+    def __init__(self, master, name_header: str):
+        super().__init__(master, bg="#161b22")
+        self._name_header = name_header
+        self._palette: dict = {}
+        self._rows: list[dict] = []
+        self._message = ""
+        self._painting = False
+        self._seen = (0, 0)
+        self._font = tkfont.Font(family="Microsoft YaHei UI", size=9)
+        self._small = tkfont.Font(family="Microsoft YaHei UI", size=8)
+        self._head = tk.Canvas(self, height=22, highlightthickness=0, bd=0)
+        self._body = tk.Canvas(self, highlightthickness=0, bd=0)
+        self._head.pack(fill="x")
+        self._body.pack(fill="both", expand=True)
+        self._body.bind("<Configure>", self._resized)
+        self._body.bind("<MouseWheel>", self._wheel)
+
+    def body_width(self) -> int:
+        return self._body.winfo_width()
+
+    def show(self, rows: list[dict], palette: dict) -> None:
+        self._rows = rows
+        self._message = ""
+        self._palette = palette
+        self.redraw()
+
+    def show_message(self, text: str, palette: dict) -> None:
+        self._rows = []
+        self._message = text
+        self._palette = palette
+        self.redraw()
+
+    def apply_theme(self, palette: dict) -> None:
+        self._palette = palette
+        self.redraw()
+
+    def _resized(self, event) -> None:
+        if event.widget is not self._body:
+            return
+        size = (event.width, event.height)
+        if size == self._seen or event.width < 2:
+            return
+        self._seen = size
+        self.redraw()
+
+    def _wheel(self, event) -> None:
+        self._body.yview_scroll(int(-event.delta / 120), "units")
+
+    def redraw(self) -> None:
+        if self._painting:
+            return
+        self._painting = True
+        try:
+            self._draw()
+        finally:
+            self._painting = False
+
+    def _tracks(self, width: int):
+        left = 12
+        right = 12
+        gap = 8
+        gamma_w = 72 if width >= 760 else 0
+        name_w = 228
+
+        def track(name: float) -> float:
+            return (width - left - name - gamma_w - right - gap * 2) / 3
+
+        while name_w > 112 and track(name_w) < 96:
+            name_w -= 16
+        track_w = max(track(name_w), 36)
+        xs = [left + name_w + index * (track_w + gap) for index in range(3)]
+        return left, name_w, gamma_w, track_w, xs
+
+    def _paint_metric(self, x: float, mid: float, width: float, value: float | None, peak: float, colors: dict) -> None:
+        num_w = 64
+        bar_w = max(width - num_w, 8)
+        zero = x + bar_w / 2
+        self._body.create_line(zero, mid - 8, zero, mid + 8, fill=colors["LINE"])
+        if value is None:
+            self._body.create_text(x + width - 2, mid, text="暂缺", anchor="e", fill=colors["MUTED"], font=self._small)
+            return
+        if abs(value) >= 0.5 and peak > 0:
+            half = max(bar_w / 2 - 1, 1)
+            tip = zero + max(-1.0, min(1.0, value / peak)) * half
+            color = colors["UP"] if value > 0 else colors["DN"]
+            self._body.create_rectangle(min(zero, tip), mid - 5, max(zero, tip), mid + 5, fill=color, outline="")
+        self._body.create_text(x + width - 2, mid, text=_signed_money(value), anchor="e", fill=_tone(colors, value), font=self._small)
+
+    def _draw(self) -> None:
+        colors = self._palette or {
+            "PANEL": "#161b22", "INK": "#e7ebf0", "MUTED": "#8b95a7", "LINE": "#2c3440",
+            "ROW_ALT": "#1c232e", "UP": "#f05252", "DN": "#3dbe80",
+        }
+        panel = colors.get("PANEL", "#161b22")
+        self.configure(bg=panel)
+        self._head.configure(bg=panel)
+        self._body.configure(bg=panel)
+        self._head.delete("all")
+        self._body.delete("all")
+        width = max(self._body.winfo_width(), 1)
+        height = max(self._body.winfo_height(), 1)
+        if width < 40:
+            return
+        left, name_w, gamma_w, track_w, xs = self._tracks(width)
+        self._head.create_text(left, 12, text=self._name_header, anchor="w", fill=colors["MUTED"], font=self._small)
+        for title, x in zip(("Δ 涨1%", "Vega", "Theta"), xs):
+            self._head.create_text(x, 12, text=title, anchor="w", fill=colors["MUTED"], font=self._small)
+        if gamma_w:
+            self._head.create_text(width - 12, 12, text="Γ", anchor="e", fill=colors["MUTED"], font=self._small)
+        if self._message or not self._rows:
+            self._body.create_text(width / 2, max(height / 2, 24), text=self._message or "没有期权", fill=colors["MUTED"], font=self._font)
+            self._body.configure(scrollregion=(0, 0, width, height))
+            return
+        peaks = []
+        for key in ("delta", "vega", "theta"):
+            values = [abs(row[key]) for row in self._rows if row.get(key) is not None]
+            peaks.append(max(values) if values else 1.0)
+        row_h = 44
+        y = 2
+        for index, row in enumerate(self._rows):
+            if index % 2 == 1:
+                self._body.create_rectangle(4, y, width - 4, y + row_h - 2, fill=colors.get("ROW_ALT", panel), outline="")
+            who = row.get("who") or ""
+            who_w = self._small.measure(who) + 8 if who else 0
+            name = _fit(self._font, row.get("name") or "", max(name_w - who_w - 4, 24))
+            self._body.create_text(left, y + 13, text=name, anchor="w", fill=colors["INK"], font=self._font)
+            if who:
+                self._body.create_text(left + self._font.measure(name) + 6, y + 13, text=who, anchor="w", fill=colors["MUTED"], font=self._small)
+            detail = _fit(self._small, row.get("detail") or "", max(name_w - 4, 24))
+            self._body.create_text(left, y + 31, text=detail, anchor="w", fill=colors["MUTED"], font=self._small)
+            for key, x, peak in zip(("delta", "vega", "theta"), xs, peaks):
+                self._paint_metric(x, y + 16, track_w, row.get(key), peak, colors)
+            if gamma_w:
+                gamma = row.get("gamma")
+                if gamma is None:
+                    text, color = "—", colors["MUTED"]
+                else:
+                    text, color = _signed_money(gamma), _tone(colors, gamma)
+                self._body.create_text(width - 12, y + 16, text=text, anchor="e", fill=color, font=self._small)
+            y += row_h
+        self._body.configure(scrollregion=(0, 0, width, max(y + 4, height)))
+
+
+class PortfolioPage(tk.Frame):
+    """母层观测 · 期权敞口. The whole filtered book, not one account's payoff."""
+
+    def __init__(self, master, palette: dict, names: dict | None = None):
+        super().__init__(master, bg=palette["BG"])
+        self.palette = dict(palette)
+        self._names = dict(names or {})
+        self._positions: list[dict] = []
+        self._ready = False
+        self._sig = None
+        self._queued = False
+        self._dirty = False
+        self._build()
+
+    def _build(self) -> None:
+        colors = self.palette
+        head = tk.Frame(self, bg=colors["BAR"])
+        head.pack(fill="x")
+        self._head = head
+        strip = tk.Frame(head, bg=colors["TEAL"], width=3)
+        strip.pack(side="left", fill="y")
+        self._strip = strip
+        self._meta = tk.Label(head, text="", bg=colors["BAR"], fg=colors["MUTED"], font=("Microsoft YaHei UI", 9))
+        self._meta.pack(side="right", padx=14)
+        titles = tk.Frame(head, bg=colors["BAR"])
+        titles.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        self._titles = titles
+        self._title = tk.Label(
+            titles, text="期权敞口", bg=colors["BAR"], fg=colors["INK"],
+            font=("Microsoft YaHei UI", 12, "bold"), anchor="w",
+        )
+        self._title.pack(anchor="w")
+        self._sub = tk.Label(
+            titles,
+            text="当前筛选里的账户合成一本。金额是整本期权的风险，条的长短是这项在各合约或各账户之间的相对大小。四项不含期货。红为盈，绿为亏。",
+            bg=colors["BAR"], fg=colors["MUTED"], font=("Microsoft YaHei UI", 9),
+            anchor="w", justify="left", wraplength=880,
+        )
+        self._sub.pack(anchor="w", fill="x")
+        self._tiles = _Tiles(self, colors)
+        self._tiles.pack(fill="x", padx=8, pady=(8, 2))
+        self._note = tk.Label(
+            self, text="", bg=colors["BG"], fg=colors["MUTED"],
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=880, padx=4,
+        )
+        self._note.pack(fill="x", padx=12, pady=(0, 4))
+        body = tk.Frame(self, bg=colors["BG"])
+        body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self._body = body
+        self._contract_card, self._contract_cap, self._contract_title, self._contract_hint, self._contracts = self._section(
+            body, "按合约", "同一标的已合并，按 |Vega| 排序", "合约",
+        )
+        self._account_card, self._account_cap, self._account_title, self._account_hint, self._accounts = self._section(
+            body, "按账户", "各账户单独计算，按 |Vega| 排序", "账户",
+        )
+        self._contract_card.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
+        self._account_card.grid(row=1, column=0, sticky="nsew")
+        body.grid_rowconfigure(0, weight=3)
+        body.grid_rowconfigure(1, weight=2)
+        body.grid_columnconfigure(0, weight=1)
+        self.bind("<Configure>", self._reflow)
+
+    def _section(self, parent, title: str, hint: str, header: str):
+        colors = self.palette
+        card = tk.Frame(parent, bg=colors["PANEL"], highlightthickness=1, highlightbackground=colors["LINE"])
+        cap = tk.Frame(card, bg=colors["PANEL"])
+        cap.pack(fill="x", padx=10, pady=(6, 0))
+        label = tk.Label(cap, text=title, bg=colors["PANEL"], fg=colors["INK"], font=("Microsoft YaHei UI", 10, "bold"), anchor="w")
+        label.pack(side="left")
+        note = tk.Label(cap, text=hint, bg=colors["PANEL"], fg=colors["MUTED"], font=("Microsoft YaHei UI", 8), anchor="w")
+        note.pack(side="left", padx=(8, 0))
+        pane = RiskPane(card, header)
+        pane.pack(fill="both", expand=True, padx=2, pady=(0, 4))
+        return card, cap, label, note, pane
+
+    def _reflow(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        width = max(self.winfo_width() - 36, 240)
+        self._sub.configure(wraplength=width)
+        self._note.configure(wraplength=width)
+
+    def apply_theme(self, palette: dict) -> None:
+        self.palette = dict(palette)
+        colors = self.palette
+        self.configure(bg=colors["BG"])
+        for widget in (self._head, self._titles):
+            widget.configure(bg=colors["BAR"])
+        self._strip.configure(bg=colors["TEAL"])
+        self._title.configure(bg=colors["BAR"], fg=colors["INK"])
+        self._sub.configure(bg=colors["BAR"], fg=colors["MUTED"])
+        self._meta.configure(bg=colors["BAR"], fg=colors["MUTED"])
+        self._note.configure(bg=colors["BG"], fg=colors["MUTED"])
+        self._body.configure(bg=colors["BG"])
+        for card, cap, title, hint in (
+            (self._contract_card, self._contract_cap, self._contract_title, self._contract_hint),
+            (self._account_card, self._account_cap, self._account_title, self._account_hint),
+        ):
+            card.configure(bg=colors["PANEL"], highlightbackground=colors["LINE"])
+            cap.configure(bg=colors["PANEL"])
+            title.configure(bg=colors["PANEL"], fg=colors["INK"])
+            hint.configure(bg=colors["PANEL"], fg=colors["MUTED"])
+        self._tiles.apply_theme(colors)
+        self._sig = None
+        if self.winfo_ismapped():
+            self._refresh()
+        else:
+            self._contracts.apply_theme(colors)
+            self._accounts.apply_theme(colors)
+
+    def notify_shown(self) -> None:
+        self._sig = None
+        self._refresh()
+        self.after(40, self._reflow)
+
+    def feed(self, positions: list[dict], ready: bool = False) -> None:
+        self._positions = positions or []
+        self._ready = ready
+        self._dirty = True
+        try:
+            if self.winfo_ismapped() and not self._queued:
+                self._queued = True
+                self.after(200, self._flush)
+        except tk.TclError:
+            return
+
+    def _flush(self) -> None:
+        self._queued = False
+        if not self.winfo_exists() or not self._dirty or not self.winfo_ismapped():
+            return
+        self._dirty = False
+        self._refresh()
+
+    def _refresh(self) -> None:
+        try:
+            view = portfolio(self._positions, date.today(), self._names)
+        except Exception:
+            LOG.exception("portfolio assemble")
+            return
+        if not self._ready and not view.books:
+            self._render_empty("正在读取融航…")
+            return
+        if not view.books:
+            self._render_empty("当前筛选里没有期权持仓")
+            return
+        sig = _portfolio_sig(view)
+        if sig == self._sig and self._contracts.body_width() > 40:
+            return
+        self._sig = sig
+        self._render(view)
+
+    def _render_empty(self, message: str) -> None:
+        self._sig = None
+        self._meta.configure(text="")
+        self._tiles.clear(self.palette)
+        self._note.configure(text="")
+        self._contracts.show_message(message, self.palette)
+        self._accounts.show_message(message, self.palette)
+
+    def _render(self, view: Portfolio) -> None:
+        shock = sum_shocks(view.books)
+        self._meta.configure(text=f"{len(view.accounts)} 户 · {len(view.books)} 个合约")
+        self._tiles.show(shock, self.palette)
+        self._note.configure(text=_portfolio_note(view.books, shock))
+        self._contracts.show(
+            _risk_rows_from_books(view.books, lambda book: _holder_label(view.holders.get(book.key, []))),
+            self.palette,
+        )
+        self._accounts.show(_account_rows(view), self.palette)
+
+
 def _check(condition: bool, message: str) -> None:
     if not condition:
         raise SystemExit(message)
@@ -2101,6 +2650,28 @@ def self_check() -> None:
     ], today, names).books["rx008"][0]
     _check(condor.strategy == "铁鹰", condor.strategy)
 
+    view = portfolio(model + wide, today, names)
+    _check(view.accounts == ["rx001", "rx002", "rx003", "rx004"], f"parent accounts {view.accounts}")
+    parent_rb = next(book for book in view.books if book.key == "rb2701")
+    parent_lots = sum(leg.lots for leg in parent_rb.options)
+    _check(parent_lots == 7, f"merged lots {parent_lots}")
+    _check(abs(parent_rb.fut_lots + 1) < 1e-9, f"merged futures {parent_rb.fut_lots}")
+    _check(view.holders["rb2701"] == ["rx001", "rx003", "rx004"], f"holders {view.holders['rb2701']}")
+    _check(view.holders["m2605"] == ["rx002"], f"m holders {view.holders['m2605']}")
+    parent_if = next(book for book in view.books if book.key == "if2603")
+    _check(abs(parent_if.fut_lots - 1) < 1e-9, f"index future folded in {parent_if.fut_lots}")
+    _check(view.holders["if2603"] == ["rx001"], f"index holders {view.holders['if2603']}")
+    child_vega = 0.0
+    child_delta = 0.0
+    for books in view.by_account.values():
+        for book in books:
+            if book.key != "rb2701":
+                continue
+            child_vega += book.shock.vega_yuan
+            child_delta += book.shock.delta_lots
+    _check(abs(parent_rb.shock.vega_yuan - child_vega) < 1.0, f"vega add {parent_rb.shock.vega_yuan} vs {child_vega}")
+    _check(abs(parent_rb.shock.delta_lots - child_delta) < 1e-6, f"delta add {parent_rb.shock.delta_lots} vs {child_delta}")
+
     import tkinter as tk
 
     palette = {
@@ -2139,13 +2710,37 @@ def self_check() -> None:
     _check(page._account == "rx003", f"one pick switches, got {page._account}")
     _check(page._acct_btn.cget("text").startswith("rx003"), page._acct_btn.cget("text"))
     page._release_account_click()
+
+    board = PortfolioPage(root, palette, names)
+    board.feed(model + wide, ready=True)
+    board._refresh()
+    _check(board._contracts._rows[0]["name"] == view.books[0].underlying, board._contracts._rows[0]["name"])
+    rb_row = next(row for row in board._contracts._rows if row["name"] == parent_rb.underlying)
+    _check(rb_row["who"] == "3户", rb_row["who"])
+    m_row = next(row for row in board._contracts._rows if row["name"] == "M2605")
+    _check(m_row["who"] == "rx002", m_row["who"])
+    _check(len(board._accounts._rows) == 4, f"accounts drawn {len(board._accounts._rows)}")
+    _check("手" in board._tiles._values[0].cget("text"), board._tiles._values[0].cget("text"))
+    board._contracts._body.winfo_width = lambda: 980
+    board._contracts._body.winfo_height = lambda: 260
+    board._contracts.redraw()
+    board._accounts._body.winfo_width = lambda: 980
+    board._accounts._body.winfo_height = lambda: 180
+    board._accounts.redraw()
+    _check(len(board._contracts._body.find_all()) > 8, "portfolio contracts did not draw")
+    _check(len(board._contracts._head.find_all()) > 2, "portfolio headers did not draw")
+    _check(len(board._accounts._body.find_all()) > 8, "portfolio accounts did not draw")
+    board.feed([], ready=True)
+    board._refresh()
+    _check(board._contracts._message == "当前筛选里没有期权持仓", board._contracts._message)
     root.destroy()
     print(
         "exposure ok "
         f"delta {near.shock.delta_yuan:.0f} "
         f"theta {near.shock.theta_yuan:.0f} "
         f"vega {near.shock.vega_yuan:.0f} "
-        f"gamma {near.shock.gamma_yuan:.0f}"
+        f"gamma {near.shock.gamma_yuan:.0f} "
+        f"parent {parent_rb.shock.vega_yuan:.0f}"
     )
 
 

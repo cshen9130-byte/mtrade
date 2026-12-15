@@ -627,8 +627,18 @@ class PieView(tk.Canvas):
         self._title_font = tkfont.Font(family="Microsoft YaHei UI", size=9, weight="bold")
         self.bind("<Configure>", lambda _event: self._render())
         self.bind("<MouseWheel>", self._wheel)
-        self.bind("<Enter>", lambda _event: self.focus_set())
+        self.bind("<Enter>", self._take_focus)
         self.configure(takefocus=True)
+
+    def _take_focus(self, _event=None) -> None:
+        # A filter menu has the grab while it is open. Taking focus here
+        # makes Windows treat the pointer as outside, and the menu closes.
+        try:
+            if self.grab_current() is not None:
+                return
+        except tk.TclError:
+            return
+        self.focus_set()
 
     def apply_theme(self, palette: dict) -> None:
         self.palette = palette
@@ -839,13 +849,16 @@ class VarPage(tk.Frame):
         self._product_tools = tk.Frame(tools, bg=colors["PANEL"])
         self._product_tools.pack(side="left")
         self._account_tools = tk.Frame(tools, bg=colors["PANEL"])
-        self._sort_box = self._combo(self._product_tools, "排序", self._sort, [label for label, _key in SORTS], 16)
-        self._cat_box = self._combo(self._product_tools, "类别", self._cat, ["全部", "商品", "股指", "国债"], 6)
-        self._sector_box = self._combo(self._product_tools, "板块", self._sector, ["全部"], 8)
-        self._dir_box = self._combo(self._product_tools, "方向", self._dir, ["全部", "多", "空"], 4)
-        self._acct_sort_box = self._combo(
-            self._account_tools, "排序", self._acct_sort, [label for label, _key in ACCT_SORTS], 16,
-        )
+        self._menus: list[tk.Menu] = []
+        self._picker_shells: list[tk.Frame] = []
+        self._picker_inners: list[tk.Frame] = []
+        self._picker_values: list[tk.Label] = []
+        self._picker_arrows: list[tk.Label] = []
+        self._picker(self._product_tools, "排序", self._sort, [label for label, _key in SORTS], 16)
+        self._picker(self._product_tools, "类别", self._cat, ["全部", "商品", "股指", "国债"], 6)
+        self._sector_menu = self._picker(self._product_tools, "板块", self._sector, ["全部"], 8)
+        self._picker(self._product_tools, "方向", self._dir, ["全部", "多", "空"], 4)
+        self._picker(self._account_tools, "排序", self._acct_sort, [label for label, _key in ACCT_SORTS], 16)
         for variable in (self._sort, self._cat, self._sector, self._dir):
             variable.trace_add("write", self._filters_changed)
         self._acct_sort.trace_add("write", self._account_sort_changed)
@@ -854,8 +867,8 @@ class VarPage(tk.Frame):
         grid.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         self._grid = grid
         self._list = tk.Canvas(grid, bg=colors["PANEL"], highlightthickness=0, bd=0)
-        self._vsb = tk.Scrollbar(grid, orient="vertical", command=self._list.yview)
-        self._hsb = tk.Scrollbar(grid, orient="horizontal", command=self._list.xview)
+        self._vsb = ttk.Scrollbar(grid, orient="vertical", command=self._list.yview)
+        self._hsb = ttk.Scrollbar(grid, orient="horizontal", command=self._list.xview)
         self._list.configure(yscrollcommand=self._vsb.set, xscrollcommand=self._hsb.set)
         self._list.grid(row=0, column=0, sticky="nsew")
         self._vsb.grid(row=0, column=1, sticky="ns")
@@ -869,7 +882,7 @@ class VarPage(tk.Frame):
         self._list.bind("<ButtonRelease-1>", self._drag_end)
         self._list.bind("<Motion>", self._hover)
         self._list.bind("<MouseWheel>", self._list_wheel)
-        self._list.bind("<Enter>", lambda _event: self._list.focus_set())
+        self._list.bind("<Enter>", self._focus_list)
         self._list.configure(takefocus=True)
 
         foot = tk.Frame(left, bg=colors["PANEL"])
@@ -906,15 +919,78 @@ class VarPage(tk.Frame):
         button.pack(side="left", padx=(6, 0))
         return button
 
-    def _combo(self, parent, caption: str, variable: tk.StringVar, values: list[str], width: int) -> ttk.Combobox:
+    def _picker(self, parent, caption: str, variable: tk.StringVar, values: list[str], width: int) -> tk.Menu:
+        """A caption and a menu. Posted after the click, or Windows closes it."""
         colors = self.palette
         tk.Label(parent, text=caption, bg=colors["PANEL"], fg=colors["MUTED"], font=self._font).pack(side="left", padx=(10, 4))
-        box = ttk.Combobox(
-            parent, textvariable=variable, values=values, width=width,
-            state="readonly", style="Desk.TCombobox", font=self._font,
+        shell = tk.Frame(parent, bg=colors["LINE"], padx=1, pady=1, cursor="hand2")
+        shell.pack(side="left")
+        inner = tk.Frame(shell, bg=colors["FIELD"], cursor="hand2")
+        inner.pack()
+        value = tk.Label(
+            inner, textvariable=variable, width=width, anchor="w",
+            bg=colors["FIELD"], fg=colors["INK"], font=self._font, padx=6, pady=2, cursor="hand2",
         )
-        box.pack(side="left")
-        return box
+        arrow = tk.Label(
+            inner, text="▾", bg=colors["FIELD"], fg=colors["MUTED"],
+            font=self._small, padx=4, cursor="hand2",
+        )
+        value.pack(side="left")
+        arrow.pack(side="left")
+        menu = tk.Menu(shell, tearoff=0)
+        self._set_menu(menu, variable, values)
+        self._menus.append(menu)
+        self._picker_shells.append(shell)
+        self._picker_inners.append(inner)
+        self._picker_values.append(value)
+        self._picker_arrows.append(arrow)
+        for widget in (shell, inner, value, arrow):
+            widget.bind("<Button-1>", lambda _event, button=shell, pop=menu: self._post_menu(button, pop))
+        return menu
+
+    def _set_menu(self, menu: tk.Menu, variable: tk.StringVar, values: list[str]) -> None:
+        menu.delete(0, "end")
+        for item in values:
+            menu.add_command(label=item, command=lambda chosen=item, var=variable: self._pick(var, chosen))
+        self._paint_menu(menu)
+
+    def _pick(self, variable: tk.StringVar, value: str) -> None:
+        if variable.get() != value:
+            variable.set(value)
+
+    def _paint_menu(self, menu: tk.Menu) -> None:
+        colors = self.palette
+        menu.configure(
+            bg=colors["PANEL"], fg=colors["INK"],
+            activebackground=colors["PICK"], activeforeground=colors["INK"],
+            bd=0, font=self._font,
+        )
+
+    def _post_menu(self, button: tk.Frame, menu: tk.Menu) -> None:
+        # The mouse-up of this click is still queued. Posting now makes
+        # Windows treat that release as a click outside, and the list vanishes.
+        self.after_idle(lambda: self._post_menu_now(button, menu))
+
+    def _post_menu_now(self, button: tk.Frame, menu: tk.Menu) -> None:
+        try:
+            if not button.winfo_exists() or menu.index("end") is None:
+                return
+            menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        except tk.TclError:
+            return
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def _focus_list(self, _event=None) -> None:
+        try:
+            if self.grab_current() is not None:
+                return
+        except tk.TclError:
+            return
+        self._list.focus_set()
 
     def notify_shown(self) -> None:
         self.after(60, self._place_sash)
@@ -1111,8 +1187,10 @@ class VarPage(tk.Frame):
             self._redraw()
 
     def _query_typed(self, _event) -> None:
-        if self._mute or self._view_mode != "account":
+        if self._mute:
             return
+        if self._view_mode == "product":
+            self._hit_prod = ""
         if self.winfo_ismapped():
             self._redraw()
 
@@ -1183,14 +1261,32 @@ class VarPage(tk.Frame):
                 found.append(sector)
         found.sort()
         values = ["全部", *found]
-        self._sector_box.configure(values=values)
+        self._set_menu(self._sector_menu, self._sector, values)
         if self._sector.get() not in values:
             self._mute = True
             self._sector.set("全部")
             self._mute = False
             self._order_dirty = True
 
+    def _product_filtered(self) -> bool:
+        return (
+            self._cat.get() != "全部"
+            or self._sector.get() != "全部"
+            or self._dir.get() != "全部"
+            or bool(self._query.get().strip())
+        )
+
+    def _query_match(self, row: dict) -> bool:
+        raw = self._query.get().strip()
+        if not raw:
+            return True
+        key = raw.upper()
+        label = _prod_label(row["prod"])
+        return key in row["prod"].upper() or raw in label or key in label.upper()
+
     def _keeps(self, row: dict) -> bool:
+        if not self._query_match(row):
+            return False
         category = self._cat.get()
         if category != "全部" and PROD_CAT.get(row["prod"], "其他") != category:
             return False
@@ -1300,10 +1396,7 @@ class VarPage(tk.Frame):
         self._model_label.configure(text=note)
 
     def _paint_footer(self, rows: list[dict], var_value: int) -> None:
-        filtered = (
-            self._view_mode != "account"
-            and (self._cat.get() != "全部" or self._sector.get() != "全部" or self._dir.get() != "全部")
-        )
+        filtered = self._view_mode != "account" and self._product_filtered()
         net = sum(row["mv"] for row in rows)
         suffix = "（当前筛选）" if filtered else ""
         self._net_label.configure(text=f"组合净市值{suffix}： {_comma(net)}")
@@ -1416,6 +1509,16 @@ class VarPage(tk.Frame):
                 if isinstance(child, tk.Label):
                     child.configure(bg=colors["PANEL"], fg=colors["MUTED"])
         self._query_label.configure(bg=colors["PANEL"], fg=colors["MUTED"])
+        for shell in self._picker_shells:
+            shell.configure(bg=colors["LINE"])
+        for inner in self._picker_inners:
+            inner.configure(bg=colors["FIELD"])
+        for value in self._picker_values:
+            value.configure(bg=colors["FIELD"], fg=colors["INK"])
+        for arrow in self._picker_arrows:
+            arrow.configure(bg=colors["FIELD"], fg=colors["MUTED"])
+        for menu in self._menus:
+            self._paint_menu(menu)
 
     def _paint_view(self) -> None:
         colors = self.palette
@@ -1463,7 +1566,12 @@ class VarPage(tk.Frame):
         self._bar_box = (bar_left, bar_right)
         scale = self._bar_scale()
         if not rows:
-            message = "正在读取融航…" if not self._ready else "暂无期货持仓"
+            if not self._ready and not self._book:
+                message = "正在读取融航…"
+            elif self._product_filtered():
+                message = "没有符合筛选的品种"
+            else:
+                message = "暂无期货持仓"
             canvas.create_text(16, 24, text=message, anchor="w", fill=colors["MUTED"], font=self._font)
             canvas.configure(scrollregion=(0, 0, content_w, 48))
             return
@@ -1507,7 +1615,12 @@ class VarPage(tk.Frame):
         self._bar_box = (bar_left, bar_right)
         rows = self._visible_accounts()
         if not rows:
-            message = "正在读取融航…" if not self._ready else "暂无账户保证金"
+            if self._query.get().strip():
+                message = "没有符合筛选的账户"
+            elif not self._ready:
+                message = "正在读取融航…"
+            else:
+                message = "暂无账户保证金"
             canvas.create_text(16, 24, text=message, anchor="w", fill=colors["MUTED"], font=self._font)
             canvas.configure(scrollregion=(0, 0, content_w, 48))
             return

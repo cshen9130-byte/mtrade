@@ -99,9 +99,28 @@ THEMES = {
 }
 
 
+def prefer_app_theme(dark: bool) -> None:
+    """Ask Windows to draw native menus in the same mode as the desk."""
+    if sys.platform != "win32":
+        return
+    try:
+        uxtheme = ctypes.windll.uxtheme
+        set_mode = uxtheme[135]
+        set_mode.argtypes = [ctypes.c_int]
+        set_mode.restype = ctypes.c_int
+        set_mode(2 if dark else 3)
+        flush = uxtheme[136]
+        flush.argtypes = []
+        flush.restype = None
+        flush()
+    except Exception:
+        logging.exception("menu theme")
+
+
 def use_theme(name: str) -> None:
     palette = THEMES[name]
     globals().update(palette)
+    prefer_app_theme(name == "dark")
 
 
 def load_theme() -> str:
@@ -149,7 +168,88 @@ def save_watch(accounts: list[str]) -> None:
         logging.exception("could not save watch list")
 
 
+WATCH_LISTS_FILE = app_paths.data_dir() / "watch_lists.json"
+
+
+def load_watch_lists() -> dict[str, list[str]]:
+    try:
+        raw = json.loads(WATCH_LISTS_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    lists = raw.get("lists", {})
+    if not isinstance(lists, dict):
+        return {}
+    cleaned: dict[str, list[str]] = {}
+    for key, accounts in lists.items():
+        title = str(key).strip()
+        if not title or not isinstance(accounts, list):
+            continue
+        seen: set[str] = set()
+        names: list[str] = []
+        for item in accounts:
+            name = str(item).strip()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+        cleaned[title] = names
+    return cleaned
+
+
+def save_watch_lists(lists: dict[str, list[str]]) -> bool:
+    payload = json.dumps({"lists": lists}, ensure_ascii=False, indent=2) + "\n"
+    path = WATCH_LISTS_FILE
+    tmp = path.with_suffix(".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        logging.exception("could not save watch lists")
+        return False
+    return True
+
+
 use_theme("light")
+
+
+def _mix(a: str, b: str, t: float) -> str:
+    def channel(color: str, index: int) -> int:
+        return int(color[index:index + 2], 16)
+
+    left, right = a.lstrip("#"), b.lstrip("#")
+    parts = [int(channel(left, i) * (1 - t) + channel(right, i) * t) for i in (0, 2, 4)]
+    return "#{:02x}{:02x}{:02x}".format(*parts)
+
+
+def _colorref(hex_color: str) -> int:
+    color = hex_color.lstrip("#")
+    red, green, blue = int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
+    return red | (green << 8) | (blue << 16)
+
+
+def paint_caption(widget: tk.Misc, dark: bool) -> None:
+    """Match the window frame to the desk. Windows otherwise keeps a light title bar."""
+    if sys.platform != "win32":
+        return
+    try:
+        widget.update_idletasks()
+        hwnd = ctypes.windll.user32.GetAncestor(int(widget.winfo_id()), 2)
+        if not hwnd:
+            return
+        dwm = ctypes.windll.dwmapi
+        flag = ctypes.c_int(1 if dark else 0)
+        # 20 is the current immersive-dark attribute; 19 is the older one.
+        for attr in (20, 19):
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(flag), ctypes.sizeof(flag))
+        caption = ctypes.c_int(_colorref(BAR))
+        text = ctypes.c_int(_colorref(INK))
+        border = ctypes.c_int(_colorref(BAR if dark else LINE))
+        for attr, color in ((35, caption), (36, text), (34, border)):
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(color), ctypes.sizeof(color))
+    except Exception:
+        logging.exception("caption color")
 
 
 def enable_dpi() -> None:
@@ -251,20 +351,14 @@ def _previous_business_day(iso: str) -> str:
     return day.isoformat()
 
 
-def _session_day(fills: list[dict]) -> str:
-    """Session day from a position-detail row, when that day is current."""
-    clock = _clock_session_day()
-    counts: dict[str, int] = {}
-    for row in fills:
-        raw = str(row.get("trading_day") or "")
-        if len(raw) == 8 and raw.isdigit() and raw.startswith("20"):
-            counts[raw] = counts.get(raw, 0) + 1
-    if counts:
-        raw = max(counts, key=lambda item: (counts[item], item))
-        found = _trade_day(raw)
-        if found == clock or found == _previous_business_day(clock):
-            return found
-    return clock
+def _session_day(_fills: list[dict] | None = None) -> str:
+    """Current trading day for lots the settlement book does not name.
+
+    Position-detail rows keep yesterday's settlement day until the client
+    rolls that field. Accepting it moved every open from this session onto
+    yesterday, so 成交日期 never listed today.
+    """
+    return _clock_session_day()
 
 
 def _usable_price(value) -> float:
@@ -370,7 +464,9 @@ def _statement_sources(pos: dict, opens: dict | None, trading_day: str) -> tuple
     """Fills from memory missed this row. Use the settlement open date.
 
     A contract on a statement account that the statement does not list was
-    opened after that statement, so its date is the current trading day.
+    opened after that statement. 今仓 is this session: those lots take
+    `trading_day`. A carried position (今仓 0) keeps the previous session,
+    so a missing statement row is not relabeled as today.
     """
     if opens is None:
         return [None], ""
@@ -380,32 +476,43 @@ def _statement_sources(pos: dict, opens: dict | None, trading_day: str) -> tuple
     hedge = pos.get("hedge") or ""
     live = int(pos.get("volume") or 0)
     today = pos.get("today") if pos.get("today_known") else None
+    today_n = int(today) if today is not None else None
     on_statement = any(key[0] == account for key in opens)
     hit = _statement_hit(opens, account, instrument, side, hedge) if on_statement else None
+    prior = _previous_business_day(trading_day) if trading_day else ""
     if hit and hit["volume"] == live:
+        if today_n and trading_day and today_n == live and hit["date"] != trading_day:
+            return [None], trading_day
+        if hit["date"] and today_n and trading_day and today_n < live and hit["date"] != trading_day:
+            return _date_slices(pos, [(hit["date"], live - today_n), (trading_day, today_n)]), ""
         if hit["date"]:
             return [None], hit["date"]
         parts = _merge_parts(hit["parts"])
         if parts:
             return _date_slices(pos, parts), ""
-    if on_statement and hit is None and trading_day:
-        return [None], trading_day
-    if today is not None and int(today) == live and trading_day:
-        return [None], trading_day
     if (
         hit
-        and hit["date"]
-        and today is not None
+        and today_n
         and trading_day
-        and hit["volume"] + int(today) == live
-        and int(today) > 0
+        and hit["volume"] + today_n == live
         and hit["date"] != trading_day
     ):
-        parts = [(hit["date"], hit["volume"]), (trading_day, int(today))]
-        return _date_slices(pos, parts), ""
+        base = list(hit["parts"] or [])
+        if not base and hit["date"]:
+            base = [(hit["date"], hit["volume"])]
+        if base:
+            return _date_slices(pos, _merge_parts([*base, (trading_day, today_n)])), ""
     # A same-day open that was partly closed is still that open date.
-    if hit and hit["date"] and 0 < live < hit["volume"] and (today is None or int(today) == 0):
+    if hit and hit["date"] and 0 < live < hit["volume"] and (today_n is None or today_n == 0):
         return [None], hit["date"]
+    if on_statement and hit is None and trading_day:
+        if today_n is not None and today_n <= 0 and prior:
+            return [None], prior
+        if today_n and today_n < live and prior:
+            return _date_slices(pos, [(prior, live - today_n), (trading_day, today_n)]), ""
+        return [None], trading_day
+    if today_n and today_n == live and trading_day:
+        return [None], trading_day
     return [None], ""
 
 
@@ -421,8 +528,9 @@ def build_option_rows(
 
     Fills in the risk client's memory are used when their lots add up to the
     live position. That book only holds the account last refreshed. The
-    settlement open dates cover the other accounts. A contract the statement
-    does not list was opened since then.
+    settlement open dates cover the other accounts. Lots marked 今仓, and a
+    contract the statement does not list, take the current trading day. A
+    carried position the statement missed stays on the previous session.
     """
     grouped: dict[tuple, list[dict]] = {}
     for fill in fills:
@@ -517,19 +625,28 @@ def build_option_rows(
     return rows
 
 
-class HBar(tk.Canvas):
-    """Horizontal thumb drawn by us, so it stays long and parks where it is released."""
+class SlimBar(tk.Canvas):
+    """Thin pill scrollbar. The native Windows bar stays light and keeps its arrows."""
 
-    def __init__(self, master, command):
-        super().__init__(master, height=8, bg=SCROLL, highlightthickness=0, bd=0)
+    _GAP = 3
+    _MIN = 28
+
+    def __init__(self, master, command, orient: str = "horizontal"):
+        self._orient = orient
         self._command = command
         self._first = 0.0
         self._span = 1.0
-        self._grab = None
-        self.bind("<Configure>", lambda _e: self.redraw())
+        self._grab: int | None = None
+        self._hover = False
+        thick = 12
+        opts = {"height": thick} if orient == "horizontal" else {"width": thick}
+        super().__init__(master, bg=SCROLL, highlightthickness=0, bd=0, **opts)
+        self.bind("<Configure>", lambda _event: self.redraw())
         self.bind("<Button-1>", self._press)
         self.bind("<B1-Motion>", self._drag)
         self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
 
     def set(self, first, last) -> None:
         self._first = min(max(float(first), 0.0), 1.0)
@@ -537,61 +654,427 @@ class HBar(tk.Canvas):
         if self._grab is None:
             self.redraw()
 
-    def _thumb_px(self, width: int) -> int:
-        if self._span >= 0.999 or self._span <= 0 or width <= 1:
-            return 0
-        # A short handle. The free track is what lets it stop in the middle.
-        return min(max(int(width * self._span), 72), 110)
+    def _along(self) -> int:
+        if self._orient == "horizontal":
+            return max(self.winfo_width(), 1)
+        return max(self.winfo_height(), 1)
 
-    def _layout(self, width: int) -> tuple[int, int]:
-        thumb = self._thumb_px(width)
+    def _thumb_px(self, span_px: int) -> int:
+        if self._span >= 0.999 or self._span <= 0 or span_px <= 1:
+            return 0
+        return min(max(int(span_px * self._span), self._MIN), span_px)
+
+    def _layout(self, span_px: int) -> tuple[int, int]:
+        thumb = self._thumb_px(span_px)
         if thumb <= 0:
             return 0, 0
-        travel = max(width - thumb, 1)
-        left = int(self._first / max(1.0 - self._span, 1e-6) * travel)
-        return min(max(left, 0), travel), thumb
+        travel = max(span_px - thumb, 1)
+        origin = int(self._first / max(1.0 - self._span, 1e-6) * travel)
+        return min(max(origin, 0), travel), thumb
 
-    def _paint_at(self, left: int, thumb: int) -> None:
+    def _thumb_color(self) -> str:
+        if self._hover or self._grab is not None:
+            return _mix(SCROLL_THUMB, INK, 0.45)
+        return SCROLL_THUMB
+
+    def _paint_at(self, origin: int, thumb: int) -> None:
         self.delete("thumb")
         if thumb <= 0:
             return
-        height = max(self.winfo_height(), 1)
-        self.create_rectangle(left, 2, left + thumb, height - 2, fill=SCROLL_THUMB, outline=SCROLL_THUMB, tags="thumb")
+        gap = self._GAP
+        color = self._thumb_color()
+        if self._orient == "horizontal":
+            x0, x1 = origin, origin + thumb
+            y0, y1 = gap, max(self.winfo_height(), 1) - gap
+        else:
+            y0, y1 = origin, origin + thumb
+            x0, x1 = gap, max(self.winfo_width(), 1) - gap
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return
+        self._pill(x0, y0, x1, y1, color)
+
+    def _pill(self, x0: float, y0: float, x1: float, y1: float, color: str) -> None:
+        short = min(x1 - x0, y1 - y0)
+        long = max(x1 - x0, y1 - y0)
+        if long <= short + 1:
+            self.create_oval(x0, y0, x1, y1, fill=color, outline=color, tags="thumb")
+            return
+        if (x1 - x0) <= (y1 - y0):
+            self.create_oval(x0, y0, x1, y0 + short, fill=color, outline=color, tags="thumb")
+            self.create_oval(x0, y1 - short, x1, y1, fill=color, outline=color, tags="thumb")
+            self.create_rectangle(x0, y0 + short / 2, x1, y1 - short / 2, fill=color, outline=color, tags="thumb")
+        else:
+            self.create_oval(x0, y0, x0 + short, y1, fill=color, outline=color, tags="thumb")
+            self.create_oval(x1 - short, y0, x1, y1, fill=color, outline=color, tags="thumb")
+            self.create_rectangle(x0 + short / 2, y0, x1 - short / 2, y1, fill=color, outline=color, tags="thumb")
 
     def redraw(self) -> None:
         if self._grab is not None:
             return
         self.configure(bg=SCROLL)
-        width = max(self.winfo_width(), 1)
-        left, thumb = self._layout(width)
-        self._paint_at(left, thumb)
+        origin, thumb = self._layout(self._along())
+        self._paint_at(origin, thumb)
+
+    def _pointer(self, event) -> int:
+        return event.x if self._orient == "horizontal" else event.y
 
     def _press(self, event) -> None:
-        width = max(self.winfo_width(), 1)
-        left, thumb = self._layout(width)
+        span_px = self._along()
+        origin, thumb = self._layout(span_px)
         if thumb <= 0:
             return
-        if left <= event.x <= left + thumb:
-            self._grab = event.x - left
-            self.configure(cursor="sb_h_double_arrow")
+        point = self._pointer(event)
+        if origin <= point <= origin + thumb:
+            self._grab = point - origin
+            self._paint_at(origin, thumb)
             return
-        self._command("scroll", -1 if event.x < left else 1, "pages")
+        self._command("scroll", -1 if point < origin else 1, "pages")
 
     def _drag(self, event) -> None:
         if self._grab is None:
             return
-        width = max(self.winfo_width(), 1)
-        thumb = self._thumb_px(width)
-        travel = max(width - thumb, 1)
-        left = min(max(event.x - self._grab, 0), travel)
-        self._paint_at(left, thumb)
-        self._command("moveto", (left / travel) * max(1.0 - self._span, 0.0))
-        self._paint_at(left, thumb)
+        span_px = self._along()
+        thumb = self._thumb_px(span_px)
+        travel = max(span_px - thumb, 1)
+        origin = min(max(self._pointer(event) - self._grab, 0), travel)
+        self._paint_at(origin, thumb)
+        self._command("moveto", (origin / travel) * max(1.0 - self._span, 0.0))
+        self._paint_at(origin, thumb)
 
     def _release(self, _event) -> None:
         self._grab = None
-        self.configure(cursor="")
         self.redraw()
+
+    def _enter(self, _event) -> None:
+        self._hover = True
+        if self._grab is None:
+            self.redraw()
+
+    def _leave(self, _event) -> None:
+        self._hover = False
+        if self._grab is None:
+            self.redraw()
+
+
+def _menu_font() -> tkfont.Font:
+    font = getattr(_menu_font, "cached", None)
+    if font is None:
+        font = tkfont.Font(family="Microsoft YaHei UI", size=9)
+        _menu_font.cached = font
+    return font
+
+
+class DeskMenu:
+    """Dropdown painted by us. Windows keeps the native menu on the light system color."""
+
+    _ROW = 28
+    _MAX_ROWS = 14
+
+    def __init__(self, master, tearoff: int = 0):
+        self.master = master
+        self._items: list[dict] = []
+        self._pop: tk.Toplevel | None = None
+        self._child: DeskMenu | None = None
+        self._opener: DeskMenu | None = None
+        self._click_id = None
+        self._esc_id = None
+        self._top: tk.Misc | None = None
+        self._close_after: str | None = None
+
+    def add_command(self, label: str, command=None, **_kwargs) -> None:
+        self._items.append({"kind": "command", "label": label, "command": command})
+
+    def add_radiobutton(self, label: str, value=None, variable=None, command=None, **_kwargs) -> None:
+        self._items.append({
+            "kind": "radio",
+            "label": label,
+            "value": label if value is None else value,
+            "variable": variable,
+            "command": command,
+        })
+
+    def add_separator(self, **_kwargs) -> None:
+        self._items.append({"kind": "sep"})
+
+    def add_cascade(self, label: str, menu: "DeskMenu", **_kwargs) -> None:
+        self._items.append({"kind": "cascade", "label": label, "menu": menu})
+
+    def delete(self, start, end=None) -> None:
+        if int(start) == 0 and str(end) == "end":
+            self._items.clear()
+
+    def configure(self, **_kwargs):
+        return self
+
+    config = configure
+
+    def grab_release(self) -> None:
+        return None
+
+    def _tk(self) -> tk.Misc:
+        master = self.master
+        while isinstance(master, DeskMenu):
+            master = master.master
+        return master
+
+    def _root_menu(self) -> "DeskMenu":
+        menu = self
+        while menu._opener is not None:
+            menu = menu._opener
+        return menu
+
+    def tk_popup(self, x: int, y: int, entry: str = "") -> None:
+        self.post(x, y)
+        if self._pop is None:
+            return
+        self._arm()
+        try:
+            self._pop.wait_window()
+        finally:
+            self._disarm()
+
+    def post(self, x: int, y: int, opener: "DeskMenu | None" = None) -> None:
+        self.unpost()
+        if not self._items:
+            return
+        self._opener = opener
+        parent = self._tk()
+        pop = tk.Toplevel(parent)
+        pop.withdraw()
+        pop.overrideredirect(True)
+        pop.configure(bg=LINE)
+        try:
+            pop.transient(parent.winfo_toplevel())
+        except tk.TclError:
+            pass
+        self._pop = pop
+        shell = tk.Frame(pop, bg=BAR, highlightthickness=0, bd=0)
+        shell.pack(fill="both", expand=True, padx=1, pady=1)
+        labels = [item["label"] for item in self._items if item.get("label")]
+        text_w = max((_menu_font().measure(label) for label in labels), default=72)
+        width = max(148, min(text_w + 72, 440))
+        canvas = tk.Canvas(shell, bg=BAR, highlightthickness=0, bd=0, width=width, height=self._ROW)
+        inner = tk.Frame(canvas, bg=BAR)
+        tk.Frame(inner, bg=BAR, height=4).pack(fill="x")
+        for item in self._items:
+            if item["kind"] == "sep":
+                gap = tk.Frame(inner, bg=BAR, height=9)
+                gap.pack(fill="x")
+                tk.Frame(gap, bg=LINE, height=1).pack(fill="x", padx=8, pady=4)
+                continue
+            self._add_row(inner, item)
+        tk.Frame(inner, bg=BAR, height=4).pack(fill="x")
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.pack(side="left", fill="both", expand=True)
+        view_h = self._ROW
+
+        def _fit(_event=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, width, view_h))
+            # Right after the popup is shown, winfo_width is still 1. Using that
+            # clips every row to a blank strip.
+            shown = canvas.winfo_width()
+            canvas.itemconfigure(window, width=shown if shown > 1 else width)
+
+        inner.bind("<Configure>", _fit)
+        canvas.bind("<MouseWheel>", lambda event: canvas.yview_scroll(int(-event.delta / 120), "units"))
+        pop.bind("<MouseWheel>", lambda event: canvas.yview_scroll(int(-event.delta / 120), "units"))
+        pop.bind("<Escape>", lambda _event: self._root_menu().unpost())
+        pop.update_idletasks()
+        content_h = max(inner.winfo_reqheight(), self._ROW)
+        view_h = min(content_h, self._ROW * self._MAX_ROWS + 8)
+        canvas.configure(height=view_h, width=width)
+        if content_h > view_h + 1:
+            bar = SlimBar(shell, lambda *args: canvas.yview(*args), orient="vertical")
+            canvas.configure(yscrollcommand=bar.set)
+            bar.pack(side="right", fill="y", padx=(0, 1), pady=1)
+            pop.update_idletasks()
+        pop_w = max(pop.winfo_reqwidth(), width + 2)
+        pop_h = max(pop.winfo_reqheight(), view_h + 2)
+        screen_w = pop.winfo_screenwidth()
+        screen_h = pop.winfo_screenheight()
+        if opener is not None and opener._pop is not None and x + pop_w > screen_w - 4:
+            x = opener._pop.winfo_rootx() - pop_w + 2
+        x = min(max(0, x), max(0, screen_w - pop_w))
+        if y + pop_h > screen_h - 4:
+            y = max(0, y - pop_h)
+        y = min(max(0, y), max(0, screen_h - pop_h))
+        pop.geometry(f"{pop_w}x{pop_h}+{x}+{y}")
+        pop.deiconify()
+        pop.lift()
+        try:
+            pop.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        _fit()
+
+    def _add_row(self, parent: tk.Frame, item: dict) -> None:
+        holder = tk.Frame(parent, bg=BAR)
+        holder.pack(fill="x", padx=4, pady=1)
+        row = tk.Frame(holder, bg=BAR, height=self._ROW)
+        row.pack(fill="x")
+        row.pack_propagate(False)
+        mark = tk.Label(row, text=self._mark(item), bg=BAR, fg=TEAL, width=2, font=("Microsoft YaHei UI", 9))
+        mark.pack(side="left")
+        text = tk.Label(
+            row, text=item["label"], bg=BAR, fg=INK, anchor="w",
+            font=("Microsoft YaHei UI", 9),
+        )
+        text.pack(side="left", fill="x", expand=True)
+        arrow = tk.Label(
+            row, text="›" if item["kind"] == "cascade" else "",
+            bg=BAR, fg=MUTED, width=2, font=("Microsoft YaHei UI", 9),
+        )
+        arrow.pack(side="right")
+        parts = (row, mark, text, arrow)
+
+        def paint(color: str) -> None:
+            for part in parts:
+                part.configure(bg=color)
+
+        def enter(_event) -> None:
+            paint(PICK)
+            self._cancel_child_close()
+            self._hover_item(item, row)
+
+        def leave(event) -> None:
+            if _inside_widget(row, event.x_root, event.y_root):
+                return
+            paint(BAR)
+            if item["kind"] == "cascade":
+                self._arm_child_close()
+
+        def activate(_event, chosen=item) -> str:
+            self._activate(chosen)
+            return "break"
+
+        for part in parts:
+            part.bind("<Enter>", enter)
+            part.bind("<Leave>", leave)
+            part.bind("<Button-1>", activate)
+
+    def _mark(self, item: dict) -> str:
+        variable = item.get("variable")
+        if variable is None:
+            return ""
+        try:
+            current = variable.get()
+        except tk.TclError:
+            return ""
+        return "✓" if str(current) == str(item.get("value")) else ""
+
+    def _hover_item(self, item: dict, row: tk.Frame) -> None:
+        if item["kind"] != "cascade":
+            self._close_child()
+            return
+        menu = item["menu"]
+        if self._child is menu and menu._pop is not None:
+            return
+        self._close_child()
+        if self._pop is None:
+            return
+        x = self._pop.winfo_rootx() + self._pop.winfo_width() - 4
+        y = row.winfo_rooty()
+        menu.post(x, y, opener=self)
+        self._child = menu
+
+    def _arm_child_close(self) -> None:
+        self._cancel_child_close()
+        if self._pop is not None:
+            self._close_after = self._pop.after(220, self._close_child_if_away)
+
+    def _cancel_child_close(self) -> None:
+        if self._close_after and self._pop is not None:
+            try:
+                self._pop.after_cancel(self._close_after)
+            except tk.TclError:
+                pass
+        self._close_after = None
+
+    def _close_child_if_away(self) -> None:
+        self._close_after = None
+        child = self._child
+        if child is None or self._pop is None:
+            return
+        try:
+            x, y = self._pop.winfo_pointerxy()
+        except tk.TclError:
+            return
+        if self._inside(x, y) or child._inside(x, y):
+            return
+        self._close_child()
+
+    def _activate(self, item: dict) -> None:
+        if item["kind"] == "cascade":
+            return
+        variable = item.get("variable")
+        if variable is not None:
+            variable.set(item.get("value"))
+        command = item.get("command")
+        self._root_menu().unpost()
+        if command is not None:
+            command()
+
+    def _inside(self, x: int, y: int) -> bool:
+        pop = self._pop
+        if pop is None or not pop.winfo_exists():
+            return False
+        left, top = pop.winfo_rootx(), pop.winfo_rooty()
+        return left <= x < left + pop.winfo_width() and top <= y < top + pop.winfo_height()
+
+    def _arm(self) -> None:
+        top = self._tk().winfo_toplevel()
+        self._top = top
+        self._click_id = top.bind("<Button-1>", self._maybe_close, add="+")
+        self._esc_id = top.bind("<Escape>", self._on_escape, add="+")
+
+    def _disarm(self) -> None:
+        top = self._top
+        if top is not None and top.winfo_exists():
+            if self._click_id:
+                top.unbind("<Button-1>", self._click_id)
+            if self._esc_id:
+                top.unbind("<Escape>", self._esc_id)
+        self._click_id = None
+        self._esc_id = None
+        self._top = None
+
+    def _on_escape(self, _event=None) -> str:
+        self.unpost()
+        return "break"
+
+    def _maybe_close(self, event) -> None:
+        menu = self
+        while menu is not None:
+            if menu._inside(event.x_root, event.y_root):
+                return
+            menu = menu._child
+        self.unpost()
+
+    def _close_child(self) -> None:
+        self._cancel_child_close()
+        child = self._child
+        self._child = None
+        if child is not None:
+            child.unpost()
+
+    def unpost(self) -> None:
+        self._close_child()
+        rooted = self._opener is None
+        if rooted:
+            self._disarm()
+        pop = self._pop
+        self._pop = None
+        self._opener = None
+        if pop is not None and pop.winfo_exists():
+            pop.destroy()
+
+
+def _inside_widget(widget: tk.Widget, x: int, y: int) -> bool:
+    try:
+        left, top = widget.winfo_rootx(), widget.winfo_rooty()
+    except tk.TclError:
+        return False
+    return left <= x < left + widget.winfo_width() and top <= y < top + widget.winfo_height()
 
 
 _BAR_UP = "#f97316"
@@ -1071,19 +1554,18 @@ class Sheet(tk.Frame):
         self.body = tk.Canvas(self, bg=PANEL, highlightthickness=0, bd=0)
         self.foot = tk.Canvas(self, height=RH, bg=TOTAL_BG, highlightthickness=0, bd=0)
         self._cell: dict[tuple, int] = {}
-        self._true_first = 0.0
-        self._true_span = 1.0
-        self.vsb = tk.Scrollbar(self, orient="vertical", command=self._yscroll)
-        self.hsb = HBar(self, command=self._xview)
+        self.vsb = SlimBar(self, self._yscroll, orient="vertical")
+        self.hsb = SlimBar(self, self._xview, orient="horizontal")
         self.head.grid(row=0, column=0, sticky="ew")
         self.body.grid(row=1, column=0, sticky="nsew")
         self.foot.grid(row=2, column=0, sticky="ew")
         self.vsb.grid(row=1, column=1, sticky="ns")
+        self.vsb.grid_remove()
         self.hsb.grid(row=3, column=0, sticky="ew")
+        self.hsb.grid_remove()
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
         self.body.configure(xscrollcommand=self._hsb_set, yscrollcommand=self._vsb_set)
-        self.vsb.bind("<Configure>", self._vsb_configure)
         self.body.bind("<Button-1>", self._click)
         self.body.bind("<MouseWheel>", self._wheel)
         self.head.bind("<Button-1>", self._head_click)
@@ -1161,73 +1643,35 @@ class Sheet(tk.Frame):
         self._hh = max(22, head + 16)
         self.head.configure(height=self._hh)
 
-    def _place_hbar(self, content_w: int, view: int) -> None:
-        need = content_w > view + 1
-        mapped = bool(self.hsb.winfo_ismapped())
+    def _place_bar(self, bar: SlimBar, need: bool, **grid) -> None:
+        mapped = bool(bar.winfo_ismapped())
         if need and not mapped:
-            self.hsb.grid(row=3, column=0, sticky="ew")
+            bar.grid(**grid)
         elif mapped and not need:
-            self.hsb.grid_remove()
+            bar.grid_remove()
+
+    def _place_hbar(self, content_w: int, view: int) -> None:
+        self._place_bar(self.hsb, content_w > view + 1, row=3, column=0, sticky="ew")
+
+    def _place_vbar(self, content_h: int, view: int) -> None:
+        self._place_bar(self.vsb, content_h > view + 1, row=1, column=1, sticky="ns")
 
     def _sync_x(self, *args) -> None:
         self.body.xview(*args)
         self.head.xview(*args)
         self.foot.xview(*args)
 
-    def _trough_px(self) -> int:
-        height = max(self.vsb.winfo_height(), 1)
-        arrow = max(self.vsb.winfo_width(), 16)
-        return max(height - 2 * arrow, 1)
-
-    def _long_span(self, span: float, trough: int) -> float:
-        """Draw a long thumb. A wide table otherwise leaves a tiny stub."""
-        if span <= 0 or span >= 1:
-            return 1.0
-        if trough <= 1:
-            return max(span, 0.62)
-        longest = min(0.72, max(0.62, 280 / trough))
-        return max(span, longest)
-
-    def _thumb(self, first: float, span: float, shown: float) -> tuple[float, float]:
-        room_true = 1.0 - span
-        room_shown = 1.0 - shown
-        if room_true <= 1e-6 or room_shown <= 1e-6:
-            disp = 0.0
-        else:
-            disp = min(max(first / room_true * room_shown, 0.0), room_shown)
-        return disp, min(1.0, disp + shown)
-
-    def _from_thumb(self, disp: float, span: float, shown: float) -> float:
-        room_true = 1.0 - span
-        room_shown = 1.0 - shown
-        if room_shown <= 1e-6:
-            return 0.0
-        return min(max(disp / room_shown * room_true, 0.0), max(room_true, 0.0))
-
     def _vsb_set(self, first, last) -> None:
-        first, last = float(first), float(last)
-        span = max(0.0, last - first)
-        self._true_first = min(max(first, 0.0), 1.0)
-        self._true_span = span
-        shown = self._long_span(span, self._trough_px())
-        self.vsb.set(*self._thumb(self._true_first, span, shown))
+        self.vsb.set(first, last)
 
     def _hsb_set(self, first, last) -> None:
         self.hsb.set(first, last)
-
-    def _vsb_configure(self, _event) -> None:
-        self._vsb_set(self._true_first, self._true_first + self._true_span)
 
     def _xview(self, *args) -> None:
         self._sync_x(*args)
 
     def _yscroll(self, *args) -> None:
-        if args and args[0] == "moveto" and len(args) > 1:
-            shown = self._long_span(self._true_span, self._trough_px())
-            first = self._from_thumb(float(args[1]), self._true_span, shown)
-            self.body.yview_moveto(first)
-        else:
-            self.body.yview(*args)
+        self.body.yview(*args)
         if not self._drawing:
             self._paint_body()
 
@@ -1304,10 +1748,13 @@ class Sheet(tk.Frame):
         for key, _title, width, anchor in self._fitted:
             text, color = row["cells"].get(key, ("", INK))
             if anchor == "e":
-                used = self._num
-                item = canvas.create_text(x + width - pad, y + height / 2, text=text, anchor="e", fill=color or INK, font=font or used)
+                used = font or self._num
+                text = self._clip(text, width, used)
+                item = canvas.create_text(x + width - pad, y + height / 2, text=text, anchor="e", fill=color or INK, font=used)
             else:
-                item = canvas.create_text(x + pad, y + height / 2, text=text, anchor="w", fill=color or INK, font=font or self._font)
+                used = font or self._font
+                text = self._clip(text, width, used)
+                item = canvas.create_text(x + pad, y + height / 2, text=text, anchor="w", fill=color or INK, font=used)
             if index is not None and canvas is self.body:
                 self._cell[(index, key)] = item
             x += width
@@ -1337,6 +1784,7 @@ class Sheet(tk.Frame):
         self._content_width = content_w
         width = max(content_w, view)
         self._place_hbar(content_w, view)
+        self._place_vbar(max(len(self.rows) * self.rh, 1), max(self.body.winfo_height(), 1))
         self.head.delete("all")
         self.body.delete("all")
         self.foot.delete("all")
@@ -1422,6 +1870,7 @@ class Sheet(tk.Frame):
         self.body.configure(bg=PANEL)
         self.foot.configure(bg=TOTAL_BG)
         self.hsb.redraw()
+        self.vsb.redraw()
         self._draw()
 
 
@@ -1556,8 +2005,348 @@ LOCAL_COLS = [
     ("order_id", "报单编号", 110, "e"),
 ]
 
+# rx222 copies other accounts. rx000 is not one of those sources.
+FOLLOW_ACCOUNT = "rx222"
+_NOT_FOLLOWED = frozenset({FOLLOW_ACCOUNT, "rx000"})
+# A copy goes out after the source fill is seen, plus a delay of at most 30s.
+FOLLOW_LAG = 45
+_MAX_COPY_MULTIPLE = 10
+FOLLOW_COL = ("followed", "跟随报单", 96, "w")
+
+
+def follow_columns(columns: list[tuple], after: str, show: bool) -> list[tuple]:
+    """Insert 跟随报单 after `after` when this book is showing rx222."""
+    base = [col for col in columns if col[0] != "followed"]
+    if not show:
+        return base
+    out = []
+    placed = False
+    for col in base:
+        out.append(col)
+        if col[0] == after and not placed:
+            out.append(FOLLOW_COL)
+            placed = True
+    if not placed:
+        out.append(FOLLOW_COL)
+    return out
+
+
+def _account_name(order: dict) -> str:
+    return str(order.get("account") or "").strip().lower()
+
+
+def _clock_seconds(text: str) -> int | None:
+    try:
+        hour, minute, second = (int(part) for part in str(text).split(":"))
+    except ValueError:
+        return None
+    if not (0 <= hour < 24 and 0 <= minute < 60 and 0 <= second < 60):
+        return None
+    return hour * 3600 + minute * 60 + second
+
+
+def _seconds_after(later: int, earlier: int) -> int | None:
+    """Seconds from `earlier` to `later`, across midnight. None if later is first."""
+    gap = later - earlier
+    if gap < -12 * 3600:
+        gap += 86400
+    elif gap > 12 * 3600:
+        gap -= 86400
+    if gap < 0:
+        return None
+    return gap
+
+
+def _positive_lots(order: dict, *keys: str) -> int:
+    for key in keys:
+        value = order.get(key)
+        if value is None or value == "":
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            return number
+    return 0
+
+
+def _copy_fit(qty: int, remain: int, traded: int, multiple: int) -> tuple[int, int, int] | None:
+    """How many source lots this copy uses, the multiple, and a preference rank.
+
+    Rank 0 is an exact remainder. Rank 1 is a 1:1 piece of a larger fill.
+    Rank 2 is one copy of the whole fill at a whole multiple from 2 to 10.
+    """
+    if remain <= 0 or traded <= 0 or qty <= 0:
+        return None
+    if multiple > 1:
+        if qty % multiple != 0:
+            return None
+        take = qty // multiple
+        if take > remain:
+            return None
+        return take, multiple, 0 if take == remain else 1
+    if qty <= remain:
+        exact = qty == remain or qty == traded
+        return qty, 1, 0 if exact else 1
+    if remain == traded and qty % traded == 0:
+        scale = qty // traded
+        if 2 <= scale <= _MAX_COPY_MULTIPLE:
+            return traded, scale, 2
+    return None
+
+
+def _fill_clocks(trades: list[dict] | None) -> dict[tuple[str, str], list[int]]:
+    """Fill clocks for each source order. A resting order is copied when it fills, not when it was sent."""
+    found: dict[tuple[str, str], list[int]] = {}
+    for trade in trades or []:
+        account = _account_name(trade)
+        if account in _NOT_FOLLOWED:
+            continue
+        order_id = str(trade.get("order_id") or "")
+        clock = _clock_seconds(trade.get("when"))
+        if not order_id or order_id in ("-1", "0") or clock is None:
+            continue
+        found.setdefault((account, order_id), []).append(clock)
+    return found
+
+
+def _source_clocks(order: dict, fills: dict[tuple[str, str], list[int]]) -> list[int]:
+    """When this source order traded.
+
+    A resting order is copied when it trades, not when it was sent. The leg
+    fills can print a second after the order itself updates, and the copy is
+    sent on that update, so the update time counts as well as the fills.
+    """
+    key = (_account_name(order), str(order.get("order_id") or ""))
+    clocks = list(fills.get(key) or [])
+    updated = _clock_seconds(order.get("updated"))
+    inserted = _clock_seconds(order.get("when"))
+    # An update that moved past the insert is the trade the copier saw.
+    # Leaving it out lets a smaller order at the same second take the copy.
+    if updated is not None and updated != inserted and updated not in clocks:
+        clocks.append(updated)
+    if clocks:
+        return clocks
+    return [] if inserted is None else [inserted]
+
+
+def combo_legs(instrument: str) -> list[str]:
+    """Leg contracts of a spread such as ``SP m2705&m2709``. Empty for an outright."""
+    text = str(instrument or "").strip()
+    if "&" not in text:
+        return []
+    legs = []
+    for index, part in enumerate(text.split("&")):
+        part = part.strip()
+        if index == 0 and " " in part:
+            part = part.split()[-1]
+        if part:
+            legs.append(part)
+    return legs
+
+
+def _flip_side(side: str) -> str:
+    if side == "买":
+        return "卖"
+    if side == "卖":
+        return "买"
+    return ""
+
+
+def _leg_side(order_side: str, index: int) -> str:
+    """Buy of near&far is long the near leg and short the far leg."""
+    if index <= 0:
+        return order_side
+    return _flip_side(order_side)
+
+
+def _same_hedge(order: dict, row: dict) -> bool:
+    order_hedge = order.get("hedge") or ""
+    row_hedge = row.get("hedge") or ""
+    return not (order_hedge and row_hedge and order_hedge != row_hedge)
+
+
+def _nearest_gap(copy_clock: int, clocks: list[int]) -> int | None:
+    best = None
+    for clock in clocks:
+        gap = _seconds_after(copy_clock, clock)
+        if gap is None or gap > FOLLOW_LAG:
+            continue
+        if best is None or gap < best:
+            best = gap
+    return best
+
+
+_RECORDED: dict[str, str] = {}
+_RECORDED_LOCK = threading.Lock()
+_RECORD_STARTED = False
+
+
+def copy_accounts(payload) -> dict[str, str]:
+    """Map an rx222 报单编号, and its order ref, to the source account the copier recorded."""
+    found: dict[str, str] = {}
+    rows = payload.get("rows") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return found
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        account = str(row.get("account") or "").strip()
+        if not account:
+            continue
+        # Order refs are reused each login. The exchange 报单编号 is the key.
+        text = str(row.get("sys") or "").strip()
+        if text and text not in ("-1", "0"):
+            found[text] = account
+    return found
+
+
+def recorded_copy_accounts() -> dict[str, str]:
+    _ensure_follow_record()
+    with _RECORDED_LOCK:
+        return dict(_RECORDED)
+
+
+def _ensure_follow_record() -> None:
+    global _RECORD_STARTED
+    if _RECORD_STARTED:
+        return
+    _RECORD_STARTED = True
+    threading.Thread(target=_follow_record_loop, name="follow-record", daemon=True).start()
+
+
+def _follow_record_loop() -> None:
+    while True:
+        try:
+            _refresh_follow_record()
+        except Exception:
+            logging.exception("follow record")
+        time.sleep(5)
+
+
+def _refresh_follow_record() -> None:
+    import desk_link
+
+    if desk_link.trading_key_missing():
+        return
+    command = desk_link.trading_ssh_command(r"type C:\mom_trading\runtime\follow_links.json")
+    try:
+        # The desk is a windowed process. ssh.exe would otherwise open a
+        # console on every refresh and close it as soon as the command ends.
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if result.returncode != 0 or not result.stdout:
+        return
+    text = result.stdout.decode("utf-8", "replace").strip()
+    start = text.find("{")
+    if start < 0:
+        return
+    try:
+        payload = json.loads(text[start:])
+    except json.JSONDecodeError:
+        return
+    found = copy_accounts(payload)
+    global _RECORDED
+    with _RECORDED_LOCK:
+        _RECORDED = found
+
+
+def link_copies(orders: list[dict], trades: list[dict] | None = None) -> dict[str, str]:
+    """Map an rx222 报单编号 to the source account and 报单编号 it copied.
+
+    The copier sends after the source has traded, on the same contract and
+    side, for the new lots or a whole multiple of them. One source order can
+    be copied in pieces. The text is the source account, such as ``rx388``.
+    """
+    fills = _fill_clocks(trades)
+    sources = []
+    copies = []
+    for order in orders:
+        account = _account_name(order)
+        order_id = str(order.get("order_id") or "")
+        if not order_id or order_id in ("-1", "0"):
+            continue
+        if account == FOLLOW_ACCOUNT:
+            if _clock_seconds(order.get("when")) is None:
+                continue
+            if _positive_lots(order, "original", "traded") > 0:
+                copies.append(order)
+            continue
+        if account in _NOT_FOLLOWED:
+            continue
+        if _positive_lots(order, "traded") > 0 and _source_clocks(order, fills):
+            sources.append(order)
+    def _sort_clock(row: dict) -> int:
+        clock = _clock_seconds(row.get("when")) or 0
+        # 00:00 continues the night session, so it sorts after 23:59.
+        if clock < 6 * 3600:
+            return clock + 86400
+        return clock
+
+    copies.sort(key=lambda row: (_sort_clock(row), str(row.get("order_id"))))
+    left: dict[tuple[str, str], int] = {}
+    traded_of: dict[tuple[str, str], int] = {}
+    multiple: dict[tuple[str, str], int] = {}
+    for src in sources:
+        key = (_account_name(src), str(src.get("order_id")))
+        traded = _positive_lots(src, "traded")
+        # The same order can show up twice. Keep the larger traded amount.
+        if traded > traded_of.get(key, 0):
+            grew = traded - traded_of.get(key, 0)
+            traded_of[key] = traded
+            left[key] = left.get(key, 0) + grew
+    links: dict[str, str] = {}
+    for copy in copies:
+        qty = _positive_lots(copy, "original", "traded")
+        copy_clock = _clock_seconds(copy.get("when"))
+        best = None
+        best_rank = None
+        for src in sources:
+            combo = bool(combo_legs(str(src.get("instrument") or "")))
+            if src.get("instrument") != copy.get("instrument"):
+                continue
+            # A spread copy is the same side. One that the exchange stored on
+            # the other side still belongs to that source order.
+            if src.get("side") != copy.get("side") and not combo:
+                continue
+            source_hedge = src.get("hedge") or ""
+            copy_hedge = copy.get("hedge") or ""
+            if source_hedge and copy_hedge and source_hedge != copy_hedge:
+                continue
+            if copy_clock is None:
+                continue
+            gap = _nearest_gap(copy_clock, _source_clocks(src, fills))
+            if gap is None:
+                continue
+            key = (_account_name(src), str(src.get("order_id")))
+            fit = _copy_fit(qty, left.get(key, 0), traded_of.get(key, 0), multiple.get(key, 1))
+            if fit is None:
+                continue
+            take, scale, penalty = fit
+            side_penalty = 0 if src.get("side") == copy.get("side") else 1
+            rank = (side_penalty, penalty, gap, str(src.get("order_id")))
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best = (key, take, scale, str(src.get("account") or "").strip() or key[0])
+        if best is None:
+            continue
+        key, take, scale, label_account = best
+        if scale > 1:
+            multiple[key] = scale
+        left[key] = left.get(key, 0) - take
+        links[str(copy.get("order_id"))] = label_account
+    return links
+
 LIVE_ORDER_COLS = [
-    ("when", "时间", 84, "w"),
+    ("dealt", "成交时间", 96, "w"),
+    ("when", "报单时间", 96, "w"),
     ("account", "账号", 78, "w"),
     ("instrument", "合约", 72, "w"),
     ("side", "买卖", 44, "w"),
@@ -1670,6 +2459,14 @@ def price_text(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".")
 
 
+def deal_text(value) -> str:
+    """成交均价, snapped to cents so 115383.3333 reads 115383.33."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return ""
+    snapped = round(float(value) + 0.0, 2)
+    return price_text(snapped)
+
+
 # Ronghang's 当前持仓 groups a delivery month by exchange in this order.
 _EXCHANGE_ORDER = {
     "上海期货交易所": 0,
@@ -1734,7 +2531,7 @@ def _move_pnl(last, avg, side: str, volume: float, mult: float):
     return (last - avg) * sign * mult * volume
 
 
-def position_row(row: dict, equity: float = 0.0) -> dict:
+def position_row(row: dict, equity: float = 0.0, followed: str = "") -> dict:
     side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
     volume = row["volume"]
     today = row["today"] if row.get("today_known") else None
@@ -1771,6 +2568,7 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
 
     cells = {
         "account": cell(row["account"]),
+        "followed": cell(followed),
         "instrument": cell(row["instrument"]),
         "side": cell(row["side"], side_color),
         "hedge": cell(hedge),
@@ -1829,6 +2627,7 @@ def position_row(row: dict, equity: float = 0.0) -> dict:
         "var_share": share_num,
         "own_var": own_var,
         "own_var_share": own_share,
+        "followed": followed,
     }
 
 
@@ -1860,7 +2659,7 @@ def fill_row(row: dict, last: float, name: str) -> dict:
     }
 
 
-def trade_row(row: dict, name: str) -> dict:
+def trade_row(row: dict, name: str, followed: str = "") -> dict:
     side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
     cells = {
         "instrument": cell(row["instrument"]),
@@ -1873,8 +2672,14 @@ def trade_row(row: dict, name: str) -> dict:
         "order_id": cell(row["order_id"]),
         "when": cell(row["when"]),
         "name": cell(name or row["instrument"]),
+        "followed": cell(followed),
     }
-    return {"key": (row["account"], row["instrument"], row["trade_id"], row["when"]), "cells": cells, "raw": row}
+    return {
+        "key": (row["account"], row["instrument"], row["trade_id"], row["when"]),
+        "cells": cells,
+        "raw": row,
+        "followed": followed,
+    }
 
 
 def recent_rank(text: str, now_s: int | None = None) -> int:
@@ -1902,15 +2707,32 @@ def order_dealt(row: dict) -> bool:
     return row["traded"] > 0
 
 
+def live_order_times(row: dict) -> tuple[str, str]:
+    """成交时间 and 报单时间 for one 账户报单 row.
+
+    A row rebuilt from fills has no insert clock. `when` there is a fill
+    clock, so it stays out of 报单时间. 成交时间 is the last fill.
+    """
+    dealt = str(row.get("dealt") or "")
+    if row.get("from_fills"):
+        if not dealt:
+            dealt = str(row.get("updated") or row.get("when") or "")
+        return dealt, ""
+    return dealt, str(row.get("when") or "")
+
+
 def live_order_row(row: dict) -> dict:
+    dealt, posted = live_order_times(row)
     side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
     cells = {
-        "when": cell(row["when"]),
+        "dealt": cell(dealt),
+        "when": cell(posted),
         "account": cell(row["account"]),
         "instrument": cell(row["instrument"]),
         "side": cell(row["side"], side_color),
         "offset": cell(row["offset"]),
         "price": cell(price_text(row["price"])),
+        "deal_price": cell(deal_text(row.get("deal_price"))),
         "original": cell(qty(row["original"])),
         "traded": cell(qty(row["traded"])),
         "status": cell(row["status"]),
@@ -1919,10 +2741,12 @@ def live_order_row(row: dict) -> dict:
         "key": (row["account"], row["instrument"], row["order_id"], row["order_ref"], row["when"], row["price"]),
         "cells": cells,
         "raw": row,
+        "dealt": dealt,
+        "posted": posted,
     }
 
 
-def order_row(row: dict, name: str) -> dict:
+def order_row(row: dict, name: str, followed: str = "") -> dict:
     side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
     avg = row.get("avg_price")
     cells = {
@@ -1941,15 +2765,17 @@ def order_row(row: dict, name: str) -> dict:
         "exchange": cell(row["exchange"]),
         "name": cell(name or row["instrument"]),
         "avg_price": cell("" if avg is None else price_text(avg)),
+        "followed": cell(followed),
     }
     return {
         "key": (row["account"], row["instrument"], row["order_id"], row["order_ref"], row["when"], row["price"]),
         "cells": cells,
         "raw": row,
+        "followed": followed,
     }
 
 
-def local_row(row: dict, name: str) -> dict:
+def local_row(row: dict, name: str, followed: str = "") -> dict:
     side_color = UP if row["side"] == "买" else DN if row["side"] == "卖" else INK
     cells = {
         "account": cell(row["account"]),
@@ -1963,11 +2789,13 @@ def local_row(row: dict, name: str) -> dict:
         "status": cell(row["local_status"] or row["status"]),
         "name": cell(name or row["instrument"]),
         "order_id": cell(row["order_id"]),
+        "followed": cell(followed),
     }
     return {
         "key": (row["account"], row["instrument"], row["order_id"], row["when"], row["price"]),
         "cells": cells,
         "raw": row,
+        "followed": followed,
     }
 
 
@@ -2001,6 +2829,31 @@ def sum_accounts(rows: list[dict]) -> dict:
     built["cells"]["warn"] = cell("")
     built["cells"]["force"] = cell("")
     return built
+
+
+ABOUT_POEM = """\
+下一个状态先亮起来，
+价格还走在半路。
+
+人把判断写成事件，
+模型把特征写成概率。
+路径没有到来，
+预报已经站上边界。
+
+边界上留着一条缝，
+缝的名字叫 alpha，
+里面蓄着即将释放的能量。
+
+学习把这条缝往前推，
+低延迟把成交按在释放之前。
+同一瞬间，
+时钟在这里变慢。
+
+停在视界上，
+预测持续发光，
+能量向外打成收益。
+站得越近，收益越厚。
+厚到这一层自己发光。"""
 
 
 class Desk(tk.Tk):
@@ -2058,7 +2911,7 @@ class Desk(tk.Tk):
         self.trade_sort_dir = -1
         self.order_sort_key = "when"
         self.order_sort_dir = -1
-        self.live_sort_key = "when"
+        self.live_sort_key = "dealt"
         self.live_sort_dir = -1
         self.live_filter = "all"
         self.watch_accounts = set(load_watch())
@@ -2141,6 +2994,7 @@ class Desk(tk.Tk):
             self.deiconify()
             self.lift()
             self.update()
+            paint_caption(self, self._theme == "dark")
         except tk.TclError:
             logging.exception("could not show desk")
 
@@ -2160,6 +3014,7 @@ class Desk(tk.Tk):
         dialog.deiconify()
         dialog.lift()
         dialog.attributes("-topmost", True)
+        paint_caption(dialog, self._theme == "dark")
         dialog.update()
 
     def _prompt_client(self, choices: list[lp.Path], current: lp.Path | None = None) -> lp.Path | None:
@@ -2279,6 +3134,7 @@ class Desk(tk.Tk):
         bar = tk.Frame(self, bg=BAR, height=48)
         bar.pack(fill="x")
         bar.pack_propagate(False)
+        self._toolbar = bar
         self._bars.append(bar)
 
         self.filter_var = tk.StringVar()
@@ -2518,20 +3374,94 @@ class Desk(tk.Tk):
             self.option_add("*TCombobox*Listbox.foreground", INK)
             self.option_add("*TCombobox*Listbox.selectBackground", PICK)
             self.option_add("*TCombobox*Listbox.selectForeground", INK)
-            self.option_add("*TCombobox*Listbox.font", "Microsoft YaHei UI 9")
+            self.option_add("*TCombobox*Listbox.font", "{Microsoft YaHei UI} 9")
+            self.option_add("*Menu.font", "{Microsoft YaHei UI} 9")
+            self.option_add("*Menu.borderWidth", 0)
+            self.option_add("*Menu.activeBorderWidth", 0)
+            self.option_add("*Menu.relief", "flat")
         except tk.TclError:
             pass
+        self._paint_scrollbars()
+
+    def _paint_scrollbars(self) -> None:
+        """Flat thumbs, no arrow buttons. Clam otherwise draws a classic scrollbar."""
+        thumb = SCROLL_THUMB
+        hover = _mix(SCROLL_THUMB, INK, 0.45)
+        for name, sticky in (("Vertical", "ns"), ("Horizontal", "ew")):
+            self._style.layout(
+                f"{name}.TScrollbar",
+                [
+                    (
+                        f"{name}.Scrollbar.trough",
+                        {
+                            "sticky": sticky,
+                            "children": [
+                                (f"{name}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"}),
+                            ],
+                        },
+                    )
+                ],
+            )
+            self._style.configure(
+                f"{name}.TScrollbar",
+                background=thumb,
+                troughcolor=SCROLL,
+                bordercolor=SCROLL,
+                lightcolor=thumb,
+                darkcolor=thumb,
+                arrowcolor=SCROLL,
+                gripcount=0,
+                arrowsize=12,
+                relief="flat",
+                borderwidth=0,
+                width=10,
+            )
+            self._style.map(
+                f"{name}.TScrollbar",
+                background=[("pressed", hover), ("active", hover)],
+            )
+
+    def _style_menu(self, menu: DeskMenu) -> None:
+        menu.configure(
+            bg=BAR,
+            fg=INK,
+            activebackground=PICK,
+            activeforeground=INK,
+            bd=0,
+            relief="flat",
+            activeborderwidth=0,
+            font=("Microsoft YaHei UI", 9),
+            selectcolor=TEAL,
+            disabledforeground=MUTED,
+        )
 
     def _paint_menus(self) -> None:
         for menu in self._menus:
-            menu.configure(bg=BAR, fg=INK, activebackground=PICK, activeforeground=INK, bd=0)
+            self._style_menu(menu)
+        self._paint_menu_bar()
+
+    def _paint_menu_bar(self) -> None:
+        host = getattr(self, "_menu_host", None)
+        if host is None:
+            return
+        self._menu_host.configure(bg=BAR)
+        self._menu_row.configure(bg=BAR)
+        self._menu_line.configure(bg=LINE)
+        open_label = getattr(self, "_menu_open_label", None)
+        for label in self._menu_labels:
+            label.configure(bg=PICK if label is open_label else BAR, fg=INK)
 
     def _build_menu(self) -> None:
+        # Windows paints the native menubar with the system color, so a light
+        # strip stays put after 深色模式. These are ordinary popups under our bar.
         self._theme_var = tk.StringVar(value=self._theme)
-        root = tk.Menu(self, tearoff=0)
-        system = tk.Menu(root, tearoff=0)
+        self._menu_open_label = None
+        self._menu_switch = None
+        self._menu_closed_at = 0.0
+        self._menu_closed_label = None
+        system = DeskMenu(self, tearoff=0)
         system.add_command(label="退出", command=self._close)
-        settings = tk.Menu(root, tearoff=0)
+        settings = DeskMenu(self, tearoff=0)
         settings.add_radiobutton(
             label="深色模式", value="dark", variable=self._theme_var, command=self._choose_theme,
         )
@@ -2541,15 +3471,18 @@ class Desk(tk.Tk):
         settings.add_separator()
         settings.add_command(label="更新", command=self._open_update)
         settings.add_command(label="融航路径…", command=self._change_client)
-        help_menu = tk.Menu(root, tearoff=0)
+        help_menu = DeskMenu(self, tearoff=0)
         help_menu.add_command(label="关于", command=self._about)
-        function = tk.Menu(root, tearoff=0)
+        function = DeskMenu(self, tearoff=0)
         self._view_var = tk.StringVar(value="main")
         function.add_radiobutton(
             label="主界面", value="main", variable=self._view_var, command=self._choose_view,
         )
         function.add_radiobutton(
-            label="期权", value="option", variable=self._view_var, command=self._choose_view,
+            label="期权盈亏", value="option", variable=self._view_var, command=self._choose_view,
+        )
+        function.add_radiobutton(
+            label="期权敞口", value="parent_exposure", variable=self._view_var, command=self._choose_view,
         )
         function.add_radiobutton(
             label="组合VaR", value="var", variable=self._view_var, command=self._choose_view,
@@ -2557,15 +3490,15 @@ class Desk(tk.Tk):
         function.add_radiobutton(
             label="风贡时序", value="mcr", variable=self._view_var, command=self._choose_view,
         )
-        child = tk.Menu(root, tearoff=0)
+        child = DeskMenu(self, tearoff=0)
         child.add_radiobutton(
             label="净值曲线", value="nav", variable=self._view_var, command=self._choose_view,
         )
         child.add_radiobutton(
             label="期权敞口", value="exposure", variable=self._view_var, command=self._choose_view,
         )
-        trade = tk.Menu(root, tearoff=0)
-        quant = tk.Menu(trade, tearoff=0)
+        trade = DeskMenu(self, tearoff=0)
+        quant = DeskMenu(trade, tearoff=0)
         quant.add_radiobutton(
             label="rx000", value="rx000", variable=self._view_var, command=self._choose_view,
         )
@@ -2573,17 +3506,103 @@ class Desk(tk.Tk):
             label="rx222", value="rx222", variable=self._view_var, command=self._choose_view,
         )
         trade.add_cascade(label="量化交易", menu=quant)
-        root.add_cascade(label="母层观测", menu=function)
-        root.add_cascade(label="子层观测", menu=child)
-        root.add_cascade(label="交易", menu=trade)
-        root.add_cascade(label="系统", menu=system)
-        root.add_cascade(label="设置", menu=settings)
-        root.add_cascade(label="帮助", menu=help_menu)
-        self.config(menu=root)
-        built = (root, function, child, trade, quant, system, settings, help_menu)
+        built = (function, child, trade, quant, system, settings, help_menu)
         kept = [menu for menu in self._menus if menu not in built]
         self._menus = [*built, *kept]
+        self._install_menu_bar(
+            (
+                ("母层观测", function),
+                ("子层观测", child),
+                ("交易", trade),
+                ("系统", system),
+                ("设置", settings),
+                ("帮助", help_menu),
+            )
+        )
         self._paint_menus()
+
+    def _install_menu_bar(self, items: tuple[tuple[str, DeskMenu], ...]) -> None:
+        if getattr(self, "_menu_host", None) is None:
+            host = tk.Frame(self, bg=BAR, highlightthickness=0, bd=0)
+            host.pack(fill="x", before=self._toolbar)
+            row = tk.Frame(host, bg=BAR, height=28, highlightthickness=0, bd=0)
+            row.pack(fill="x")
+            row.pack_propagate(False)
+            line = tk.Frame(host, bg=LINE, height=1, highlightthickness=0, bd=0)
+            line.pack(fill="x")
+            self._menu_host = host
+            self._menu_row = row
+            self._menu_line = line
+            self._bars.append(host)
+        else:
+            for child in self._menu_row.winfo_children():
+                child.destroy()
+        self._menu_labels = []
+        for text, menu in items:
+            label = tk.Label(
+                self._menu_row,
+                text=text,
+                bg=BAR,
+                fg=INK,
+                font=("Microsoft YaHei UI", 9),
+                padx=12,
+                cursor="arrow",
+            )
+            label.pack(side="left", fill="y")
+            label._desk_menu = menu
+            label.bind("<Enter>", lambda _event, item=label: self._menu_hover(item, True))
+            label.bind("<Leave>", lambda _event, item=label: self._menu_hover(item, False))
+            label.bind("<Button-1>", lambda _event, item=label: self._open_top_menu(item))
+            self._menu_labels.append(label)
+
+    def _menu_hover(self, label: tk.Label, inside: bool) -> None:
+        if label is self._menu_open_label:
+            label.configure(bg=PICK, fg=INK)
+            return
+        if inside and self._menu_open_label is not None:
+            self._menu_switch = label
+            try:
+                self._menu_open_label._desk_menu.unpost()
+            except tk.TclError:
+                self._menu_switch = None
+            return
+        label.configure(bg=PICK if inside else BAR, fg=INK)
+
+    def _open_top_menu(self, label: tk.Label, force: bool = False) -> None:
+        if not force and self._menu_open_label is not None:
+            if label is not self._menu_open_label:
+                self._menu_switch = label
+            try:
+                self._menu_open_label._desk_menu.unpost()
+            except tk.TclError:
+                self._menu_switch = None
+            return
+        if not force and label is getattr(self, "_menu_closed_label", None):
+            if time.monotonic() - self._menu_closed_at < 0.25:
+                return
+        menu = label._desk_menu
+        self._menu_open_label = label
+        self._menu_switch = None
+        label.configure(bg=PICK, fg=INK)
+        try:
+            menu.tk_popup(label.winfo_rootx(), label.winfo_rooty() + label.winfo_height())
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+            nxt = self._menu_switch
+            self._menu_open_label = None
+            self._menu_switch = None
+            self._menu_closed_at = time.monotonic()
+            self._menu_closed_label = label
+            if label.winfo_exists():
+                px, py = label.winfo_pointerxy()
+                x, y = label.winfo_rootx(), label.winfo_rooty()
+                inside = x <= px < x + label.winfo_width() and y <= py < y + label.winfo_height()
+                label.configure(bg=PICK if inside else BAR, fg=INK)
+            if nxt is not None and nxt.winfo_exists() and nxt is not label:
+                self.after(1, lambda target=nxt: self._open_top_menu(target, force=True))
 
     def _open_update(self, pending: dict | None = None) -> None:
         desk_update.open_dialog(
@@ -2719,7 +3738,7 @@ class Desk(tk.Tk):
             return
         # A live tick used to rewrite this list while it was open. On Windows
         # that closes the dropdown and the choice snaps back to 全部.
-        menu = tk.Menu(self, tearoff=0)
+        menu = DeskMenu(self, tearoff=0)
         button = tk.Button(
             parent,
             text=f"{variable.get()}  ▾",
@@ -2884,9 +3903,10 @@ class Desk(tk.Tk):
         self._nav_page = NavPage(self._content, self._palette())
 
     def _build_exposure_page(self) -> None:
-        from exposure_page import ExposurePage
+        from exposure_page import ExposurePage, PortfolioPage
 
         self._exposure_page = ExposurePage(self._content, self._palette(), PROD_NAMES)
+        self._portfolio_page = PortfolioPage(self._content, self._palette(), PROD_NAMES)
 
     def _open_mcr(self) -> None:
         if self._view_var.get() == "mcr":
@@ -2913,6 +3933,7 @@ class Desk(tk.Tk):
         self._mcr_page.pack_forget()
         self._nav_page.pack_forget()
         self._exposure_page.pack_forget()
+        self._portfolio_page.pack_forget()
         for page in self._trade_pages.values():
             page.pack_forget()
 
@@ -2972,13 +3993,89 @@ class Desk(tk.Tk):
             self._var_page.feed(positions, ready=ready, account_count=len(accounts), group=group)
         if hasattr(self, "_mcr_page"):
             self._mcr_page.set_group(group)
-            self._mcr_page.feed(positions, ready=ready)
+            # The page splits 全部 / RC / RX itself and records all three.
+            self._mcr_page.feed(self.positions, ready=ready)
         if hasattr(self, "_nav_page"):
             self._nav_page.set_group(group)
-            self._nav_page.feed(accounts, ready=ready)
+            # Record every account. The page still draws this group, and 今日
+            # keeps the minute path when RC/RX changes.
+            self._nav_page.feed(self.accounts, ready=ready)
         if hasattr(self, "_exposure_page"):
             self._exposure_page.feed(positions, ready=ready)
+        if hasattr(self, "_portfolio_page"):
+            self._portfolio_page.feed(positions, ready=ready)
         self._feed_quant_accounts([row["raw"] for row in accounts if isinstance(row.get("raw"), dict)])
+
+    def _show_follow(self) -> bool:
+        """跟随报单 is an rx222 column. Other single accounts keep their grid."""
+        if not self.all_var.get():
+            return _account_name({"account": self.picked}) == FOLLOW_ACCOUNT
+        return self.group_var.get() in ("all", "rx")
+
+    def _follow_links(self) -> dict[str, str]:
+        orders = self.orders
+        trades = self.trades
+        token = (id(orders), id(trades))
+        if getattr(self, "_follow_token", None) != token:
+            self._follow_token = token
+            self._follow_map = link_copies(orders, trades)
+        return self._follow_map
+
+    def _follow_of(self, order: dict) -> str:
+        if _account_name(order) != FOLLOW_ACCOUNT:
+            return ""
+        order_id = str(order.get("order_id") or "")
+        recorded = recorded_copy_accounts().get(order_id)
+        if recorded:
+            return recorded
+        return self._follow_links().get(order_id, "")
+
+    def _leg_held(self, instrument: str, side: str, hedge: str) -> bool:
+        for pos in self.positions:
+            if _account_name(pos) != FOLLOW_ACCOUNT:
+                continue
+            if pos.get("instrument") != instrument or pos.get("side") != side:
+                continue
+            pos_hedge = pos.get("hedge") or ""
+            if hedge and pos_hedge and hedge != pos_hedge:
+                continue
+            if _positive_lots(pos, "volume") > 0:
+                return True
+        return False
+
+    def _position_follow(self, row: dict) -> str:
+        if _account_name(row) != FOLLOW_ACCOUNT:
+            return ""
+        found: list[str] = []
+
+        def take(order: dict) -> None:
+            text = self._follow_of(order)
+            if text and text not in found:
+                found.append(text)
+
+        for order in self.orders:
+            if _account_name(order) != FOLLOW_ACCOUNT or not _same_hedge(order, row):
+                continue
+            legs = combo_legs(str(order.get("instrument") or ""))
+            if not legs:
+                if order.get("instrument") != row.get("instrument") or order.get("side") != row.get("side"):
+                    continue
+                take(order)
+                continue
+            if row.get("instrument") not in legs:
+                continue
+            index = legs.index(row.get("instrument"))
+            direct = _leg_side(str(order.get("side") or ""), index)
+            if row.get("side") == direct:
+                take(order)
+                continue
+            # The filled legs can sit on the other side of the spread order.
+            # Use that only when this book does not also hold the direct side.
+            if row.get("side") == _flip_side(direct) and not self._leg_held(
+                row.get("instrument") or "", direct, row.get("hedge") or ""
+            ):
+                take(order)
+        return "、".join(found)
 
     def _rows_for_detail(self, rows: list[dict]) -> list[dict]:
         if not self.all_var.get():
@@ -3022,6 +4119,11 @@ class Desk(tk.Tk):
             self.update_idletasks()
             self._exposure_page.notify_shown()
             return
+        if view == "parent_exposure":
+            self._portfolio_page.pack(fill="both", expand=True)
+            self.update_idletasks()
+            self._portfolio_page.notify_shown()
+            return
         page = self._trade_pages.get(view)
         if page is not None:
             page.pack(fill="both", expand=True)
@@ -3055,7 +4157,7 @@ class Desk(tk.Tk):
         self.option_sheet.sort_dir = self.opt_sort_dir
         self._draw_options(jump=True)
 
-    def _open_option_menu(self, button: tk.Button, menu: tk.Menu, variable: tk.StringVar) -> None:
+    def _open_option_menu(self, button: tk.Button, menu: DeskMenu, variable: tk.StringVar) -> None:
         if self._option_menu_open:
             return
         # Wait until this click finishes. Posting in the button callback makes
@@ -3063,7 +4165,7 @@ class Desk(tk.Tk):
         self._option_menu_open = True
         self.after_idle(lambda: self._show_option_menu(button, menu, variable))
 
-    def _show_option_menu(self, button: tk.Button, menu: tk.Menu, variable: tk.StringVar) -> None:
+    def _show_option_menu(self, button: tk.Button, menu: DeskMenu, variable: tk.StringVar) -> None:
         previous = variable.get()
         try:
             menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
@@ -3073,7 +4175,7 @@ class Desk(tk.Tk):
             self._option_menu_open = False
         self._draw_options(jump=variable.get() != previous)
 
-    def _sync_option_filter(self, menu: tk.Menu, variable: tk.StringVar, choices: list[str]) -> None:
+    def _sync_option_filter(self, menu: DeskMenu, variable: tk.StringVar, choices: list[str]) -> None:
         frozen = tuple(choices)
         if variable.get() not in frozen:
             variable.set("全部")
@@ -3083,7 +4185,7 @@ class Desk(tk.Tk):
         menu.delete(0, "end")
         for choice in choices:
             menu.add_radiobutton(label=choice, value=choice, variable=variable)
-        menu.configure(bg=BAR, fg=INK, activebackground=PICK, activeforeground=INK, bd=0)
+        self._style_menu(menu)
 
     def _option_passes(self, row: dict) -> bool:
         query = self.opt_contract.get().strip().lower()
@@ -3303,6 +4405,8 @@ class Desk(tk.Tk):
             self._nav_page.apply_theme(self._palette())
         if hasattr(self, "_exposure_page"):
             self._exposure_page.apply_theme(self._palette())
+        if hasattr(self, "_portfolio_page"):
+            self._portfolio_page.apply_theme(self._palette())
         self._paint_mcr_button()
         for pane in self._panes:
             pane.configure(bg=BG)
@@ -3352,6 +4456,8 @@ class Desk(tk.Tk):
         self.scan_label.configure(fg=MUTED if waiting else TEAL)
         self._paint_live_filter()
         self._paint_group_filter()
+        self._paint_menu_bar()
+        paint_caption(self, self._theme == "dark")
         self._draw_options()
 
     def _place_sashes(self, outer, middle) -> None:
@@ -3444,18 +4550,73 @@ class Desk(tk.Tk):
 
     def _about(self) -> None:
         where = str(self._client) if self._client else "未设置"
-        messagebox.showinfo(
-            "关于",
-            f"{desk_update.app_title()}\n布局对照融航风控端。\n账户和当前持仓读自本机正在运行的风控端。\n\n"
-            f"登录账户：{self._operator}\n\n融航目录：\n" + where,
-        )
+        dialog = tk.Toplevel(self)
+        dialog.title("关于")
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        if getattr(self, "_logo", None) is not None:
+            try:
+                dialog.iconphoto(True, self._logo)
+            except tk.TclError:
+                logging.exception("about icon failed")
+        tk.Label(
+            dialog,
+            text=desk_update.app_title(),
+            bg=BG,
+            fg=INK,
+            font=("Microsoft YaHei UI", 12),
+        ).pack(anchor="w", padx=22, pady=(16, 10))
+        tk.Label(
+            dialog,
+            text=ABOUT_POEM,
+            bg=BG,
+            fg=INK,
+            justify="left",
+            font=("Microsoft YaHei UI", 10),
+        ).pack(anchor="w", padx=22)
+        tk.Frame(dialog, bg=LINE, height=1).pack(fill="x", padx=22, pady=12)
+        tk.Label(
+            dialog,
+            text=(
+                "布局对照融航风控端。\n"
+                "账户和当前持仓读自本机正在运行的风控端。\n\n"
+                f"登录账户：{self._operator}\n"
+                f"融航目录：{where}"
+            ),
+            bg=BG,
+            fg=MUTED,
+            justify="left",
+            wraplength=420,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=22)
+        tk.Button(
+            dialog,
+            text="关闭",
+            command=dialog.destroy,
+            bg=PANEL,
+            fg=INK,
+            activebackground=PICK,
+            activeforeground=INK,
+            relief="flat",
+            padx=14,
+            pady=4,
+        ).pack(pady=(12, 16))
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        self._place_dialog(dialog)
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            logging.exception("about dialog grab failed")
+        dialog.focus_force()
+        self.wait_window(dialog)
 
     def _sort_positions(self, key: str) -> None:
         if self.pos_sort_key == key:
             self.pos_sort_dir *= -1
         else:
             self.pos_sort_key = key
-            self.pos_sort_dir = 1 if key in ("account", "instrument", "side", "hedge", "name", "expiry") else -1
+            self.pos_sort_dir = 1 if key in ("account", "instrument", "side", "hedge", "name", "expiry", "followed") else -1
         self._draw_positions()
         self.pos_sheet.body.yview_moveto(0)
 
@@ -3473,7 +4634,7 @@ class Desk(tk.Tk):
             self.trade_sort_dir *= -1
         else:
             self.trade_sort_key = key
-            self.trade_sort_dir = 1 if key in ("instrument", "side", "offset", "hedge", "trade_id", "order_id", "when", "name") else -1
+            self.trade_sort_dir = 1 if key in ("instrument", "side", "offset", "hedge", "trade_id", "order_id", "when", "name", "followed") else -1
         self._draw_trades()
         self.trade_sheet.body.yview_moveto(0)
 
@@ -3482,7 +4643,7 @@ class Desk(tk.Tk):
             self.order_sort_dir *= -1
         else:
             self.order_sort_key = key
-            self.order_sort_dir = 1 if key in ("instrument", "side", "offset", "hedge", "status", "exchange", "name", "when", "updated") else -1
+            self.order_sort_dir = 1 if key in ("instrument", "side", "offset", "hedge", "status", "exchange", "name", "when", "updated", "followed") else -1
         self._draw_orders()
         self.blot_sheet.body.yview_moveto(0)
 
@@ -3491,7 +4652,7 @@ class Desk(tk.Tk):
             self.local_sort_dir *= -1
         else:
             self.local_sort_key = key
-            self.local_sort_dir = 1 if key in ("account", "instrument", "side", "kind", "offset", "hedge", "status", "name") else -1
+            self.local_sort_dir = 1 if key in ("account", "instrument", "side", "kind", "offset", "hedge", "status", "name", "followed") else -1
         self._draw_local()
         self.local_sheet.body.yview_moveto(0)
 
@@ -3510,6 +4671,8 @@ class Desk(tk.Tk):
             return int(raw[key])
         if key == "name":
             return row["cells"]["name"][0]
+        if key == "followed":
+            return row.get("followed") or ""
         if key in ("price", "volume"):
             return raw[key]
         return raw.get(key) or ""
@@ -3631,8 +4794,9 @@ class Desk(tk.Tk):
 
     def _draw_positions(self) -> None:
         equity_of = {row["key"]: row["raw"]["equity"] for row in self.accounts}
+        self.pos_sheet.columns = follow_columns(POS_COLS, "own_var_share", self._show_follow())
         rows = [
-            position_row(row, equity_of.get(row["account"], 0.0))
+            position_row(row, equity_of.get(row["account"], 0.0), self._position_follow(row))
             for row in self._rows_for_detail(self.positions)
         ]
         self._caption()
@@ -3903,7 +5067,11 @@ class Desk(tk.Tk):
 
     def _draw_trades(self) -> None:
         raws = self._rows_for_detail(self.trades)
-        rows = [trade_row(row, self.names.get(row["instrument"], "")) for row in raws]
+        self.trade_sheet.columns = follow_columns(TRADE_COLS, "instrument", self._show_follow())
+        rows = [
+            trade_row(row, self.names.get(row["instrument"], ""), self._follow_of(row))
+            for row in raws
+        ]
         rows = self._order_trades(rows)
         self.trade_sheet.sort_key = self.trade_sort_key
         self.trade_sheet.sort_dir = self.trade_sort_dir
@@ -3943,7 +5111,11 @@ class Desk(tk.Tk):
 
     def _draw_orders(self) -> None:
         raws = self._rows_for_detail(self.orders)
-        rows = [order_row(row, self.names.get(row["instrument"], "")) for row in raws]
+        self.blot_sheet.columns = follow_columns(BLOT_COLS, "instrument", self._show_follow())
+        rows = [
+            order_row(row, self.names.get(row["instrument"], ""), self._follow_of(row))
+            for row in raws
+        ]
         rows = self._order_orders(rows)
         self.blot_sheet.sort_key = self.order_sort_key
         self.blot_sheet.sort_dir = self.order_sort_dir
@@ -3975,6 +5147,10 @@ class Desk(tk.Tk):
         if key not in ("all", "filled", "watch") or key == self.live_filter:
             return
         self.live_filter = key
+        if key == "watch" and self.live_sort_key == "price":
+            self.live_sort_key = "deal_price"
+        elif key != "watch" and self.live_sort_key == "deal_price":
+            self.live_sort_key = "price"
         self._paint_live_filter()
         self._draw_live_orders()
         self.live_sheet.body.yview_moveto(0)
@@ -3990,8 +5166,8 @@ class Desk(tk.Tk):
                 pass
         known = [row["key"] for row in self.accounts if row.get("key")]
         seen = set(known)
-        names = known + sorted(name for name in self.watch_accounts if name not in seen)
-        if not names:
+        roster = known + sorted(name for name in self.watch_accounts if name not in seen)
+        if not roster:
             messagebox.showinfo("关注账户", "还没有读到账户。等风控端账户出现后再设置。", parent=self)
             return
         dialog = tk.Toplevel(self)
@@ -4000,7 +5176,7 @@ class Desk(tk.Tk):
         dialog.configure(bg=BG)
         dialog.transient(self)
         dialog.resizable(False, False)
-        dialog.geometry("320x520")
+        dialog.geometry("320x568")
         tk.Label(
             dialog,
             text="勾选要在「关注」里显示报单的账户",
@@ -4036,15 +5212,28 @@ class Desk(tk.Tk):
         canvas.pack(side="left", fill="both", expand=True)
         inner = tk.Frame(canvas, bg=PANEL)
         window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        names: list[str] = []
         checks: dict[str, tk.BooleanVar] = {}
         boxes: list[tuple[str, tk.Checkbutton]] = []
+        notice: dict[str, tk.Label | None] = {"label": None}
 
         def refresh_count() -> None:
             picked = sum(var.get() for var in checks.values())
             count.configure(text=f"已选 {picked}")
+            label = notice["label"]
+            if label is not None:
+                label.configure(text="")
 
-        for name in names:
-            var = tk.BooleanVar(value=name in self.watch_accounts)
+        def mark(text: str) -> None:
+            label = notice["label"]
+            if label is not None:
+                label.configure(text=text)
+
+        def add_check(name: str, checked: bool) -> None:
+            if name in checks:
+                checks[name].set(checked)
+                return
+            var = tk.BooleanVar(value=checked)
             checks[name] = var
             box = tk.Checkbutton(
                 inner,
@@ -4061,6 +5250,10 @@ class Desk(tk.Tk):
             )
             box.pack(fill="x", padx=8, pady=1)
             boxes.append((name, box))
+            names.append(name)
+
+        for name in roster:
+            add_check(name, name in self.watch_accounts)
 
         def fit(_event=None) -> None:
             canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0))
@@ -4116,6 +5309,293 @@ class Desk(tk.Tk):
             font=("Microsoft YaHei UI", 9),
         )
         count.pack(side="left")
+        note = tk.Label(
+            foot, text="", bg=BG, fg=TEAL, font=("Microsoft YaHei UI", 9),
+        )
+        note.pack(side="left", padx=(10, 0))
+        notice["label"] = note
+
+        def tell(text: str, parent: tk.Misc | None = None, *, error: bool = False) -> None:
+            owner = parent or dialog
+            show = messagebox.showerror if error else messagebox.showinfo
+            show("关注账户", text, parent=owner)
+            if owner.winfo_exists():
+                try:
+                    owner.grab_set()
+                    owner.lift()
+                except tk.TclError:
+                    pass
+
+        def confirm(text: str, parent: tk.Misc | None = None) -> bool:
+            owner = parent or dialog
+            answer = messagebox.askyesno("关注账户", text, parent=owner)
+            if owner.winfo_exists():
+                try:
+                    owner.grab_set()
+                    owner.lift()
+                except tk.TclError:
+                    pass
+            return bool(answer)
+
+        def hold(window: tk.Toplevel) -> None:
+            try:
+                dialog.grab_release()
+            except tk.TclError:
+                pass
+            window.lift()
+            try:
+                window.grab_set()
+            except tk.TclError:
+                try:
+                    window.update_idletasks()
+                    window.grab_set()
+                except tk.TclError:
+                    logging.exception("could not focus watch list dialog")
+
+        def release(window: tk.Toplevel) -> None:
+            try:
+                window.grab_release()
+            except tk.TclError:
+                pass
+            if window.winfo_exists():
+                window.destroy()
+            if dialog.winfo_exists():
+                try:
+                    dialog.grab_set()
+                    dialog.lift()
+                except tk.TclError:
+                    pass
+
+        def flat(parent: tk.Widget, text: str, command) -> None:
+            tk.Button(
+                parent,
+                text=text,
+                command=command,
+                bg=PANEL,
+                fg=INK,
+                activebackground=PICK,
+                activeforeground=INK,
+                relief="flat",
+                padx=12,
+                pady=3,
+            ).pack(side="left", padx=4)
+
+        def ask_name() -> str | None:
+            box = tk.Toplevel(dialog)
+            box.title("保存关注列表")
+            box.configure(bg=BG)
+            box.transient(dialog)
+            box.resizable(False, False)
+            result: dict[str, str | None] = {"name": None}
+            tk.Label(
+                box, text="列表名称", bg=BG, fg=INK, font=("Microsoft YaHei UI", 10),
+            ).pack(anchor="w", padx=16, pady=(14, 8))
+            var = tk.StringVar()
+            field = tk.Entry(
+                box,
+                textvariable=var,
+                bg=FIELD,
+                fg=INK,
+                insertbackground=TEAL,
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=LINE,
+                highlightcolor=TEAL,
+                font=("Microsoft YaHei UI", 9),
+            )
+            field.pack(fill="x", padx=16, ipady=3)
+            error = tk.Label(
+                box, text="", bg=BG, fg=UP, height=1, font=("Microsoft YaHei UI", 9),
+            )
+            error.pack(anchor="w", padx=16, pady=(6, 0))
+
+            def clear_error(*_args) -> None:
+                try:
+                    if error.winfo_exists():
+                        error.configure(text="")
+                except tk.TclError:
+                    pass
+
+            var.trace_add("write", clear_error)
+
+            def close_box() -> None:
+                release(box)
+
+            def accept_name(_event=None) -> None:
+                title = var.get().strip()
+                if not title:
+                    error.configure(text="先填写列表名称。")
+                    return
+                if len(title) > 40:
+                    error.configure(text="列表名称最多 40 个字。")
+                    return
+                result["name"] = title
+                close_box()
+
+            row = tk.Frame(box, bg=BG)
+            row.pack(pady=(8, 14))
+            flat(row, "确定", accept_name)
+            flat(row, "取消", close_box)
+            box.protocol("WM_DELETE_WINDOW", close_box)
+            box.bind("<Escape>", lambda _e: close_box())
+            field.bind("<Return>", accept_name)
+            box.update_idletasks()
+            box.geometry(
+                f"280x{max(box.winfo_reqheight(), 148)}+{dialog.winfo_rootx() + 20}+{dialog.winfo_rooty() + 72}"
+            )
+            hold(box)
+            field.focus_set()
+            dialog.wait_window(box)
+            return result["name"]
+
+        def use_accounts(accounts: list[str]) -> None:
+            if not dialog.winfo_exists():
+                return
+            wanted = set(accounts)
+            for account in accounts:
+                if account not in checks:
+                    add_check(account, False)
+            for account, var in checks.items():
+                var.set(account in wanted)
+            refresh_count()
+            if query.get():
+                query.set("")
+            apply_query()
+            canvas.yview_moveto(0)
+            mark("已载入")
+
+        def save_named() -> None:
+            if not dialog.winfo_exists():
+                return
+            picked = [name for name in names if checks[name].get()]
+            if not picked:
+                tell("先勾选要保存的账户。")
+                return
+            title = ask_name()
+            if not dialog.winfo_exists() or not title:
+                return
+            stored = load_watch_lists()
+            if title in stored and set(stored[title]) != set(picked):
+                if not confirm(f"列表「{title}」已存在，要覆盖吗？"):
+                    return
+            stored[title] = picked
+            if not save_watch_lists(stored):
+                tell("列表没有写入磁盘。", error=True)
+                return
+            mark("已保存")
+
+        def load_named() -> None:
+            if not dialog.winfo_exists():
+                return
+            stored = load_watch_lists()
+            if not stored:
+                tell("还没有保存过列表。")
+                return
+            pick = tk.Toplevel(dialog)
+            pick.title("载入关注列表")
+            pick.configure(bg=BG)
+            pick.transient(dialog)
+            pick.resizable(False, False)
+            tk.Label(
+                pick,
+                text="选择要载入的列表",
+                bg=BG,
+                fg=INK,
+                font=("Microsoft YaHei UI", 10),
+            ).pack(anchor="w", padx=16, pady=(14, 8))
+            shell = tk.Frame(pick, bg=LINE, padx=1, pady=1)
+            shell.pack(fill="both", expand=True, padx=16)
+            box = tk.Listbox(
+                shell,
+                bg=PANEL,
+                fg=INK,
+                selectbackground=PICK,
+                selectforeground=INK,
+                highlightthickness=0,
+                bd=0,
+                activestyle="none",
+                exportselection=False,
+                font=("Microsoft YaHei UI", 9),
+                height=10,
+            )
+            box.pack(fill="both", expand=True)
+            entries: list[tuple[str, list[str]]] = []
+
+            def fill(select: int = 0) -> None:
+                nonlocal entries
+                entries = list(stored.items())
+                box.delete(0, "end")
+                for list_name, accounts in entries:
+                    box.insert("end", f"{list_name}（{len(accounts)}）")
+                if not entries:
+                    return
+                index = min(max(select, 0), len(entries) - 1)
+                box.selection_clear(0, "end")
+                box.selection_set(index)
+                box.activate(index)
+                box.see(index)
+
+            def chosen() -> tuple[int, str, list[str]] | None:
+                sel = box.curselection()
+                if not sel:
+                    return None
+                index = int(sel[0])
+                if index < 0 or index >= len(entries):
+                    return None
+                list_name, accounts = entries[index]
+                return index, list_name, accounts
+
+            def close_pick() -> None:
+                release(pick)
+
+            def use_selected() -> None:
+                item = chosen()
+                if item is None:
+                    tell("先选择一个列表。", parent=pick)
+                    return
+                _index, _list_name, accounts = item
+                use_accounts(accounts)
+                close_pick()
+
+            def delete_selected() -> None:
+                item = chosen()
+                if item is None:
+                    tell("先选择一个列表。", parent=pick)
+                    return
+                index, list_name, _accounts = item
+                if not confirm(f"删除列表「{list_name}」？", parent=pick):
+                    return
+                backup = stored[list_name]
+                stored.pop(list_name, None)
+                if not save_watch_lists(stored):
+                    stored[list_name] = backup
+                    tell("列表没有写入磁盘。", parent=pick, error=True)
+                    return
+                fill(index)
+
+            row = tk.Frame(pick, bg=BG)
+            row.pack(pady=(10, 14))
+            flat(row, "载入", use_selected)
+            flat(row, "删除", delete_selected)
+            flat(row, "取消", close_pick)
+            box.bind("<Double-Button-1>", lambda _e: use_selected())
+            box.bind("<Return>", lambda _e: use_selected())
+            pick.bind("<Escape>", lambda _e: close_pick())
+            pick.protocol("WM_DELETE_WINDOW", close_pick)
+            current = {name for name, var in checks.items() if var.get()}
+            match = 0
+            for index, (_list_name, accounts) in enumerate(stored.items()):
+                if set(accounts) == current:
+                    match = index
+                    break
+            fill(match)
+            pick.update_idletasks()
+            height = max(pick.winfo_reqheight(), 360)
+            pick.geometry(
+                f"300x{height}+{dialog.winfo_rootx() + 16}+{dialog.winfo_rooty() + 36}"
+            )
+            hold(pick)
+            box.focus_set()
 
         def select_shown(value: bool) -> None:
             text = query.get().strip().lower()
@@ -4134,6 +5614,11 @@ class Desk(tk.Tk):
             else:
                 self._paint_live_filter()
                 self._draw_live_orders()
+
+        lists = tk.Frame(dialog, bg=BG)
+        lists.pack(pady=(2, 0))
+        flat(lists, "保存列表", save_named)
+        flat(lists, "载入列表", load_named)
 
         actions = tk.Frame(dialog, bg=BG)
         actions.pack(pady=(4, 14))
@@ -4159,7 +5644,8 @@ class Desk(tk.Tk):
         dialog.bind("<Escape>", lambda _e: close())
         dialog.grab_set()
         dialog.update_idletasks()
-        dialog.geometry(f"320x520+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 80}")
+        dialog.geometry(f"320x568+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 80}")
+        paint_caption(dialog, self._theme == "dark")
         entry.focus_set()
         fit()
 
@@ -4181,6 +5667,14 @@ class Desk(tk.Tk):
             raws = [row for row in raws if row.get("account") in watched]
         rows = [live_order_row(row) for row in raws]
         rows = self._order_live(rows)
+        watch = self.live_filter == "watch"
+        columns = []
+        for column in LIVE_ORDER_COLS:
+            if watch and column[0] == "price":
+                columns.append(("deal_price", "成交均价", 88, "e"))
+            else:
+                columns.append(column)
+        self.live_sheet.columns = columns
         self.live_sheet.sort_key = self.live_sort_key
         self.live_sheet.sort_dir = self.live_sort_dir
         total = self._live_total(rows) if rows else None
@@ -4211,10 +5705,21 @@ class Desk(tk.Tk):
 
     def _live_value(self, row: dict, key: str, now_s: int | None = None):
         raw = row["raw"]
-        if key == "when":
+        if key in ("dealt", "when"):
+            # 报单时间 keeps a fill-only row in the same time order, using the
+            # fill clock it actually shows. That row has no insert time.
+            if key == "dealt":
+                text = row.get("dealt") or ""
+            else:
+                text = row.get("posted") or row.get("dealt") or ""
+            if not text:
+                return None
             order_id = raw["order_id"]
             number = int(order_id) if str(order_id).lstrip("-").isdigit() else 0
-            return (recent_rank(raw["when"], now_s), number)
+            return (recent_rank(text, now_s), number)
+        if key == "deal_price":
+            value = raw.get("deal_price")
+            return None if value is None else value
         if key in ("price", "original", "traded"):
             return raw[key]
         return raw.get(key) or ""
@@ -4226,12 +5731,14 @@ class Desk(tk.Tk):
             "key": None,
             "mark": "",
             "cells": {
-                "when": cell(f"合计 {len(rows)}"),
+                "dealt": cell(f"合计 {len(rows)}"),
+                "when": cell(""),
                 "account": cell(""),
                 "instrument": cell(""),
                 "side": cell(""),
                 "offset": cell(""),
                 "price": cell(""),
+                "deal_price": cell(""),
                 "original": cell(qty(original)),
                 "traded": cell(qty(traded)),
                 "status": cell(""),
@@ -4257,6 +5764,8 @@ class Desk(tk.Tk):
             return row["cells"]["name"][0]
         if key == "avg_price":
             return raw.get("avg_price")
+        if key == "followed":
+            return row.get("followed") or ""
         if key in ("price", "traded", "remain", "original"):
             return raw[key]
         return raw.get(key) or ""
@@ -4289,7 +5798,11 @@ class Desk(tk.Tk):
 
     def _draw_local(self) -> None:
         raws = self._rows_for_detail(self.local_orders)
-        rows = [local_row(row, self.names.get(row["instrument"], "")) for row in raws]
+        self.local_sheet.columns = follow_columns(LOCAL_COLS, "account", self._show_follow())
+        rows = [
+            local_row(row, self.names.get(row["instrument"], ""), self._follow_of(row))
+            for row in raws
+        ]
         rows = self._order_local(rows)
         self.local_sheet.sort_key = self.local_sort_key
         self.local_sheet.sort_dir = self.local_sort_dir
@@ -4316,6 +5829,8 @@ class Desk(tk.Tk):
             return raw.get("local_status") or raw.get("status") or ""
         if key in ("price", "original"):
             return raw[key]
+        if key == "followed":
+            return row.get("followed") or ""
         return raw.get(key) or ""
 
     def _local_total(self, rows: list[dict]) -> dict:
@@ -4353,7 +5868,10 @@ class Desk(tk.Tk):
             row["expiry"] = self.expiries.get(inst) or None
             row["exchange"] = self.exchanges.get(inst) or ""
 
-    def _apply(self, accounts: list[dict], positions: list[dict], elapsed: float, fills: list[dict] | None = None, trades: list[dict] | None = None, orders: list[dict] | None = None, local_orders: list[dict] | None = None) -> None:
+    def _apply(self, accounts: list[dict], positions: list[dict] | None, elapsed: float, fills: list[dict] | None = None, trades: list[dict] | None = None, orders: list[dict] | None = None, local_orders: list[dict] | None = None) -> None:
+        if positions is None:
+            self._apply_money(accounts, elapsed)
+            return
         self._dismiss_start_video()
         now = time.time()
         if elapsed >= 1 or now - self._logged > 5:
@@ -4433,6 +5951,50 @@ class Desk(tk.Tk):
                 stored.pop("own_var", None)
                 stored.pop("own_var_share", None)
 
+    def _apply_money(self, accounts: list[dict], elapsed: float) -> None:
+        """Paint 操作账户 money, including the 合计 持盈, without a position pass.
+
+        The figures are the account blocks just read. VaR and the position
+        grid keep the last full tick, which used the same prices.
+        """
+        if not self.accounts or len(accounts) != len(self.accounts):
+            return
+        by_account = {row["key"]: row for row in self.accounts}
+        if any(raw.get("account") not in by_account for raw in accounts):
+            return
+        for raw in accounts:
+            row = by_account[raw["account"]]
+            previous = row["raw"]
+            for key in ("var", "var_share", "own_var", "own_var_share"):
+                if key in previous and key not in raw:
+                    raw[key] = previous[key]
+            row["raw"] = raw
+            fresh = account_row(raw)
+            row["cells"] = fresh["cells"]
+            row["mark"] = fresh["mark"]
+            row["risk"] = fresh["risk"]
+            row["ratio"] = fresh["ratio"]
+            row["net"] = fresh["net"]
+            row["var"] = fresh["var"]
+            row["var_share"] = fresh["var_share"]
+            row["own_var"] = fresh["own_var"]
+            row["own_var_share"] = fresh["own_var_share"]
+        visible = self._visible_accounts()
+        sheet = self.accounts_sheet
+        same_order = [row["key"] for row in visible] == [row["key"] for row in sheet.rows]
+        total = sum_accounts(visible) if visible else None
+        if same_order:
+            sheet.total = total
+            sheet._paint_body()
+            sheet._paint_foot()
+        else:
+            sheet.selected = self.picked
+            sheet.set_rows(visible, total, empty=self._account_empty(visible))
+        self._status(visible)
+        stamp = time.strftime("%H:%M:%S")
+        took = f"{elapsed:.2f}s" if elapsed < 1 else f"{elapsed:.1f}s"
+        self.scan_label.configure(text=f"{stamp}    {took}    {len(accounts)} 户", fg=TEAL)
+
     def _redraw_fast(self) -> None:
         visible = self._visible_accounts()
         sheet = self.accounts_sheet
@@ -4451,17 +6013,24 @@ class Desk(tk.Tk):
         equity_of = {row["key"]: row["raw"]["equity"] for row in self.accounts}
         raws = self._rows_for_detail(self.positions)
         self._caption()
-        rows = [position_row(row, equity_of.get(row["account"], 0.0)) for row in raws]
+        grid = self.pos_sheet
+        columns = follow_columns(POS_COLS, "own_var_share", self._show_follow())
+        columns_changed = [col[0] for col in grid.columns] != [col[0] for col in columns]
+        grid.columns = columns
+        rows = [
+            position_row(row, equity_of.get(row["account"], 0.0), self._position_follow(row))
+            for row in raws
+        ]
         rows = self._order_positions(rows)
         total = self._position_total(rows) if rows else None
         empty = "" if not self.accounts else "无持仓"
         keys = [row["key"] for row in rows]
-        grid = self.pos_sheet
         grid.sort_key = self.pos_sort_key
         grid.sort_dir = self.pos_sort_dir
-        if [row["key"] for row in grid.rows] == keys:
+        if not columns_changed and [row["key"] for row in grid.rows] == keys:
             for old, new in zip(grid.rows, rows):
                 old["cells"] = new["cells"]
+                old["followed"] = new.get("followed") or ""
             grid.total = total
             grid._paint_body()
             grid._paint_foot()
@@ -4581,7 +6150,7 @@ class Desk(tk.Tk):
                         continue
                     self._offer((
                         payload["accounts"],
-                        payload["positions"],
+                        payload.get("positions"),
                         payload["elapsed"],
                         payload.get("fills"),
                         payload.get("trades"),
@@ -4619,7 +6188,7 @@ class Desk(tk.Tk):
 
 def _emit(
     accounts: list[dict],
-    positions: list[dict],
+    positions: list[dict] | None,
     elapsed: float,
     fills: list[dict] | None = None,
     trades: list[dict] | None = None,
@@ -4631,9 +6200,12 @@ def _emit(
 
     payload = {
         "accounts": [plain(row) for row in accounts],
-        "positions": [plain(row) for row in positions],
         "elapsed": elapsed,
     }
+    # Account money, and the 合计 持盈, is published before the position walk.
+    # Leaving positions out keeps that paint on the account grid.
+    if positions is not None:
+        payload["positions"] = [plain(row) for row in positions]
     # Fills change when a trade opens or closes. The fast tick only moves 最新价,
     # which the desk already has on the position rows, so this stays off that path.
     if fills is not None:
@@ -4674,7 +6246,9 @@ def scan_once() -> None:
                 return
             last_tick = now
             started = time.perf_counter()
-            lp.retick(handle, accounts, current_positions)
+            lp.retick_accounts(handle, accounts)
+            _emit(accounts, None, time.perf_counter() - started)
+            lp.retick_positions(handle, current_positions)
             _emit(accounts, current_positions, time.perf_counter() - started)
 
         def publish_deals(trades, orders, local_orders, elapsed: float) -> None:
@@ -4762,7 +6336,11 @@ def scan_once() -> None:
                     deals_at = time.perf_counter() + 2
                     continue
                 started = time.perf_counter()
-                if not lp.retick(handle, accounts, positions):
+                if not lp.retick_accounts(handle, accounts):
+                    moved = True
+                    break
+                _emit(accounts, None, time.perf_counter() - started)
+                if not lp.retick_positions(handle, positions):
                     moved = True
                     break
                 elapsed = time.perf_counter() - started

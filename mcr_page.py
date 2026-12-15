@@ -41,6 +41,9 @@ PRODUCT_SOFT = 30.0
 PRODUCT_HARD = 50.0
 SECTOR_SOFT = 50.0
 SECTOR_HARD = 65.0
+# RX often stays under both warning lines. Those names are still drawn,
+# down to this share, instead of vanishing into one gray "其余" series.
+SHOW_FLOOR = 10.0
 REST = "其余品种（从未到 30%）"
 REST_SECTOR = "其余板块（从未到 50%）"
 DROP_ACCOUNT = "665300200077"
@@ -240,16 +243,19 @@ def _write_point(table: dict, point: dict, index: int, width: int) -> None:
             values[index] = 0.0
 
 
-def group_daily(group: str, history: History, day: str, snap: Snap | None) -> History:
-    """RC and RX have no settlement series of their own.
-
-    The downloaded daily history is the whole book. Splicing an RC or RX
-    point onto it would mix two books, so those charts show only the live point.
-    """
+def history_url(group: str) -> str:
+    """全部 is every account. RC and RX are that prefix on the same report."""
     if group in ("rc", "rx"):
-        if snap is None or not day:
-            return History()
-        return with_live(History(), day, snap)
+        return HISTORY_URL + "&book=" + group
+    return HISTORY_URL
+
+
+def group_daily(group: str, history: History, day: str, snap: Snap | None) -> History:
+    """One book's settlement series. Today is the memory book for that book.
+
+    `history` is already 全部, RC, or RX. The live point replaces today.
+    """
+    del group
     if snap is None or not day:
         return history
     return with_live(history, day, snap)
@@ -367,19 +373,8 @@ def parse_history(payload: dict) -> History:
     return History(dates, products, distance_product, distance_sector, sectors)
 
 
-def load_history() -> History:
-    try:
-        payload = json.loads(_history_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return History()
-    if payload.get("version") != 1:
-        return History()
-    return parse_history(payload)
-
-
-def save_history(history: History) -> None:
-    payload = {
-        "version": 1,
+def _history_payload(history: History) -> dict:
+    return {
         "ok": True,
         "dates": history.dates,
         "productData": history.products,
@@ -387,10 +382,48 @@ def save_history(history: History) -> None:
         "distanceProduct": history.distance_product,
         "distanceSector": history.distance_sector,
     }
+
+
+def load_histories() -> dict[str, History]:
+    """Daily series for 全部, RC, and RX. An older file is the 全部 series."""
+    books = {key: History() for key in ("all", "rc", "rx")}
+    try:
+        payload = json.loads(_history_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return books
+    if not isinstance(payload, dict):
+        return books
+    nested = payload.get("books") if payload.get("version") == 2 else None
+    if isinstance(nested, dict):
+        for key in books:
+            item = nested.get(key)
+            if isinstance(item, dict) and item.get("dates"):
+                books[key] = parse_history(item)
+        return books
+    if payload.get("version") == 1:
+        books["all"] = parse_history(payload)
+    return books
+
+
+def save_histories(books: dict[str, History]) -> None:
+    payload = {
+        "version": 2,
+        "books": {key: _history_payload(books.get(key) or History()) for key in ("all", "rc", "rx")},
+    }
     path = _history_path()
     temp = path.with_suffix(".json.tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     temp.replace(path)
+
+
+def load_history() -> History:
+    return load_histories()["all"]
+
+
+def save_history(history: History) -> None:
+    books = load_histories()
+    books["all"] = history
+    save_histories(books)
 
 
 def _clean_bars(bars) -> list[dict]:
@@ -441,8 +474,35 @@ def _product_color(code: str, index: int, palette: dict) -> str:
     return _fit(PRODUCT_COLORS.get(code) or FALLBACK_COLORS[index % len(FALLBACK_COLORS)], palette)
 
 
+def scope_rows(positions: list[dict], group: str) -> list[dict]:
+    """RC/RX keep accounts whose name starts with that prefix. 全部 keeps all."""
+    if group not in ("rc", "rx"):
+        return positions
+    return [
+        row for row in positions
+        if str(row.get("account") or "").strip().lower().startswith(group)
+    ]
+
+
 def _sector_color(name: str, index: int, palette: dict) -> str:
     return _fit(SECTOR_COLORS.get(name) or FALLBACK_COLORS[index % len(FALLBACK_COLORS)], palette)
+
+
+def _split_ranked(ranked, soft: float):
+    """Keep names that crossed the warning.
+
+    When none did, keep the ones at or above 10% (or the largest, if the
+    whole book is quieter than that). A one-point RX chart otherwise has
+    only gray series, and a gray series with one point is not drawn.
+    """
+    highlighted = [item for item in ranked if item[2] >= soft]
+    others = [item for item in ranked if item[2] < soft]
+    if highlighted or not others or others[0][2] <= 0:
+        return highlighted, others
+    cut = SHOW_FLOOR if others[0][2] >= SHOW_FLOOR else others[0][2]
+    promoted = [item for item in others if item[2] >= cut]
+    rest = [item for item in others if item[2] < cut]
+    return promoted, rest
 
 
 def product_lines(view: History, palette: dict) -> list[Series]:
@@ -451,8 +511,7 @@ def product_lines(view: History, palette: dict) -> list[Series]:
         peak = max(values) if values else 0.0
         ranked.append((code, values, peak))
     ranked.sort(key=lambda item: item[2], reverse=True)
-    highlighted = [item for item in ranked if item[2] >= PRODUCT_SOFT]
-    others = [item for item in ranked if item[2] < PRODUCT_SOFT]
+    highlighted, others = _split_ranked(ranked, PRODUCT_SOFT)
     lines = []
     for index, (code, values, _peak) in enumerate(highlighted):
         lines.append(Series(
@@ -480,8 +539,7 @@ def sector_lines(view: History, palette: dict) -> list[Series]:
         peak = max(values) if values else 0.0
         ranked.append((name, values, peak))
     ranked.sort(key=lambda item: item[2], reverse=True)
-    highlighted = [item for item in ranked if item[2] >= SECTOR_SOFT]
-    others = [item for item in ranked if item[2] < SECTOR_SOFT]
+    highlighted, others = _split_ranked(ranked, SECTOR_SOFT)
     lines = []
     for index, (name, values, _peak) in enumerate(highlighted):
         lines.append(Series(
@@ -706,7 +764,11 @@ class LineChart(tk.Canvas):
             y = y_of(0)
             self.create_line(left, y, left + plot_w, y, fill=_red(colors))
         count = len(self.labels)
-        self._xs = [left + plot_w * (index / max(count - 1, 1)) for index in range(count)]
+        if count <= 1:
+            # One live point (RC/RX daily) sits in the plot, not on the axis.
+            self._xs = [left + plot_w / 2]
+        else:
+            self._xs = [left + plot_w * (index / (count - 1)) for index in range(count)]
         thin = [series for series in self.series if series.width <= 1.05 and not series.dash]
         thick = [series for series in self.series if series not in thin]
         peaks = []
@@ -737,13 +799,24 @@ class LineChart(tk.Canvas):
     def _range(self) -> tuple[float, float]:
         if self.kind == "pct":
             peak = 0.0
+            ref = 0.0
             for series in self.series:
-                if series.legend in self._hidden or not series.tip:
+                if series.legend in self._hidden or not series.values:
                     continue
-                if series.values:
-                    peak = max(peak, max(series.values))
-            high = max(90.0, math.ceil((peak + 5) / 10) * 10)
-            return 0.0, high
+                top = max(series.values)
+                if series.dash or not series.tip:
+                    ref = max(ref, top)
+                else:
+                    peak = max(peak, top)
+            # History that has crossed 30% stays on the 0–90 frame.
+            # A quieter book (RX products sit near 20%) uses the warning
+            # lines as the top, so those shares are not a stripe on 0%.
+            if peak >= PRODUCT_SOFT:
+                high = max(90.0, math.ceil((peak + 5) / 10) * 10)
+            else:
+                span = max(peak, ref, SHOW_FLOOR)
+                high = math.ceil((span + 8) / 10) * 10
+            return 0.0, float(high)
         low, high = 0.0, 0.0
         seen = False
         for series in self.series:
@@ -855,7 +928,8 @@ class McrPage(tk.Frame):
         super().__init__(master, bg=palette["BG"])
         self.palette = dict(palette)
         self.model = load_cached_model() or RiskModel()
-        self._history = load_history()
+        self._histories = load_histories()
+        self._history = self._histories["all"]
         self._bars_of = load_bar_books()
         self._group = "all"
         self._bars = self._bars_of["all"]
@@ -866,6 +940,7 @@ class McrPage(tk.Frame):
         self._have_live = False
         self._day = ""
         self._history_error = ""
+        self._history_errors: dict[str, str] = {}
         self._model_error = ""
         self._saved_at = 0.0
         self._dirty = True
@@ -984,13 +1059,13 @@ class McrPage(tk.Frame):
         if grouped:
             self._subtitle.configure(
                 text=(
-                    f"{name} 账户。这组没有单独的日频结算序列，日频图只保留当前内存算出的一个点。"
-                    f"5 分钟从这次选出{name}起单独记录。"
+                    f"{name} 账户。日频是这组账户自己的结算序列，和全部同一套算法，最后一个点改为这组的融航内存持仓。"
+                    "5 分钟从本机打开起每 5 分钟记一次这组持仓，三组各记各的。"
                     "波动和相关仍是日频 20 日 / 252 日，和组合 VaR 同一套。"
                 )
             )
-            day = f"{name} 只画当前内存持仓。彩色线、金色虚线和红色点线的口径不变。"
-            minute = f"{name} 从这次筛选起每 5 分钟记一次，三组各记各的。本机没开着的时段不会补。"
+            day = ""
+            minute = ""
         else:
             self._subtitle.configure(
                 text="日频沿用风险报告的结算序列，最后一个点改为融航内存持仓。5 分钟从本机打开起每 5 分钟记一次内存持仓。波动和相关仍是日频 20 日 / 252 日，和组合 VaR 同一套。"
@@ -1040,24 +1115,44 @@ class McrPage(tk.Frame):
         self._paint(force=True)
 
     def feed(self, positions: list[dict], ready: bool = False) -> None:
-        """Fold the latest memory book into today's point and the open 5-minute bar."""
+        """Fold every book's memory positions into today and the open 5-minute bar.
+
+        The desk passes the whole list. 全部, RC, and RX are written on each
+        read, so switching group does not start the minute series over.
+        """
         self._ready = ready
-        book = live_book(report_positions(positions))
-        self._flat = ready and not book
-        if not book or not self.model.ready:
+        rows = report_positions(positions)
+        visible = live_book(scope_rows(rows, self._group))
+        self._flat = ready and not visible
+        if not self.model.ready:
             self._dirty = True
             return
-        snap = snapshot(book, self.model)
-        if snap is None:
-            return
-        self._live = snap
-        self._live_of[self._group] = snap
-        self._have_live = True
         self._day = trading_day(datetime.now())
-        self._remember(snap)
+        closed = False
+        for group in ("all", "rc", "rx"):
+            book = live_book(rows if group == "all" else scope_rows(rows, group))
+            if not book:
+                continue
+            snap = snapshot(book, self.model)
+            if snap is None:
+                continue
+            self._live_of[group] = snap
+            if group == self._group:
+                self._live = snap
+                self._have_live = True
+            if self._remember(group, snap):
+                closed = True
+        now = time.time()
+        if closed or now - self._saved_at > 30:
+            try:
+                save_bar_books(self._bars_of)
+                self._saved_at = now
+            except OSError:
+                LOG.exception("could not save 5-minute bars")
         self._dirty = True
 
-    def _remember(self, snap: Snap) -> None:
+    def _remember(self, group: str, snap: Snap) -> bool:
+        bars = self._bars_of.setdefault(group, [])
         key = bucket_5(datetime.now())
         bar = {
             "t": key,
@@ -1066,27 +1161,24 @@ class McrPage(tk.Frame):
             "products": snap.products,
             "sectors": snap.sectors,
         }
-        closed = bool(self._bars) and self._bars[-1].get("t") != key
-        if self._bars and self._bars[-1].get("t") == key:
-            self._bars[-1] = bar
+        closed = bool(bars) and bars[-1].get("t") != key
+        if bars and bars[-1].get("t") == key:
+            bars[-1] = bar
         else:
-            self._bars.append(bar)
-            self._trim_bars()
-        now = time.time()
-        if closed or now - self._saved_at > 30:
-            try:
-                save_bar_books(self._bars_of)
-                self._saved_at = now
-            except OSError:
-                LOG.exception("could not save 5-minute bars")
+            bars.append(bar)
+            self._trim_bars(bars)
+        if group == self._group:
+            self._bars = bars
+        return closed
 
-    def _trim_bars(self) -> None:
+    def _trim_bars(self, bars: list[dict] | None = None) -> None:
+        target = self._bars if bars is None else bars
         cutoff = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d")
-        kept = [bar for bar in self._bars if str(bar.get("t") or "")[:10] >= cutoff]
+        kept = [bar for bar in target if str(bar.get("t") or "")[:10] >= cutoff]
         if len(kept) > 2500:
             kept = kept[-2500:]
         # Slice so this group's list stays the one stored on _bars_of.
-        self._bars[:] = kept
+        target[:] = kept
 
     def _worker(self) -> None:
         while not self._stop.is_set():
@@ -1099,20 +1191,29 @@ class McrPage(tk.Frame):
                 LOG.warning("mcr model: %s", exc)
                 self._inbox.put(("model_error", str(exc)))
                 wait = 60
-            try:
-                payload = _get_json(HISTORY_URL, 90)
-                if not payload.get("ok"):
-                    raise RuntimeError(payload.get("error") or "history failed")
-                history = parse_history(payload)
-                if not history.dates:
-                    raise RuntimeError("history was empty")
-                save_history(history)
-                self._inbox.put(("history", history))
-                LOG.info("mcr history %s to %s (%s)", history.dates[0], history.dates[-1], len(history.dates))
-            except Exception as exc:
-                LOG.warning("mcr history: %s", exc)
-                self._inbox.put(("history_error", str(exc)))
-                wait = min(wait, 120)
+            disk = load_histories()
+            # RX first: that is the book people compare with 全部.
+            for group in ("rx", "all", "rc"):
+                if self._stop.is_set():
+                    return
+                try:
+                    payload = _get_json(history_url(group), 180)
+                    if not payload.get("ok"):
+                        raise RuntimeError(payload.get("error") or "history failed")
+                    history = parse_history(payload)
+                    if not history.dates:
+                        raise RuntimeError("history was empty")
+                    disk[group] = history
+                    save_histories(disk)
+                    self._inbox.put(("history", (group, history)))
+                    LOG.info(
+                        "mcr history %s %s to %s (%s)",
+                        group, history.dates[0], history.dates[-1], len(history.dates),
+                    )
+                except Exception as exc:
+                    LOG.warning("mcr history %s: %s", group, exc)
+                    self._inbox.put(("history_error", (group, str(exc))))
+                    wait = min(wait, 120)
             if self._stop.wait(wait):
                 return
 
@@ -1130,12 +1231,20 @@ class McrPage(tk.Frame):
                     self._model_error = payload
                     self._dirty = True
                 elif kind == "history":
-                    self._history = payload
+                    group, history = payload
+                    self._histories[group] = history
+                    if group == "all":
+                        self._history = history
+                    self._history_errors.pop(group, None)
                     self._history_error = ""
                     self._dirty = True
-                elif kind == "history_error" and not self._history.dates:
-                    self._history_error = payload
-                    self._dirty = True
+                elif kind == "history_error":
+                    group, message = payload
+                    held = self._histories.get(group) or History()
+                    if not held.dates:
+                        self._history_errors[group] = message
+                        self._history_error = message
+                        self._dirty = True
         except queue.Empty:
             pass
         if self._dirty and self.winfo_ismapped():
@@ -1143,7 +1252,8 @@ class McrPage(tk.Frame):
         self.after(400, self._drain)
 
     def _daily(self) -> History:
-        return group_daily(self._group, self._history, self._day, self._live)
+        history = self._histories.get(self._group) or History()
+        return group_daily(self._group, history, self._day, self._live)
 
     def _status_text(self) -> str:
         parts = []
@@ -1161,11 +1271,10 @@ class McrPage(tk.Frame):
             parts.append("波动模型暂不可用")
         else:
             parts.append("正在读取波动模型")
-        if self._group in ("rc", "rx"):
-            parts.append("日频只画当前内存")
-        elif self._history.dates:
-            parts.append(f"日频 {self._history.dates[0]} 至 {self._history.dates[-1]}")
-        elif self._history_error:
+        history = self._histories.get(self._group) or History()
+        if history.dates:
+            parts.append(f"日频 {history.dates[0]} 至 {history.dates[-1]}")
+        elif self._history_errors.get(self._group):
             parts.append("日频历史暂不可用")
         else:
             parts.append("正在读取日频历史")
@@ -1181,8 +1290,8 @@ class McrPage(tk.Frame):
         daily = self._daily()
         minutes = history_from_bars(self._bars)
         many_days = len({bar.get("t", "")[:10] for bar in self._bars}) > 1
-        day_empty = "正在读取这组账户的持仓…" if self._group in ("rc", "rx") else "正在读取日频历史…"
-        minute_empty = "选出这组后开始记录，每 5 分钟一个点" if self._group in ("rc", "rx") else "打开后开始记录，每 5 分钟一个点"
+        day_empty = "正在读取日频历史…"
+        minute_empty = "打开后开始记录，每 5 分钟一个点"
         views = {
             "day_products": (daily, "product", day_empty),
             "min_products": (minutes, "product", minute_empty),
@@ -1294,8 +1403,31 @@ def check() -> None:
     assert stored.sectors["生鲜"] == [40.0, 0.0]
     assert stored.sectors["有色"] == [0.0, 10.0]
     scoped = group_daily("rx", base, "2026-12-14", snap)
-    assert scoped.dates == ["2026-12-14"]
-    assert scoped.products["AP"] == [snap.products["AP"]]
+    assert scoped.dates[0] == "2026-12-11" and scoped.dates[-1] == "2026-12-14"
+    assert scoped.products["AP"][0] == 10.0
+    assert scoped.products["AP"][-1] == snap.products["AP"]
     whole = group_daily("all", base, "2026-12-14", snap)
-    assert whole.dates[0] == "2026-12-11" and whole.dates[-1] == "2026-12-14"
-    assert group_daily("rc", base, "", None).dates == []
+    assert whole.dates == scoped.dates
+    assert group_daily("rc", History(), "", None).dates == []
+    assert history_url("rx").endswith("&book=rx")
+    assert history_url("all") == HISTORY_URL
+    assert [row["account"] for row in scope_rows(
+        [{"account": "rx330"}, {"account": "RC01"}, {"account": "rx000"}], "rx",
+    )] == ["rx330", "rx000"]
+    quiet = History(
+        ["2026-12-15"],
+        {"MA": [21.48], "AP": [18.99], "P": [11.96], "CU": [2.81]},
+        [8.5],
+        [1.5],
+        {"能源化工": [48.5], "生鲜": [22.44], "农产": [18.9], "有色": [4.34]},
+    )
+    palette = {"BG": "#ffffff"}
+    named = [series.name for series in product_lines(quiet, palette) if series.peak]
+    assert named == [_prod_label("MA"), _prod_label("AP"), _prod_label("P")]
+    faded = [series for series in product_lines(quiet, palette) if series.legend == REST]
+    assert len(faded) == 1 and faded[0].name == _prod_label("CU") and not faded[0].dot
+    sectors = [series.name for series in sector_lines(quiet, palette) if series.peak]
+    assert sectors == ["能源化工", "生鲜", "农产"]
+    loud = History(["2026-12-15"], {"M": [51.0], "CU": [3.0]}, [0.0], [0.0], {"农产": [64.0]})
+    loud_names = [series.name for series in product_lines(loud, palette) if series.peak]
+    assert loud_names == [_prod_label("M")]

@@ -530,7 +530,7 @@ class StartVideo:
         line.pack_propagate(False)
         line.pack(fill="x")
         tk.Label(
-            bar, text="正在读取融航内存", bg="#000000", fg="#e7ebf0",
+            bar, text="loading", bg="#000000", fg="#e7ebf0",
             font=("Microsoft YaHei UI", 14),
         ).pack(pady=(16, 0))
         hint = tk.Label(

@@ -590,6 +590,15 @@ def money(blob: bytes, at: int) -> dict | None:
     force = struct.unpack_from("<d", blob, at + FORCE_LINE)[0]
     cash = struct.unpack_from("<d", blob, at + CASH_FLOW)[0]
     cost = struct.unpack_from("<d", blob, at + NET_COST)[0]
+    # A zero on the Ronghang grid is sometimes a float speck below zero.
+    # rx084's 保证金 was -2.7e-12, which is 0.00 on screen, and `0 <= margin`
+    # then dropped the whole account: about 19.67M of 动态权益, its 平盈 and
+    # its 冻结保证金, so 合计 sat under the risk client.
+    pre = snap(pre)
+    margin = snap(margin)
+    fee = snap(fee)
+    warn = snap(warn)
+    force = snap(force)
     premium = snap(struct.unpack_from("<d", blob, at + PREMIUM)[0])
     deposit = snap(struct.unpack_from("<d", blob, at + DEPOSIT)[0])
     cash_out = snap(struct.unpack_from("<d", blob, at + CASH_OUT)[0])
@@ -2910,12 +2919,61 @@ def _write_mem(handle, addr: int, data: bytes) -> None:
         raise OSError(f"write {addr:#x} failed ({ctypes.get_last_error()})")
 
 
-def _cstring(handle, ptr: int) -> tuple[int, int, str] | None:
+# Account the 刷新 button sends. The view keeps it in a CString. An empty
+# field points at MFC's shared nil string (nRefs -1, no room to write).
+_TRADE_ACCOUNT = 0x11E0
+_ORDER_ACCOUNT = 0xD24
+_OWNED_ACCOUNT: dict[int, int] = {}
+
+
+def _image_span(handle) -> tuple[int, int]:
+    """Base and size of the 32-bit risk client. Vtables sit in that image."""
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    if struct.calcsize("P") == 8:
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE, ctypes.c_uint, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p
+        ]
+        peb = ctypes.c_ulonglong()
+        status = ntdll.NtQueryInformationProcess(handle, 26, ctypes.byref(peb), ctypes.sizeof(peb), None)
+        peb_addr = peb.value
+    else:
+        class _PBI(ctypes.Structure):
+            _fields_ = [
+                ("ExitStatus", ctypes.c_long),
+                ("PebBaseAddress", ctypes.c_void_p),
+                ("AffinityMask", ctypes.c_size_t),
+                ("BasePriority", ctypes.c_long),
+                ("UniqueProcessId", ctypes.c_size_t),
+                ("InheritedFromUniqueProcessId", ctypes.c_size_t),
+            ]
+
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE, ctypes.c_uint, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p
+        ]
+        info = _PBI()
+        status = ntdll.NtQueryInformationProcess(handle, 0, ctypes.byref(info), ctypes.sizeof(info), None)
+        peb_addr = int(info.PebBaseAddress or 0)
+    if status != 0 or not peb_addr:
+        return 0x400000, 0x4C0000
+    raw = read(handle, peb_addr + 8, 4)
+    if len(raw) < 4:
+        return 0x400000, 0x4C0000
+    base = struct.unpack("<I", raw)[0]
+    if not (0x10000 <= base < 0x80000000):
+        return 0x400000, 0x4C0000
+    return base, 0x4C0000
+
+
+def _cstring(handle, ptr: int) -> tuple[int, int, int, str] | None:
+    """nRefs, length, alloc, text. The shared nil string has nRefs -1."""
+    if ptr < 0x10000:
+        return None
     header = read(handle, ptr - 12, 12 + 32)
     if len(header) < 16:
         return None
     refs, length, alloc = struct.unpack_from("<iii", header)
-    if not (1 <= refs <= 8 and 0 <= length <= 16 and length <= alloc <= 256):
+    if refs < -1 or refs > 8 or length < 0 or alloc < 0 or length > alloc or alloc > 256:
         return None
     raw = header[12 : 12 + length]
     try:
@@ -2924,18 +2982,18 @@ def _cstring(handle, ptr: int) -> tuple[int, int, str] | None:
         return None
     if text and _ACCOUNT_NAME.fullmatch(text) is None:
         return None
-    return length, alloc, text
+    return refs, length, alloc, text
 
 
-def _account_string(handle, button: int) -> int | None:
-    """Address of the account CString the refresh button queries.
-
-    The button's CWnd keeps m_hWnd 0x20 bytes after its vtable, and the
-    account string sits 0x38 bytes before that hwnd.
-    """
-    needle = int(button).to_bytes(4, "little")
-    for base, size in regions(handle):
-        data = read(handle, base, size)
+def _view_base(handle, button: int) -> int | None:
+    """CWnd of the view that owns this 刷新 button. m_hWnd is at +0x20."""
+    parent = _user32().GetParent(button)
+    if not parent:
+        return None
+    image, size = _image_span(handle)
+    needle = int(parent).to_bytes(4, "little")
+    for base, region in regions(handle):
+        data = read(handle, base, region)
         if len(data) < 0x40:
             continue
         start = 0
@@ -2944,24 +3002,81 @@ def _account_string(handle, button: int) -> int | None:
             if at < 0:
                 break
             start = at + 4
-            if at < 0x38 or at % 4:
+            if at < 0x20 or at % 4:
                 continue
             vtable = struct.unpack_from("<I", data, at - 0x20)[0]
-            if not (0x401000 <= vtable <= 0x7B0000):
-                continue
-            ptr = struct.unpack_from("<I", data, at - 0x38)[0]
-            if _cstring(handle, ptr) is None:
-                continue
-            return ptr
+            if image <= vtable < image + size:
+                return base + at - 0x20
     return None
 
 
-def _set_account(handle, ptr: int, alloc: int, account: str) -> None:
+def _account_slot(handle, button: int, offset: int) -> int | None:
+    """Address of the CString pointer the refresh reads."""
+    base = _view_base(handle, button)
+    if base is None:
+        return None
+    slot = base + offset
+    ptr = read(handle, slot, 4)
+    if len(ptr) < 4:
+        return None
+    if _cstring(handle, struct.unpack("<I", ptr)[0]) is None:
+        return None
+    return slot
+
+
+def _snapshot_account(handle, slot: int) -> tuple[bytes, bytes | None]:
+    """The slot pointer, and the buffer bytes when that buffer can be edited."""
+    pointer = read(handle, slot, 4)
+    if len(pointer) < 4:
+        return b"", None
+    ptr = struct.unpack("<I", pointer)[0]
+    info = _cstring(handle, ptr)
+    body = None
+    if info and info[0] >= 1 and info[2] > 0:
+        body = read(handle, ptr - 12, 12 + info[2] + 1)
+    return pointer, body
+
+
+def _restore_account(handle, slot: int, pointer: bytes, body: bytes | None) -> None:
+    now = read(handle, slot, 4)
+    if body and now == pointer:
+        ptr = struct.unpack("<I", pointer)[0]
+        _write_mem(handle, ptr - 12, body)
+    elif pointer and now != pointer:
+        _write_mem(handle, slot, pointer)
+
+
+def _assign_account(handle, slot: int, account: str) -> None:
+    """Point the view's account CString at `account`.
+
+    A real buffer is overwritten. The shared nil string is not: a private
+    buffer is installed in the slot instead. nRefs stays above 1 so the view
+    copies that buffer on the next assign instead of freeing the page.
+    """
     raw = account.encode("ascii")
-    if len(raw) >= alloc:
+    if len(raw) > 63:
         raise ValueError(account)
-    _write_mem(handle, ptr - 8, struct.pack("<i", len(raw)))
-    _write_mem(handle, ptr, raw + b"\x00")
+    current = read(handle, slot, 4)
+    ptr = struct.unpack("<I", current)[0] if len(current) == 4 else 0
+    info = _cstring(handle, ptr)
+    if info is not None and info[0] >= 1 and info[2] > len(raw):
+        _write_mem(handle, ptr - 8, struct.pack("<i", len(raw)))
+        _write_mem(handle, ptr, raw + b"\x00")
+        return
+    owned = _OWNED_ACCOUNT.get(slot)
+    if not owned:
+        kernel32.VirtualAllocEx.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD
+        ]
+        kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+        page = kernel32.VirtualAllocEx(handle, None, 0x1000, 0x3000, 0x04)
+        page = int(ctypes.cast(page, ctypes.c_void_p).value or 0) & 0xFFFFFFFF
+        if not page:
+            raise OSError(f"account buffer alloc failed ({ctypes.get_last_error()})")
+        owned = page + 12
+        _OWNED_ACCOUNT[slot] = owned
+    _write_mem(handle, owned - 12, struct.pack("<iii", 2, len(raw), 64) + raw + b"\x00")
+    _write_mem(handle, slot, struct.pack("<I", owned))
 
 
 def _log_sizes() -> dict[str, int]:
@@ -3017,9 +3132,9 @@ def _log_new(sizes: dict[str, int]) -> str:
     return "".join(chunks)
 
 
-def _query_account(user32, handle, button: int, ptr: int, alloc: int, account: str, done: tuple[str, ...]) -> bool:
+def _query_account(user32, handle, button: int, slot: int, account: str, done: tuple[str, ...]) -> bool:
     sizes = _log_sizes()
-    _set_account(handle, ptr, alloc, account)
+    _assign_account(handle, slot, account)
     user32.SendMessageW(button, 0x00F5, 0, 0)
     marker = f"[{account}]"
     deadline = time.perf_counter() + 8
@@ -3052,26 +3167,19 @@ def load_missing_orders(only: list[str] | None = None, *, force: bool = False, i
         return 0
     queried = 0
     try:
-        trade_ptr = _account_string(handle, trade_button)
-        if trade_ptr is None:
+        trade_slot = _account_slot(handle, trade_button, _TRADE_ACCOUNT)
+        if trade_slot is None:
             logging.info("order load skipped, account field not found")
             return 0
+        trade_ptr = struct.unpack("<I", read(handle, trade_slot, 4))[0]
         current = _cstring(handle, trade_ptr)
         if current is None:
             return 0
-        _length, alloc, original = current
-        saved = read(handle, trade_ptr - 12, 12 + alloc)
+        _refs, _length, _alloc, original = current
+        trade_saved, trade_body = _snapshot_account(handle, trade_slot)
         order_button = _refresh_button(user32, "强撤") if include_orders else None
-        order_ptr = _account_string(handle, order_button) if order_button else None
-        order_saved = None
-        order_alloc = 0
-        if order_ptr and order_ptr != trade_ptr:
-            order_now = _cstring(handle, order_ptr)
-            if order_now is None:
-                order_ptr = None
-            else:
-                order_alloc = order_now[1]
-                order_saved = read(handle, order_ptr - 12, 12 + order_alloc)
+        order_slot = _account_slot(handle, order_button, _ORDER_ACCOUNT) if order_button else None
+        order_saved, order_body = _snapshot_account(handle, order_slot) if order_slot else (b"", None)
         if only is None:
             names = _combo_accounts(user32)
         else:
@@ -3089,15 +3197,13 @@ def load_missing_orders(only: list[str] | None = None, *, force: bool = False, i
         try:
             for index, (name, need_trade, need_order) in enumerate(pending, start=1):
                 if need_trade and not _query_account(
-                    user32, handle, trade_button, trade_ptr, alloc, name,
+                    user32, handle, trade_button, trade_slot, name,
                     ("OnRspQryTrade finish", "查询成交单结束"),
                 ):
                     logging.info("order load trade %s timed out", name)
-                if need_order and order_button and order_ptr:
-                    target = order_ptr
-                    target_alloc = alloc if target == trade_ptr else order_alloc
+                if need_order and order_button and order_slot:
                     if not _query_account(
-                        user32, handle, order_button, target, target_alloc, name,
+                        user32, handle, order_button, order_slot, name,
                         ("QryOrder finished", "OnRspQryOrder"),
                     ):
                         logging.info("order load orders %s timed out", name)
@@ -3107,10 +3213,9 @@ def load_missing_orders(only: list[str] | None = None, *, force: bool = False, i
                     if on_progress is not None:
                         on_progress()
         finally:
-            if saved:
-                _write_mem(handle, trade_ptr - 12, saved)
-            if order_saved and order_ptr:
-                _write_mem(handle, order_ptr - 12, order_saved)
+            _restore_account(handle, trade_slot, trade_saved, trade_body)
+            if order_slot and order_slot != trade_slot:
+                _restore_account(handle, order_slot, order_saved, order_body)
             if original:
                 sizes = _log_sizes()
                 user32.SendMessageW(trade_button, 0x00F5, 0, 0)

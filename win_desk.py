@@ -2005,9 +2005,10 @@ LOCAL_COLS = [
     ("order_id", "报单编号", 110, "e"),
 ]
 
-# rx222 copies other accounts. rx000 is not one of those sources.
+# rx222 copies other accounts. rx000 and rc20 trade the day signal themselves.
 FOLLOW_ACCOUNT = "rx222"
-_NOT_FOLLOWED = frozenset({FOLLOW_ACCOUNT, "rx000"})
+_NOT_FOLLOWED = frozenset({FOLLOW_ACCOUNT, "rx000", "rc20"})
+QUANT_VIEWS = ("rx000", "rx222", "rc20")
 # A copy goes out after the source fill is seen, plus a delay of at most 30s.
 FOLLOW_LAG = 45
 _MAX_COPY_MULTIPLE = 10
@@ -3617,12 +3618,10 @@ class Desk(tk.Tk):
         )
         trade = DeskMenu(self, tearoff=0)
         quant = DeskMenu(trade, tearoff=0)
-        quant.add_radiobutton(
-            label="rx000", value="rx000", variable=self._view_var, command=self._choose_view,
-        )
-        quant.add_radiobutton(
-            label="rx222", value="rx222", variable=self._view_var, command=self._choose_view,
-        )
+        for account in QUANT_VIEWS:
+            quant.add_radiobutton(
+                label=account, value=account, variable=self._view_var, command=self._choose_view,
+            )
         trade.add_cascade(label="量化交易", menu=quant)
         built = (function, child, trade, quant, system, settings, help_menu)
         kept = [menu for menu in self._menus if menu not in built]
@@ -3912,7 +3911,7 @@ class Desk(tk.Tk):
 
         self._quant_pages = {}
         self._trade_pages = {}
-        for account in ("rx000", "rx222"):
+        for account in QUANT_VIEWS:
             page = QuantPage(self._content, account, self._palette())
             self._trade_pages[account] = page
             self._quant_pages[account] = page

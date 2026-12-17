@@ -75,9 +75,9 @@ def _save_catalog(rows: list[dict]) -> None:
 
 _emergency_lock = threading.RLock()
 _EMERGENCY_PATH: Path | None = None
-EMERGENCY_ACCOUNTS = ("rx000", "rx222")
-# rx222 copies other accounts. It does not copy itself or rx000.
-_NOT_FOLLOWED = frozenset({"rx000", "rx222"})
+EMERGENCY_ACCOUNTS = ("rx000", "rx222", "rc20")
+# rx222 copies other accounts. It does not copy itself, rx000, or rc20.
+_NOT_FOLLOWED = frozenset({"rx000", "rx222", "rc20"})
 _ACCOUNT_NAME = re.compile(r"^[a-z][a-z0-9]{1,15}$")
 
 

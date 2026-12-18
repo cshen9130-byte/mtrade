@@ -75,9 +75,9 @@ def _save_catalog(rows: list[dict]) -> None:
 
 _emergency_lock = threading.RLock()
 _EMERGENCY_PATH: Path | None = None
-EMERGENCY_ACCOUNTS = ("rx000", "rx222")
-# rx222 copies other accounts. It does not copy itself or rx000.
-_NOT_FOLLOWED = frozenset({"rx000", "rx222"})
+EMERGENCY_ACCOUNTS = ("rx000", "rx222", "rc20")
+# rx222 copies other accounts. It does not copy itself, rx000, or rc20.
+_NOT_FOLLOWED = frozenset({"rx000", "rx222", "rc20"})
 _ACCOUNT_NAME = re.compile(r"^[a-z][a-z0-9]{1,15}$")
 
 
@@ -395,7 +395,7 @@ class QuantPage(tk.Frame):
             self.signal_form,
             text=(
                 "每日一组，一多一空，上期所有色：CU 铜、AL 铝、ZN 锌、PB 铅、NI 镍、SN 锡。"
-                "交易日期是日盘那天。开仓窗口是前一晚 21:00 到 21:10，两腿行情都到了就一起开，过了 21:10 不再补开。"
+                "交易日期是日盘那天。开仓是前一晚 21:00 到 21:01，对着盘口打，3 秒不成交就撤掉再追，到 21:01 没建满就撤单平仓。"
                 "当天 14:55 平今。所以 12-11 的信号在 12-10 晚上这个窗口开仓。周六日盘从周五 21:00 开始。"
                 "休市日和节后没有夜盘的交易日不会下单。"
             ),
@@ -2142,7 +2142,7 @@ class QuantPage(tk.Frame):
             self._parsed = None
             self._show_preview(None)
             return
-        parsed = signal_rules.interpret(text)
+        parsed = signal_rules.interpret(signal_rules.normalize(text))
         self._parsed = parsed
         self._parsed_text = text
         self._show_preview(parsed)
@@ -2188,7 +2188,7 @@ class QuantPage(tk.Frame):
             colors["INK"],
         )
         if chosen["mode"] == "full":
-            self._line("21:00 到 21:10 两腿行情齐了就一起开仓，交易日 14:55 一起平今。", colors["TEAL"])
+            self._line("21:00 到 21:01 对着盘口开仓，3 秒不成交就再追。到 21:01 没建满就撤单平仓。交易日 14:55 平今。", colors["TEAL"])
         else:
             self._line("夜盘已过，不会补开仓。仓还在的话，只在平仓时间平今。", colors["GOLD"])
         for other in parsed.get("others") or []:
@@ -2396,7 +2396,7 @@ class QuantPage(tk.Frame):
             if run is None:
                 self._inbox.put(("notice", "先把策略拖到运行区"))
                 return
-            payload = self._post("/api/runs/%s/signal" % run["id"], {"text": job[1]})
+            payload = self._post("/api/runs/%s/signal" % run["id"], {"text": signal_rules.normalize(job[1])})
             if payload.get("ok"):
                 self._inbox.put(("notice", "信号已交给交易服务器"))
                 self._inbox.put(("clean", None))

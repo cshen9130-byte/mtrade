@@ -2005,9 +2005,10 @@ LOCAL_COLS = [
     ("order_id", "报单编号", 110, "e"),
 ]
 
-# rx222 copies other accounts. rx000 is not one of those sources.
+# rx222 copies other accounts. rx000 and rc20 trade the day signal themselves.
 FOLLOW_ACCOUNT = "rx222"
-_NOT_FOLLOWED = frozenset({FOLLOW_ACCOUNT, "rx000"})
+_NOT_FOLLOWED = frozenset({FOLLOW_ACCOUNT, "rx000", "rc20"})
+QUANT_VIEWS = ("rx000", "rx222", "rc20")
 # A copy goes out after the source fill is seen, plus a delay of at most 30s.
 FOLLOW_LAG = 45
 _MAX_COPY_MULTIPLE = 10
@@ -2179,8 +2180,11 @@ def _nearest_gap(copy_clock: int, clocks: list[int]) -> int | None:
 
 
 _RECORDED: dict[str, str] = {}
+_OPEN: list[dict] = []
 _RECORDED_LOCK = threading.Lock()
 _RECORD_STARTED = False
+_SIDE_FROM_CODE = {"0": "买", "1": "卖", "买": "买", "卖": "卖"}
+_HEDGE_FROM_CODE = {"1": "投机", "2": "套利", "3": "套保", "投机": "投机", "套利": "套利", "套保": "套保"}
 
 
 def copy_accounts(payload) -> dict[str, str]:
@@ -2202,10 +2206,120 @@ def copy_accounts(payload) -> dict[str, str]:
     return found
 
 
+def _book_account(stem: str) -> str:
+    """``follow_rx388_state`` is the rx388 book."""
+    name = str(stem or "").strip()
+    if name.startswith("follow_"):
+        name = name[len("follow_") :]
+    if name.endswith("_state"):
+        name = name[: -len("_state")]
+    return name.strip().lower()
+
+
+def open_rows(account: str, state: dict) -> list[dict]:
+    """Copies this book still holds. The key is ``合约|买卖|投保`` from the follower net."""
+    net = state.get("net") if isinstance(state, dict) else None
+    if not isinstance(net, dict) or not account:
+        return []
+    rows = []
+    for key, qty in net.items():
+        try:
+            number = int(qty)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0:
+            continue
+        instrument, side_code, hedge_code = (str(key).split("|") + ["", ""])[:3]
+        side = _SIDE_FROM_CODE.get(side_code, "")
+        if not instrument or not side:
+            continue
+        rows.append({
+            "account": account,
+            "instrument": instrument,
+            "side": side,
+            "hedge": _HEDGE_FROM_CODE.get(hedge_code, ""),
+            "qty": number,
+        })
+    return rows
+
+
+def parse_follow_snapshot(text: str) -> tuple[dict[str, str] | None, list[dict] | None]:
+    """Order-id map, and the open copies when the snapshot included the books.
+
+    ``None`` means that piece was missing, so the previous value should stay.
+    """
+    head, marker, rest = text.partition("---FOLLOW---")
+    links: dict[str, str] | None = None
+    start = head.find("{")
+    if start >= 0:
+        try:
+            payload = json.loads(head[start:])
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            links = copy_accounts(payload)
+    if not marker:
+        return links, None
+    opens: list[dict] = []
+    for part in rest.split("---BOOK "):
+        part = part.strip()
+        if not part:
+            continue
+        stem, _sep, body = part.partition("---")
+        account = _book_account(stem)
+        start = body.find("{")
+        end = body.rfind("}")
+        if not account or start < 0 or end < start:
+            continue
+        try:
+            state = json.loads(body[start : end + 1])
+        except json.JSONDecodeError:
+            continue
+        opens.extend(open_rows(account, state))
+    return links, opens
+
+
+def opens_for_position(row: dict, opens: list[dict], held) -> list[str]:
+    """Source accounts whose open copy still explains this rx222 position.
+
+    A spread is held as two outright legs. Those legs can sit on the other
+    side of the spread order, and then only when that direct side is not
+    also on the book.
+    """
+    found: list[str] = []
+    for item in opens:
+        account = str(item.get("account") or "")
+        if not account or account in found or not _same_hedge(item, row):
+            continue
+        legs = combo_legs(str(item.get("instrument") or ""))
+        if not legs:
+            if item.get("instrument") == row.get("instrument") and item.get("side") == row.get("side"):
+                found.append(account)
+            continue
+        instrument = row.get("instrument")
+        if instrument not in legs:
+            continue
+        direct = _leg_side(str(item.get("side") or ""), legs.index(instrument))
+        if row.get("side") == direct:
+            found.append(account)
+            continue
+        if row.get("side") == _flip_side(direct) and not held(
+            instrument or "", direct, row.get("hedge") or ""
+        ):
+            found.append(account)
+    return found
+
+
 def recorded_copy_accounts() -> dict[str, str]:
     _ensure_follow_record()
     with _RECORDED_LOCK:
         return dict(_RECORDED)
+
+
+def recorded_open_copies() -> list[dict]:
+    _ensure_follow_record()
+    with _RECORDED_LOCK:
+        return list(_OPEN)
 
 
 def _ensure_follow_record() -> None:
@@ -2230,7 +2344,14 @@ def _refresh_follow_record() -> None:
 
     if desk_link.trading_key_missing():
         return
-    command = desk_link.trading_ssh_command(r"type C:\mom_trading\runtime\follow_links.json")
+    # The order file alone goes blank once 昨仓 leaves the blotter. Each
+    # follower state still lists the copies that book is holding.
+    command = desk_link.trading_ssh_command(
+        r'cmd /c "type C:\mom_trading\runtime\follow_links.json'
+        r' & echo. & echo ---FOLLOW---'
+        r' & for %F in (C:\mom_trading\runtime\follow_rx*_state.json) do @('
+        r'echo ---BOOK %~nF--- & type "%F" & echo.)"'
+    )
     try:
         # The desk is a windowed process. ssh.exe would otherwise open a
         # console on every refresh and close it as soon as the command ends.
@@ -2242,20 +2363,18 @@ def _refresh_follow_record() -> None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return
-    if result.returncode != 0 or not result.stdout:
+    if not result.stdout:
         return
     text = result.stdout.decode("utf-8", "replace").strip()
-    start = text.find("{")
-    if start < 0:
+    if "{" not in text:
         return
-    try:
-        payload = json.loads(text[start:])
-    except json.JSONDecodeError:
-        return
-    found = copy_accounts(payload)
-    global _RECORDED
+    found, opens = parse_follow_snapshot(text)
+    global _RECORDED, _OPEN
     with _RECORDED_LOCK:
-        _RECORDED = found
+        if found is not None:
+            _RECORDED = found
+        if opens is not None:
+            _OPEN = opens
 
 
 def link_copies(orders: list[dict], trades: list[dict] | None = None) -> dict[str, str]:
@@ -3507,12 +3626,10 @@ class Desk(tk.Tk):
         )
         trade = DeskMenu(self, tearoff=0)
         quant = DeskMenu(trade, tearoff=0)
-        quant.add_radiobutton(
-            label="rx000", value="rx000", variable=self._view_var, command=self._choose_view,
-        )
-        quant.add_radiobutton(
-            label="rx222", value="rx222", variable=self._view_var, command=self._choose_view,
-        )
+        for account in QUANT_VIEWS:
+            quant.add_radiobutton(
+                label=account, value=account, variable=self._view_var, command=self._choose_view,
+            )
         trade.add_cascade(label="量化交易", menu=quant)
         built = (function, child, trade, quant, system, settings, help_menu)
         kept = [menu for menu in self._menus if menu not in built]
@@ -3802,7 +3919,7 @@ class Desk(tk.Tk):
 
         self._quant_pages = {}
         self._trade_pages = {}
-        for account in ("rx000", "rx222"):
+        for account in QUANT_VIEWS:
             page = QuantPage(self._content, account, self._palette())
             self._trade_pages[account] = page
             self._quant_pages[account] = page
@@ -4099,6 +4216,9 @@ class Desk(tk.Tk):
                 row.get("instrument") or "", direct, row.get("hedge") or ""
             ):
                 take(order)
+        for account in opens_for_position(row, recorded_open_copies(), self._leg_held):
+            if account not in found:
+                found.append(account)
         return "、".join(found)
 
     def _rows_for_detail(self, rows: list[dict]) -> list[dict]:
@@ -5945,9 +6065,7 @@ class Desk(tk.Tk):
                 self._draw_local()
         else:
             self._draw_accounts()
-        stamp = time.strftime("%H:%M:%S")
-        took = f"{elapsed:.2f}s" if elapsed < 1 else f"{elapsed:.1f}s"
-        self.scan_label.configure(text=f"{stamp}    {took}    {len(accounts)} 户", fg=TEAL)
+        self._mark_scan(elapsed, len(accounts))
         self._publish_views()
 
     def _feed_quant_accounts(self, accounts: list[dict]) -> None:
@@ -5995,7 +6113,17 @@ class Desk(tk.Tk):
         The figures are the account blocks just read. VaR and the position
         grid keep the last full tick, which used the same prices.
         """
-        if not self.accounts or len(accounts) != len(self.accounts):
+        if not self.accounts:
+            # The position walk is most of the first read. Show 操作账户 as soon
+            # as those blocks are known, instead of leaving the grid on 正在读取.
+            if not accounts:
+                return
+            self.accounts = [account_row(row) for row in accounts]
+            self._draw_accounts()
+            self._mark_scan(elapsed, len(accounts))
+            self._dismiss_start_video()
+            return
+        if len(accounts) != len(self.accounts):
             return
         by_account = {row["key"]: row for row in self.accounts}
         if any(raw.get("account") not in by_account for raw in accounts):
@@ -6029,9 +6157,12 @@ class Desk(tk.Tk):
             sheet.selected = self.picked
             sheet.set_rows(visible, total, empty=self._account_empty(visible))
         self._status(visible)
+        self._mark_scan(elapsed, len(accounts))
+
+    def _mark_scan(self, elapsed: float, count: int) -> None:
         stamp = time.strftime("%H:%M:%S")
         took = f"{elapsed:.2f}s" if elapsed < 1 else f"{elapsed:.1f}s"
-        self.scan_label.configure(text=f"{stamp}    {took}    {len(accounts)} 户", fg=TEAL)
+        self.scan_label.configure(text=f"{stamp}    {took}    {count} 户", fg=TEAL)
 
     def _redraw_fast(self) -> None:
         visible = self._visible_accounts()
@@ -6154,11 +6285,23 @@ class Desk(tk.Tk):
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUNBUFFERED"] = "1"
+            notes: list[str] = []
+
+            def _take_err(pipe) -> None:
+                try:
+                    for line in pipe:
+                        text = line.strip()
+                        if text:
+                            notes.append(text)
+                            logging.error("scan: %s", text[:300])
+                except Exception:
+                    logging.exception("scan stderr")
+
             try:
                 proc = subprocess.Popen(
                     command,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     stdin=subprocess.DEVNULL,
                     text=True,
                     encoding="utf-8",
@@ -6173,6 +6316,10 @@ class Desk(tk.Tk):
                 self._queue.put(("err", "读取中断，详见 win_desk.log"))
                 return
             self._proc = proc
+            err_thread = None
+            if proc.stderr is not None:
+                err_thread = threading.Thread(target=_take_err, args=(proc.stderr,), daemon=True)
+                err_thread.start()
             try:
                 assert proc.stdout is not None
                 for line in proc.stdout:
@@ -6202,8 +6349,18 @@ class Desk(tk.Tk):
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     pass
+                if err_thread is not None:
+                    err_thread.join(timeout=1)
                 self._proc = None
-            if not self._stop.is_set():
+            if self._stop.is_set():
+                return
+            if notes:
+                self._queue.put(("err", notes[-1][:240]))
+                # Access denied does not clear itself. Retrying every two
+                # seconds only keeps the corner on 正在读取.
+                denied = any("错误 5" in line or "管理员" in line for line in notes)
+                time.sleep(8 if denied else 2)
+            else:
                 time.sleep(2)
 
     def _close(self) -> None:
@@ -6400,11 +6557,12 @@ def scan_once() -> None:
 def _leave_for_admin_relaunch() -> bool:
     """Start an elevated copy and leave.
 
-    The packaged exe does not request administrator in its manifest, so the
-    shortcut icon has no UAC shield. Reading the risk client still needs
-    administrator, so this process starts a second one with runas.
+    Reading the risk client needs administrator. The packaged exe does not
+    request it in its manifest, and ``python win_desk.py`` does not either.
+    Without it OpenProcess returns error 5, the scanner exits, and the window
+    stays on 正在读取.
     """
-    if sys.platform != "win32" or not app_paths.frozen():
+    if sys.platform != "win32" or "--scan" in sys.argv:
         return False
     try:
         if ctypes.windll.shell32.IsUserAnAdmin():
@@ -6412,8 +6570,19 @@ def _leave_for_admin_relaunch() -> bool:
     except OSError:
         logging.exception("admin check failed")
         return False
-    params = subprocess.list2cmdline(sys.argv[1:])
-    folder = os.path.dirname(os.path.abspath(sys.executable))
+    if app_paths.frozen():
+        exe = sys.executable
+        params = subprocess.list2cmdline(sys.argv[1:])
+        folder = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        exe = sys.executable
+        if os.path.basename(exe).lower() == "pythonw.exe":
+            console = os.path.join(os.path.dirname(exe), "python.exe")
+            if os.path.isfile(console):
+                exe = console
+        script = os.path.abspath(__file__)
+        params = subprocess.list2cmdline([script, *sys.argv[1:]])
+        folder = os.path.dirname(script)
     shell32 = ctypes.windll.shell32
     shell32.ShellExecuteW.argtypes = [
         ctypes.c_void_p,
@@ -6424,9 +6593,11 @@ def _leave_for_admin_relaunch() -> bool:
         ctypes.c_int,
     ]
     shell32.ShellExecuteW.restype = ctypes.c_void_p
-    result = shell32.ShellExecuteW(None, "runas", sys.executable, params or None, folder, 1)
-    logging.info("relaunch as admin result=%s", result)
-    return True
+    result = shell32.ShellExecuteW(None, "runas", exe, params or None, folder, 1)
+    code = int(result or 0)
+    # 1223 is ERROR_CANCELLED. It is greater than 32, but the prompt was declined.
+    logging.info("relaunch as admin result=%s", code)
+    return code > 32 and code != 1223
 
 
 def main() -> None:

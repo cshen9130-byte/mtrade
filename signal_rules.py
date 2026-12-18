@@ -20,14 +20,17 @@ NAMES = {"CU": "铜", "AL": "铝", "ZN": "锌", "PB": "铅", "NI": "镍", "SN": 
 TICKS = {"CU": 10.0, "AL": 5.0, "ZN": 5.0, "PB": 5.0, "NI": 10.0, "SN": 10.0}
 MAX_LOTS = 100
 
-OPEN_LATE = timedelta(minutes=10)
+OPEN_LATE = timedelta(minutes=1)
 CLOSE_EARLY = timedelta(seconds=10)
 CLOSE_LATE = timedelta(seconds=2)
 PREP_OPEN = timedelta(seconds=180)
 PREP_CLOSE = timedelta(seconds=180)
 
+# 下单信号 is the same date label as 交易日期. A line that already says
+# 交易日期 is left alone, because the date does not follow 下单信号 there.
+_ORDER_AS_DATE = re.compile(r"下单信号(\s*[:：]\s*)(?=\d{4}-\d{2}-\d{2})")
 _SIGNAL = re.compile(
-    r"交易日期\s*[:：]\s*(?P<date>\d{4}-\d{2}-\d{2})"
+    r"(?:交易日期|下单信号)\s*[:：]\s*(?P<date>\d{4}-\d{2}-\d{2})"
     r"\s*多头\s*[:：]\s*(?P<long_lots>\d+(?:\.\d+)?)\s*手\s*(?P<long>[A-Za-z]+\d+)"
     r"\s*空头\s*[:：]\s*(?P<short_lots>\d+(?:\.\d+)?)\s*手\s*(?P<short>[A-Za-z]+\d+)",
     re.S,
@@ -149,6 +152,15 @@ def mode_for(now: datetime, open_at: datetime, close_at: datetime) -> str:
     if now <= open_at + OPEN_LATE:
         return "full"
     return "close-only"
+
+
+def normalize(text: str) -> str:
+    """Rewrite a 下单信号 date label to 交易日期.
+
+    The trading server still looks for 交易日期. A line that already has
+    that word is unchanged.
+    """
+    return _ORDER_AS_DATE.sub(r"交易日期\1", text or "")
 
 
 def parse_signals(text: str) -> list[dict]:

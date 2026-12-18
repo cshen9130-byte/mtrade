@@ -3268,6 +3268,8 @@ class Desk(tk.Tk):
         self._build_trade_pages()
         self._build_var_page()
         self._build_mcr_page()
+        self._build_sector_page()
+        self._build_product_page()
         self._build_nav_page()
         self._build_exposure_page()
 
@@ -3489,6 +3491,12 @@ class Desk(tk.Tk):
         )
         function.add_radiobutton(
             label="风贡时序", value="mcr", variable=self._view_var, command=self._choose_view,
+        )
+        function.add_radiobutton(
+            label="板块持仓", value="sector", variable=self._view_var, command=self._choose_view,
+        )
+        function.add_radiobutton(
+            label="品种持仓", value="product", variable=self._view_var, command=self._choose_view,
         )
         child = DeskMenu(self, tearoff=0)
         child.add_radiobutton(
@@ -3897,6 +3905,16 @@ class Desk(tk.Tk):
 
         self._mcr_page = McrPage(self._content, self._palette())
 
+    def _build_sector_page(self) -> None:
+        from sector_page import SectorPage
+
+        self._sector_page = SectorPage(self._content, self._palette())
+
+    def _build_product_page(self) -> None:
+        from sector_page import ProductPage
+
+        self._product_page = ProductPage(self._content, self._palette())
+
     def _build_nav_page(self) -> None:
         from nav_page import NavPage
 
@@ -3931,6 +3949,8 @@ class Desk(tk.Tk):
         self._option_page.pack_forget()
         self._var_page.pack_forget()
         self._mcr_page.pack_forget()
+        self._sector_page.pack_forget()
+        self._product_page.pack_forget()
         self._nav_page.pack_forget()
         self._exposure_page.pack_forget()
         self._portfolio_page.pack_forget()
@@ -4004,6 +4024,10 @@ class Desk(tk.Tk):
             self._exposure_page.feed(positions, ready=ready)
         if hasattr(self, "_portfolio_page"):
             self._portfolio_page.feed(positions, ready=ready)
+        if hasattr(self, "_sector_page"):
+            self._sector_page.feed(positions, ready=ready, group=group)
+        if hasattr(self, "_product_page"):
+            self._product_page.feed(positions, ready=ready, group=group)
         self._feed_quant_accounts([row["raw"] for row in accounts if isinstance(row.get("raw"), dict)])
 
     def _show_follow(self) -> bool:
@@ -4108,6 +4132,16 @@ class Desk(tk.Tk):
             self._mcr_page.pack(fill="both", expand=True)
             self.update_idletasks()
             self._mcr_page.notify_shown()
+            return
+        if view == "sector":
+            self._sector_page.pack(fill="both", expand=True)
+            self.update_idletasks()
+            self._sector_page.notify_shown()
+            return
+        if view == "product":
+            self._product_page.pack(fill="both", expand=True)
+            self.update_idletasks()
+            self._product_page.notify_shown()
             return
         if view == "nav":
             self._nav_page.pack(fill="both", expand=True)
@@ -4401,6 +4435,10 @@ class Desk(tk.Tk):
             self._var_page.apply_theme(self._palette())
         if hasattr(self, "_mcr_page"):
             self._mcr_page.apply_theme(self._palette())
+        if hasattr(self, "_sector_page"):
+            self._sector_page.apply_theme(self._palette())
+        if hasattr(self, "_product_page"):
+            self._product_page.apply_theme(self._palette())
         if hasattr(self, "_nav_page"):
             self._nav_page.apply_theme(self._palette())
         if hasattr(self, "_exposure_page"):
@@ -6175,6 +6213,12 @@ class Desk(tk.Tk):
         if page is not None:
             page.shutdown()
         page = getattr(self, "_mcr_page", None)
+        if page is not None:
+            page.shutdown()
+        page = getattr(self, "_sector_page", None)
+        if page is not None:
+            page.shutdown()
+        page = getattr(self, "_product_page", None)
         if page is not None:
             page.shutdown()
         page = getattr(self, "_nav_page", None)

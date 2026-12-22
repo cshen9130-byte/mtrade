@@ -3076,7 +3076,7 @@ class Desk(tk.Tk):
             film.close()
 
     def _ensure_client(self) -> lp.Path | None:
-        folder = lp.find_client()
+        folder = lp.saved_client() or lp.find_client()
         if folder is None:
             folder = self._prompt_client(lp.client_candidates())
         if folder is not None:
@@ -3085,24 +3085,39 @@ class Desk(tk.Tk):
 
     def _remember_client(self, folder: lp.Path) -> None:
         try:
-            if lp.saved_client() != folder:
+            saved = lp.saved_client()
+            if saved is None or not lp._same_folder(saved, folder):
                 lp.save_client(folder)
-        except ValueError:
+        except (ValueError, OSError):
             logging.exception("could not save ronghang path")
+            try:
+                messagebox.showwarning(
+                    "融航路径",
+                    "这次选的融航路径没能保存。\n下次打开程序时需要再选一次。",
+                    parent=self,
+                )
+            except tk.TclError:
+                logging.exception("ronghang save warning failed")
         logging.info("ronghang %s", folder)
 
     def _change_client(self) -> None:
         choices = lp.client_candidates()
-        if self._client is not None and all(item != self._client for item in choices):
+        if self._client is not None and all(not lp._same_folder(item, self._client) for item in choices):
             choices.insert(0, self._client)
         picked = self._prompt_client(choices, self._client)
-        if picked is None or picked == self._client:
+        if picked is None or (self._client is not None and lp._same_folder(picked, self._client)):
             return
         self._remember_client(picked)
         self._client = picked
         self.names, self.mults, self.exchanges, self.expiries = contract_book()
-        if self.accounts:
-            self._draw_accounts()
+        self.accounts = []
+        self.positions = []
+        self.fills = []
+        self.trades = []
+        self.orders = []
+        self.local_orders = []
+        self._feed_quant_accounts([])
+        self._draw_accounts()
         proc = self._proc
         if proc is not None and proc.poll() is None:
             proc.kill()
@@ -6285,6 +6300,8 @@ class Desk(tk.Tk):
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUNBUFFERED"] = "1"
+            if self._client is not None:
+                env["MOM_RONGHANG_CLIENT"] = str(self._client)
             notes: list[str] = []
 
             def _take_err(pipe) -> None:
@@ -6430,6 +6447,7 @@ def _emit(
 def scan_once() -> None:
     """Locate every row, then reread those records several times a second."""
     pid = lp.find_pid()
+    logging.info("scan client %s pid %s", lp.find_client(), pid)
     handle = lp.kernel32.OpenProcess(0x0410, False, pid)
     if not handle:
         raise SystemExit(f"无法读取融航进程（错误 {ctypes.get_last_error()}）。请用管理员身份运行。")

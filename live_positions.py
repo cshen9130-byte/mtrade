@@ -154,26 +154,112 @@ class _PE32(ctypes.Structure):
     ]
 
 
-def _risk_pid() -> int:
+def _risk_pids() -> list[int]:
     snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)
     entry = _PE32()
     entry.dwSize = ctypes.sizeof(_PE32)
-    pid = 0
+    found: list[int] = []
     ok = kernel32.Process32First(snap, ctypes.byref(entry))
     while ok:
         if entry.szExeFile.lower() in _CLIENT_EXES:
-            pid = entry.th32ProcessID
-            break
+            found.append(int(entry.th32ProcessID))
         ok = kernel32.Process32Next(snap, ctypes.byref(entry))
     kernel32.CloseHandle(snap)
-    return pid
+    return found
+
+
+def _risk_pid() -> int:
+    pids = _risk_pids()
+    return pids[0] if pids else 0
+
+
+def _folder_key(path: Path) -> str:
+    try:
+        return str(path.resolve()).casefold()
+    except OSError:
+        return str(path).casefold()
+
+
+def _same_folder(left: Path | None, right: Path | None) -> bool:
+    if left is None or right is None:
+        return False
+    if _folder_key(left) == _folder_key(right):
+        return True
+    try:
+        if os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(os.path.abspath(str(right))):
+            return True
+    except OSError:
+        pass
+    # Junctions, subst drives, and VM shared folders can resolve to different
+    # strings for the same install. The config.dat file is the install identity.
+    try:
+        left_cfg = Path(left) / "config.dat"
+        right_cfg = Path(right) / "config.dat"
+        if left_cfg.is_file() and right_cfg.is_file() and os.path.samefile(left_cfg, right_cfg):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _process_image(pid: int) -> Path | None:
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return None
+        return Path(buf.value)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _pid_folder(pid: int) -> Path | None:
+    image = _process_image(pid)
+    if image is None:
+        return None
+    return client_folder(image, require_exe=True) or client_folder(image)
 
 
 def find_pid() -> int:
-    pid = _risk_pid()
-    if not pid:
-        raise SystemExit("RohonServerRiskControl.exe is not running")
-    return pid
+    """The risk-client process that belongs to the selected install."""
+    pids = _risk_pids()
+    if not pids:
+        raise SystemExit("融航风控端没有打开")
+    folder = find_client()
+    matched: list[int] = []
+    unknown: list[int] = []
+    for pid in pids:
+        got = _pid_folder(pid)
+        image = _process_image(pid)
+        belongs = folder is not None and (
+            _same_folder(got, folder)
+            or (image is not None and _same_folder(image.parent, folder))
+        )
+        if belongs:
+            matched.append(pid)
+        elif got is None and image is None:
+            unknown.append(pid)
+    if matched:
+        return matched[0]
+    if folder is not None:
+        # One open client whose path cannot be read is the usual single-install
+        # case. Two open clients must not be guessed between.
+        if len(pids) == 1 and unknown:
+            return unknown[0]
+        raise SystemExit("所选融航风控端没有打开。请先打开该目录里的风控端。")
+    if len(pids) == 1:
+        return pids[0]
+    raise SystemExit("这台电脑上开了多个融航风控端。请在设置里选择要读取的融航路径。")
 
 
 def _has_client_exe(folder: Path) -> bool:
@@ -211,50 +297,56 @@ def saved_client() -> Path | None:
     except (OSError, json.JSONDecodeError, TypeError):
         return None
     raw = data.get("path") if isinstance(data, dict) else None
-    return client_folder(raw, require_exe=True) if raw else None
+    if not raw:
+        return None
+    # The saved choice is explicit. config.dat is enough to keep it, even if
+    # the exe check that discovery uses is briefly unavailable.
+    return client_folder(raw)
 
 
 def save_client(path: Path | str) -> Path:
     folder = client_folder(path)
     if folder is None:
         raise ValueError(f"not a Ronghang client folder: {path}")
-    try:
-        CLIENT_FILE.write_text(
-            json.dumps({"path": str(folder)}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
-    global _RESOLVED, _MULT_BY_INST, _TICK_BY_INST
+    CLIENT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"path": str(folder)}, ensure_ascii=False, indent=2) + "\n"
+    tmp = CLIENT_FILE.with_suffix(".json.tmp")
+    tmp.write_text(payload, encoding="utf-8")
+    tmp.replace(CLIENT_FILE)
+    remembered = saved_client()
+    if remembered is None or not _same_folder(remembered, folder):
+        raise OSError(f"could not remember ronghang path {folder}")
+    global _RESOLVED, _MULT_BY_INST, _TICK_BY_INST, _BOOK_CACHE, _LOG_PATHS
     _RESOLVED = folder
     _MULT_BY_INST = None
     _TICK_BY_INST = None
+    _BOOK_CACHE = None
+    _LOG_PATHS = []
     return folder
 
 
+def running_clients() -> list[Path]:
+    """Install folders of every risk client that is open."""
+    found: list[Path] = []
+    for pid in _risk_pids():
+        folder = _pid_folder(pid)
+        if folder is not None:
+            found.append(folder)
+    return _unique(found)
+
+
 def running_client() -> Path | None:
-    """Directory of the risk client process, when one is open."""
-    pid = _risk_pid()
-    if not pid:
+    """Directory of the selected risk client, when that copy is open."""
+    opened = running_clients()
+    chosen = saved_client() or _forced_client()
+    if chosen is not None:
+        for folder in opened:
+            if _same_folder(folder, chosen):
+                return folder
         return None
-    handle = kernel32.OpenProcess(0x1000, False, pid)
-    if not handle:
-        return None
-    try:
-        kernel32.QueryFullProcessImageNameW.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPWSTR,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-        buf = ctypes.create_unicode_buffer(32768)
-        size = wintypes.DWORD(len(buf))
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            return None
-        return client_folder(buf.value, require_exe=True)
-    finally:
-        kernel32.CloseHandle(handle)
+    if len(opened) == 1:
+        return opened[0]
+    return None
 
 
 def _reg_str(key, name: str) -> str:
@@ -435,7 +527,7 @@ def _unique(folders: list[Path]) -> list[Path]:
     seen: set[str] = set()
     unique: list[Path] = []
     for folder in folders:
-        key = str(folder).casefold()
+        key = _folder_key(folder)
         if key in seen:
             continue
         seen.add(key)
@@ -443,12 +535,15 @@ def _unique(folders: list[Path]) -> list[Path]:
     return unique
 
 
+def _forced_client() -> Path | None:
+    raw = os.environ.get("MOM_RONGHANG_CLIENT")
+    return client_folder(raw) if raw else None
+
+
 def client_candidates() -> list[Path]:
-    """Every install this machine can see, running copy first."""
+    """Every install this machine can see, running copies first."""
     folders: list[Path] = []
-    running = running_client()
-    if running is not None:
-        folders.append(running)
+    folders.extend(running_clients())
     folders.extend(_registry_clients())
     folders.extend(_shortcut_clients())
     folders.extend(_known_folder_clients())
@@ -456,23 +551,26 @@ def client_candidates() -> list[Path]:
     saved = saved_client()
     if saved is not None:
         folders.append(saved)
+    forced = _forced_client()
+    if forced is not None:
+        folders.append(forced)
     return _unique(folders)
 
 
 def find_client() -> Path | None:
     """The client folder to read config.dat from.
 
-    The open risk client wins. Otherwise the folder saved last time.
-    A single discovered install is used as-is. Several installs, and no
-    saved choice, need the desk to ask.
+    The folder saved under 设置 → 融航路径 wins. A running copy is used only
+    when that choice is missing and this machine has a single install.
+    Several installs, and no saved choice, need the desk to ask.
     """
     global _RESOLVED
+    forced = _forced_client()
+    if forced is not None:
+        _RESOLVED = forced
+        return forced
     if _RESOLVED is not False:
         return _RESOLVED
-    running = running_client()
-    if running is not None:
-        _RESOLVED = running
-        return running
     saved = saved_client()
     if saved is not None:
         _RESOLVED = saved

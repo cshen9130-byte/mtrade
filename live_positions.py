@@ -2911,6 +2911,8 @@ def show(rows: list[dict], elapsed: float) -> None:
 # order blend already reads.
 _MONEY_SEEN: dict[str, tuple] = {}
 _REFRESH_AT: dict[str, float] = {}
+_MONEY_DIRTY: set[str] = set()
+_ORDER_LOADED: set[str] = set()
 _ACCOUNT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,11}$")
 
 
@@ -3064,62 +3066,96 @@ def _image_span(handle) -> tuple[int, int]:
 
 
 def _cstring(handle, ptr: int) -> tuple[int, int, int, str] | None:
-    """nRefs, length, alloc, text. The shared nil string has nRefs -1."""
+    """nRefs, length, alloc, text. The shared nil string has nRefs -1.
+
+    A live account name is one CString shared by several views, so its
+    refcount climbs well past a handful. An empty field is the nil string,
+    or a private buffer that has not been filled in yet.
+    """
     if ptr < 0x10000:
         return None
     header = read(handle, ptr - 12, 12 + 32)
     if len(header) < 16:
         return None
     refs, length, alloc = struct.unpack_from("<iii", header)
-    if refs < -1 or refs > 8 or length < 0 or alloc < 0 or length > alloc or alloc > 256:
+    if refs < -1 or length < 0 or length > 32 or alloc < 0 or length > alloc or alloc > 256:
         return None
     raw = header[12 : 12 + length]
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
         return None
-    if text and _ACCOUNT_NAME.fullmatch(text) is None:
+    if text:
+        if not (1 <= refs <= 1024) or _ACCOUNT_NAME.fullmatch(text) is None:
+            return None
+    elif refs != -1 and not (1 <= refs <= 8 and alloc > 0):
         return None
     return refs, length, alloc, text
 
 
-def _view_base(handle, button: int) -> int | None:
-    """CWnd of the view that owns this 刷新 button. m_hWnd is at +0x20."""
-    parent = _user32().GetParent(button)
-    if not parent:
+def _view_hwnds(button: int) -> list[int]:
+    """The view that owns 刷新, then the frame wrapped around it.
+
+    The button's parent is sometimes an inner pane. The account CString
+    lives on that pane or on the view just outside it.
+    """
+    user32 = _user32()
+    found: list[int] = []
+    hwnd = int(user32.GetParent(button) or 0)
+    while hwnd and len(found) < 3:
+        if not _window_text(user32, hwnd, class_name=True).startswith("Afx"):
+            break
+        found.append(hwnd & 0xFFFFFFFF)
+        hwnd = int(user32.GetParent(hwnd) or 0)
+    return found
+
+
+def _account_slot(handle, button: int, offset: int) -> int | None:
+    """Address of the CString pointer the refresh reads.
+
+    Several CWnds can hold the same window handle. The first one in memory
+    is not always the view: a hit counts only when this offset is an account
+    CString. A named account beats an empty field, and the inner view beats
+    the frame around it.
+    """
+    hwnds = _view_hwnds(button)
+    if not hwnds:
         return None
     image, size = _image_span(handle)
-    needle = int(parent).to_bytes(4, "little")
+    needles = {hwnd: hwnd.to_bytes(4, "little") for hwnd in hwnds}
+    hits: list[tuple[bool, int, int]] = []
     for base, region in regions(handle):
         data = read(handle, base, region)
         if len(data) < 0x40:
             continue
-        start = 0
-        while True:
-            at = data.find(needle, start)
-            if at < 0:
-                break
-            start = at + 4
-            if at < 0x20 or at % 4:
-                continue
-            vtable = struct.unpack_from("<I", data, at - 0x20)[0]
-            if image <= vtable < image + size:
-                return base + at - 0x20
-    return None
-
-
-def _account_slot(handle, button: int, offset: int) -> int | None:
-    """Address of the CString pointer the refresh reads."""
-    base = _view_base(handle, button)
-    if base is None:
+        for index, hwnd in enumerate(hwnds):
+            needle = needles[hwnd]
+            start = 0
+            while True:
+                at = data.find(needle, start)
+                if at < 0:
+                    break
+                start = at + 1
+                if at < 0x20 or (base + at) % 4:
+                    continue
+                vtable = struct.unpack_from("<I", data, at - 0x20)[0]
+                if not (image <= vtable < image + size):
+                    continue
+                slot = base + at - 0x20 + offset
+                ptr = read(handle, slot, 4)
+                if len(ptr) < 4:
+                    continue
+                info = _cstring(handle, struct.unpack("<I", ptr)[0])
+                if info is None:
+                    continue
+                # The inner view already holding an account name is the slot.
+                if info[3] and index == 0:
+                    return slot
+                hits.append((bool(info[3]), index, slot))
+    if not hits:
         return None
-    slot = base + offset
-    ptr = read(handle, slot, 4)
-    if len(ptr) < 4:
-        return None
-    if _cstring(handle, struct.unpack("<I", ptr)[0]) is None:
-        return None
-    return slot
+    hits.sort(key=lambda item: (not item[0], item[1]))
+    return hits[0][2]
 
 
 def _snapshot_account(handle, slot: int) -> tuple[bytes, bytes | None]:
@@ -3147,9 +3183,10 @@ def _restore_account(handle, slot: int, pointer: bytes, body: bytes | None) -> N
 def _assign_account(handle, slot: int, account: str) -> None:
     """Point the view's account CString at `account`.
 
-    A real buffer is overwritten. The shared nil string is not: a private
-    buffer is installed in the slot instead. nRefs stays above 1 so the view
-    copies that buffer on the next assign instead of freeing the page.
+    A buffer this view alone owns is overwritten. A shared name, and the nil
+    string, are left alone: a private buffer is installed in the slot instead.
+    nRefs stays above 1 so the view copies that buffer on the next assign
+    instead of freeing the page.
     """
     raw = account.encode("ascii")
     if len(raw) > 63:
@@ -3157,7 +3194,9 @@ def _assign_account(handle, slot: int, account: str) -> None:
     current = read(handle, slot, 4)
     ptr = struct.unpack("<I", current)[0] if len(current) == 4 else 0
     info = _cstring(handle, ptr)
-    if info is not None and info[0] >= 1 and info[2] > len(raw):
+    # refs == 1 is this view's own buffer. A shared name (the account on
+    # screen, copied into other views) must not be overwritten in place.
+    if info is not None and info[0] == 1 and info[2] > len(raw):
         _write_mem(handle, ptr - 8, struct.pack("<i", len(raw)))
         _write_mem(handle, ptr, raw + b"\x00")
         return
@@ -3331,10 +3370,46 @@ def load_missing_orders(only: list[str] | None = None, *, force: bool = False, i
     return queried
 
 
-def accounts_to_refresh(accounts: list[dict], *, min_gap: float = 20) -> list[str]:
-    """Accounts whose fee, close profit, or frozen margin just changed."""
+def _watch_names() -> set[str]:
+    """Accounts the 关注 tab is showing. Re-read so a saved list applies immediately."""
+    path = app_paths.data_dir() / "watch_accounts.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")).get("accounts", [])
+    except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+        return set()
+    if not isinstance(raw, list):
+        return set()
+    return {str(item).strip() for item in raw if str(item).strip()}
+
+
+def note_order_refresh(name: str, *, ok: bool) -> None:
+    """Call after the query for the account `accounts_to_refresh` returned.
+
+    A failed query waits out the gap and then tries again. The money change
+    stays pending. A success is what takes a watched account off the catch-up
+    list.
+    """
+    if not name:
+        return
+    _REFRESH_AT[name] = time.perf_counter()
+    if ok:
+        _MONEY_DIRTY.discard(name)
+        _ORDER_LOADED.add(name)
+
+
+def accounts_to_refresh(accounts: list[dict], *, min_gap: float = 20, baseline: bool = False) -> list[str]:
+    """The next account to query, or nothing.
+
+    Fee, close profit, or frozen margin changing marks that account until that
+    query succeeds. Marking every changed account used to drop the rest: only
+    the first was queried, and their new money was already recorded, so 关注
+    never got its turn. A watched account that has not been queried yet is
+    queued ahead of the others.
+
+    `baseline` records the money after a full load and queues nothing.
+    """
+    watch = _watch_names()
     now = time.perf_counter()
-    due: list[str] = []
     for row in accounts:
         name = row.get("account") or ""
         if not name:
@@ -3346,13 +3421,30 @@ def accounts_to_refresh(accounts: list[dict], *, min_gap: float = 20) -> list[st
         )
         prev = _MONEY_SEEN.get(name)
         _MONEY_SEEN[name] = key
-        if prev is None or prev == key:
+        if baseline or prev is None:
+            _MONEY_DIRTY.discard(name)
             continue
-        if now - _REFRESH_AT.get(name, 0) < min_gap:
+        if prev != key:
+            _MONEY_DIRTY.add(name)
+    if baseline:
+        return []
+    ready: list[tuple[int, float, str]] = []
+    seen: set[str] = set()
+    for name in _MONEY_DIRTY:
+        if now - _REFRESH_AT.get(name, 0.0) < min_gap:
             continue
-        _REFRESH_AT[name] = now
-        due.append(name)
-    return due
+        ready.append((0 if name in watch else 1, _REFRESH_AT.get(name, 0.0), name))
+        seen.add(name)
+    for name in watch:
+        if name in seen or name not in _MONEY_SEEN or name in _ORDER_LOADED:
+            continue
+        if now - _REFRESH_AT.get(name, 0.0) < min_gap:
+            continue
+        ready.append((0, _REFRESH_AT.get(name, 0.0), name))
+    if not ready:
+        return []
+    ready.sort()
+    return [ready[0][2]]
 
 
 def main() -> None:

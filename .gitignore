@@ -13,3 +13,9 @@ nav_intraday.json
 build/
 dist/
 assets/logo.ico
+mobile/build/
+mobile/dist/
+mobile/quant.keystore
+mobile/android/assets/logo.png
+mobile/android/res/mipmap-*/
+mom-quant.apk

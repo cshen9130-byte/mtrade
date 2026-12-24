@@ -6530,7 +6530,7 @@ def scan_once() -> None:
                 )
                 publish_deals(trades, orders, local_orders, time.perf_counter() - started)
                 lp.retick(handle, accounts, positions)
-                lp.accounts_to_refresh(accounts)
+                lp.accounts_to_refresh(accounts, baseline=True)
             deadline = time.perf_counter() + 60
             # Ronghang keeps 成交明细 only for the account it last queried.
             # Keep rereading that book through the pause. One look used to
@@ -6546,7 +6546,8 @@ def scan_once() -> None:
                     publish_deals(trades, orders, local_orders, time.perf_counter() - started)
                     due = lp.accounts_to_refresh(accounts)
                     if due:
-                        lp.load_missing_orders(due[:1], force=True)
+                        ok = bool(lp.load_missing_orders(due[:1], force=True))
+                        lp.note_order_refresh(due[0], ok=ok)
                         started = time.perf_counter()
                         trades, orders, local_orders = lp.deal_book(
                             handle, pump=pump, live_accounts=accounts,

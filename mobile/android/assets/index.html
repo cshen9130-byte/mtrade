@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f8f86">
+  <title>量化交易</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div id="login" class="screen">
+    <div class="login-card">
+      <img class="logo" src="logo.png" alt="">
+      <h1>事件视界量化系统</h1>
+      <p class="muted">使用母基金AI投研系统账户登录</p>
+      <label>账户名</label>
+      <input id="login-name" autocomplete="username" spellcheck="false">
+      <label>密码</label>
+      <input id="login-pass" type="password" autocomplete="current-password">
+      <p id="login-error" class="error"></p>
+      <button id="login-btn" class="primary block">登录</button>
+      <p class="hint">手机只控制交易服务器上的量化策略，本机不下单。</p>
+    </div>
+  </div>
+
+  <div id="app" class="screen hidden">
+    <header class="top">
+      <div>
+        <b>量化交易</b>
+        <div id="who" class="sub"></div>
+      </div>
+      <div id="link" class="link">交易服务器未连接</div>
+      <button id="logout" class="ghost">退出</button>
+    </header>
+
+    <nav class="accounts" id="account-tabs"></nav>
+
+    <main>
+      <section class="panel">
+        <div class="panel-head">
+          <span>本账户运行中 <b id="run-account">rx000</b></span>
+          <button id="emergency" class="danger">全停</button>
+        </div>
+        <div class="actions" id="strategy-actions"></div>
+        <div class="actions" id="run-actions">
+          <button data-act="create">加入运行</button>
+          <button data-act="start">启动</button>
+          <button data-act="pause">暂停</button>
+          <button data-act="resume">继续</button>
+          <button data-act="remove">移除</button>
+        </div>
+        <div id="runs" class="runs"></div>
+      </section>
+
+      <section class="panel" id="follow-panel">
+        <div class="panel-head"><span>参数 · 跟日间信号</span></div>
+        <div class="row">
+          <label>倍数</label>
+          <input id="signal-scale" type="number" min="1" max="10" value="4">
+          <button id="apply-scale" class="primary">应用倍数</button>
+        </div>
+        <p id="scale-hint" class="teal">信号 1 手，本账户下 4 手</p>
+        <p class="muted small">每日一组，一多一空，上期所有色：CU 铜、AL 铝、ZN 锌、PB 铅、NI 镍、SN 锡。交易日期是日盘那天。开仓是前一晚 21:00 到 21:01。当天 14:55 平今。</p>
+        <textarea id="signal-box" rows="5" placeholder="在这里贴下单信号。需要交易日期、多头、空头。"></textarea>
+        <div class="actions">
+          <button id="parse-btn">解析信号</button>
+          <button id="send-btn" class="primary">发送执行</button>
+          <button id="withdraw-btn">撤回下单指令</button>
+        </div>
+        <div id="preview" class="preview"></div>
+      </section>
+
+      <section class="panel hidden" id="mirror-panel">
+        <div class="panel-head"><span id="mirror-title">参数 · 跟账户</span></div>
+        <p id="mirror-rules" class="muted small"></p>
+        <div class="row">
+          <label>跟单账户</label>
+          <input id="source-input" list="source-list" placeholder="选择或输入账户" spellcheck="false">
+          <datalist id="source-list"></datalist>
+          <button id="bind-source" class="primary">确认跟单</button>
+        </div>
+        <div class="row">
+          <label>跟单倍数</label>
+          <button id="multiple-on" class="switch">开</button>
+          <input id="multiple" type="number" min="1" max="10" value="1">
+          <button id="apply-multiple" class="primary">应用倍数</button>
+        </div>
+        <p id="multiple-hint" class="teal"></p>
+        <div class="row">
+          <label>跳数偏好</label>
+          <button id="ticks-on" class="switch">开</button>
+          <input id="ticks" type="number" min="0" max="10" value="3">
+          <button id="apply-ticks" class="primary">应用跳数</button>
+        </div>
+        <p id="ticks-hint" class="teal"></p>
+        <div class="row">
+          <label>延迟下单</label>
+          <button id="delay-on" class="switch">开</button>
+          <input id="delay" type="number" min="0" max="30" value="1">
+          <span>秒</span>
+          <button id="apply-delay" class="primary">应用延迟</button>
+        </div>
+        <p id="delay-hint" class="teal"></p>
+        <div class="row">
+          <label>跟SP单</label>
+          <button id="sp-on" class="switch">开</button>
+        </div>
+        <p id="sp-hint" class="teal"></p>
+        <div class="row">
+          <label>SP延迟</label>
+          <button id="sp-delay-on" class="switch">关</button>
+          <input id="sp-delay" type="number" min="0" max="30" value="1">
+          <span>秒</span>
+          <button id="apply-sp-delay" class="primary">应用延迟</button>
+        </div>
+        <p id="sp-delay-hint" class="teal"></p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><span>运行记录</span></div>
+        <pre id="log" class="log"></pre>
+      </section>
+    </main>
+    <div id="notice" class="notice hidden"></div>
+  </div>
+
+  <div id="dialog" class="dialog hidden">
+    <div class="dialog-card">
+      <h2 id="dialog-title"></h2>
+      <pre id="dialog-body"></pre>
+      <div class="actions">
+        <button id="dialog-cancel">取消</button>
+        <button id="dialog-ok" class="primary">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="signal.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

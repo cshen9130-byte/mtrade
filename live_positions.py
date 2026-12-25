@@ -1768,7 +1768,12 @@ def deal_book(handle, pump=None, live_accounts: list | None = None) -> tuple[lis
         data = read(handle, base, size)
         if len(data) < 220:
             continue
+        seen = 0
         for match in _TRADE_TIME.finditer(data):
+            seen += 1
+            if pump is not None and live_accounts and seen % 500 == 0 and time.perf_counter() >= next_pump:
+                pump(live_accounts)
+                next_pump = time.perf_counter() + 0.05
             at = match.start(1)
             trade = parse_trade(data, at)
             if trade is not None:
@@ -2431,7 +2436,12 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
                     fills[ident] = fill
         if len(data) < 220:
             continue
+        seen = 0
         for match in _TRADE_TIME.finditer(data):
+            seen += 1
+            if pump is not None and live_accounts and seen % 500 == 0 and time.perf_counter() >= next_pump:
+                pump(live_accounts)
+                next_pump = time.perf_counter() + 0.05
             at = match.start(1)
             quote = parse_quote(data, at - 199)
             if quote is not None:
@@ -2482,6 +2492,11 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
         for base, data in blobs:
             end = len(data) - 0xA8
             step = 0
+            # Small regions never reach 8000 steps. Pump on the clock as well,
+            # or a slow 持仓明细 walk holds the last account tick until it ends.
+            if pump is not None and rows and time.perf_counter() >= next_pump:
+                pump(rows)
+                next_pump = time.perf_counter() + 0.05
             for off in range(0, end, 8):
                 step += 1
                 if pump is not None and rows and step % 8000 == 0 and time.perf_counter() >= next_pump:

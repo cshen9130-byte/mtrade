@@ -26,8 +26,10 @@ from tkinter import filedialog, messagebox
 
 import app_paths
 import desk_auth
+import desk_source
 import desk_update
 import live_positions as lp
+import live_scan
 import option_open_dates
 
 try:
@@ -3002,6 +3004,7 @@ class Desk(tk.Tk):
         # A path dialog owned by a withdrawn window is never mapped. On a
         # machine with more than one 融航 folder the desk then sits invisible
         # after login, which looks like the program closed.
+        self._source = desk_source.load()
         self._client = self._ensure_client()
         self._queue: queue.Queue = queue.Queue()
         self._stop = threading.Event()
@@ -3077,7 +3080,9 @@ class Desk(tk.Tk):
 
     def _ensure_client(self) -> lp.Path | None:
         folder = lp.saved_client() or lp.find_client()
-        if folder is None:
+        # 服务器 reads the trading server's Ronghang. This PC does not need a
+        # local client folder until the desk is switched back to 本地.
+        if folder is None and self._source != desk_source.SERVER:
             folder = self._prompt_client(lp.client_candidates())
         if folder is not None:
             self._remember_client(folder)
@@ -3109,7 +3114,56 @@ class Desk(tk.Tk):
             return
         self._remember_client(picked)
         self._client = picked
+        if self._source == desk_source.SERVER:
+            return
         self.names, self.mults, self.exchanges, self.expiries = contract_book()
+        self._clear_live_book()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+    def _choose_source(self) -> None:
+        name = self._source_var.get()
+        if name not in desk_source.SOURCES or name == self._source:
+            self._source_var.set(self._source)
+            return
+        if name == desk_source.LOCAL:
+            try:
+                elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
+            except OSError:
+                elevated = False
+            if sys.platform == "win32" and not elevated:
+                messagebox.showinfo(
+                    "数据源",
+                    "读取本机融航需要管理员身份。\n请关闭程序后用管理员重新打开，再选本地。",
+                    parent=self,
+                )
+                self._source_var.set(self._source)
+                return
+            if self._client is None:
+                folder = lp.saved_client() or lp.find_client()
+                if folder is None:
+                    folder = self._prompt_client(lp.client_candidates())
+                if folder is None:
+                    self._source_var.set(self._source)
+                    return
+                self._remember_client(folder)
+                self._client = folder
+        try:
+            desk_source.save(name)
+        except OSError:
+            logging.exception("could not save data source")
+            messagebox.showwarning("数据源", "这次选择没能保存。下次打开程序时需要再选一次。", parent=self)
+        self._source = name
+        logging.info("data source %s", name)
+        if name == desk_source.LOCAL:
+            self.names, self.mults, self.exchanges, self.expiries = contract_book()
+        self._clear_live_book()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+    def _clear_live_book(self) -> None:
         self.accounts = []
         self.positions = []
         self.fills = []
@@ -3118,9 +3172,10 @@ class Desk(tk.Tk):
         self.local_orders = []
         self._feed_quant_accounts([])
         self._draw_accounts()
-        proc = self._proc
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+        try:
+            self.scan_label.configure(text="正在读取…", fg=MUTED)
+        except tk.TclError:
+            pass
 
     def _present(self) -> None:
         """Map the desk. update() is required; idle tasks alone leave it withdrawn."""
@@ -3605,6 +3660,16 @@ class Desk(tk.Tk):
             label="浅色模式", value="light", variable=self._theme_var, command=self._choose_theme,
         )
         settings.add_separator()
+        source = DeskMenu(settings, tearoff=0)
+        self._source_var = tk.StringVar(value=self._source)
+        source.add_radiobutton(
+            label="本地", value=desk_source.LOCAL, variable=self._source_var, command=self._choose_source,
+        )
+        source.add_radiobutton(
+            label="服务器", value=desk_source.SERVER, variable=self._source_var, command=self._choose_source,
+        )
+        settings.add_cascade(label="数据源", menu=source)
+        settings.add_separator()
         settings.add_command(label="更新", command=self._open_update)
         settings.add_command(label="融航路径…", command=self._change_client)
         help_menu = DeskMenu(self, tearoff=0)
@@ -3646,7 +3711,7 @@ class Desk(tk.Tk):
                 label=account, value=account, variable=self._view_var, command=self._choose_view,
             )
         trade.add_cascade(label="量化交易", menu=quant)
-        built = (function, child, trade, quant, system, settings, help_menu)
+        built = (function, child, trade, quant, system, settings, source, help_menu)
         kept = [menu for menu in self._menus if menu not in built]
         self._menus = [*built, *kept]
         self._install_menu_bar(
@@ -4753,8 +4818,9 @@ class Desk(tk.Tk):
             dialog,
             text=(
                 "布局对照融航风控端。\n"
-                "账户和当前持仓读自本机正在运行的风控端。\n\n"
+                "账户和当前持仓读自所选数据源的融航内存。\n\n"
                 f"登录账户：{self._operator}\n"
+                f"数据源：{desk_source.label(self._source)}\n"
                 f"融航目录：{where}"
             ),
             bg=BG,
@@ -6177,7 +6243,10 @@ class Desk(tk.Tk):
     def _mark_scan(self, elapsed: float, count: int) -> None:
         stamp = time.strftime("%H:%M:%S")
         took = f"{elapsed:.2f}s" if elapsed < 1 else f"{elapsed:.1f}s"
-        self.scan_label.configure(text=f"{stamp}    {took}    {count} 户", fg=TEAL)
+        self.scan_label.configure(
+            text=f"{stamp}    {took}    {count} 户    {desk_source.label(self._source)}",
+            fg=TEAL,
+        )
 
     def _redraw_fast(self) -> None:
         visible = self._visible_accounts()
@@ -6248,6 +6317,8 @@ class Desk(tk.Tk):
                 kind, payload = self._queue.get_nowait()
                 if kind == "ok":
                     latest = payload
+                elif kind == "contracts":
+                    self._take_contracts(payload)
                 else:
                     self.scan_label.configure(text=payload)
                     logging.error(payload)
@@ -6284,7 +6355,57 @@ class Desk(tk.Tk):
         payload = (payload[0], payload[1], payload[2], fills, trades, orders, local_orders)
         self._queue.put(("ok", payload))
 
+    def _take_contracts(self, contracts: dict) -> None:
+        names = contracts.get("names") if isinstance(contracts, dict) else None
+        if not isinstance(names, dict) or not names:
+            return
+        self.names = {str(key): str(value) for key, value in names.items()}
+        mults = contracts.get("mults") if isinstance(contracts.get("mults"), dict) else {}
+        exchanges = contracts.get("exchanges") if isinstance(contracts.get("exchanges"), dict) else {}
+        expiries = contracts.get("expiries") if isinstance(contracts.get("expiries"), dict) else {}
+        self.mults = {str(key): float(value) for key, value in mults.items()}
+        self.exchanges = {str(key): str(value) for key, value in exchanges.items()}
+        self.expiries = {str(key): int(value) for key, value in expiries.items()}
+
     def _scan(self) -> None:
+        while not self._stop.is_set():
+            if self._source == desk_source.SERVER:
+                self._scan_server()
+            else:
+                self._scan_local()
+
+    def _scan_server(self) -> None:
+        last_error = ""
+        while not self._stop.is_set() and self._source == desk_source.SERVER:
+            started = time.perf_counter()
+            payload = desk_source.fetch_book()
+            elapsed = time.perf_counter() - started
+            if self._stop.is_set() or self._source != desk_source.SERVER:
+                return
+            if payload.get("ok") and payload.get("accounts"):
+                last_error = ""
+                contracts = payload.get("contracts")
+                if isinstance(contracts, dict):
+                    self._queue.put(("contracts", contracts))
+                self._offer((
+                    payload["accounts"],
+                    payload.get("positions"),
+                    payload.get("elapsed") or elapsed,
+                    payload.get("fills"),
+                    payload.get("trades"),
+                    payload.get("orders"),
+                    payload.get("local_orders"),
+                ))
+            else:
+                error = str(payload.get("error") or "服务器融航还没有数据")
+                if error != last_error:
+                    last_error = error
+                    self._queue.put(("err", error[:240]))
+            pause = 0.25 - (time.perf_counter() - started)
+            if pause > 0:
+                time.sleep(pause)
+
+    def _scan_local(self) -> None:
         # The installed program is this exe. It has no separate Python, and the
         # scanner has to be a console process so its readings can be piped back.
         if app_paths.frozen():
@@ -6296,7 +6417,7 @@ class Desk(tk.Tk):
                 exe = exe.with_name("python.exe")
             command = [str(exe), str(lp.Path(__file__).resolve()), "--scan"]
             workdir = str(lp.Path(__file__).resolve().parent)
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._source == desk_source.LOCAL:
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUNBUFFERED"] = "1"
@@ -6340,7 +6461,7 @@ class Desk(tk.Tk):
             try:
                 assert proc.stdout is not None
                 for line in proc.stdout:
-                    if self._stop.is_set():
+                    if self._stop.is_set() or self._source != desk_source.LOCAL:
                         break
                     line = line.strip()
                     if not line:
@@ -6369,7 +6490,7 @@ class Desk(tk.Tk):
                 if err_thread is not None:
                     err_thread.join(timeout=1)
                 self._proc = None
-            if self._stop.is_set():
+            if self._stop.is_set() or self._source != desk_source.LOCAL:
                 return
             if notes:
                 self._queue.put(("err", notes[-1][:240]))
@@ -6402,175 +6523,6 @@ class Desk(tk.Tk):
         if proc is not None and proc.poll() is None:
             proc.kill()
         self.destroy()
-
-
-def _emit(
-    accounts: list[dict],
-    positions: list[dict] | None,
-    elapsed: float,
-    fills: list[dict] | None = None,
-    trades: list[dict] | None = None,
-    orders: list[dict] | None = None,
-    local_orders: list[dict] | None = None,
-) -> None:
-    def plain(row: dict) -> dict:
-        return {key: value for key, value in row.items() if not str(key).startswith("_")}
-
-    payload = {
-        "accounts": [plain(row) for row in accounts],
-        "elapsed": elapsed,
-    }
-    # Account money, and the 合计 持盈, is published before the position walk.
-    # Leaving positions out keeps that paint on the account grid.
-    if positions is not None:
-        payload["positions"] = [plain(row) for row in positions]
-    # Fills change when a trade opens or closes. The fast tick only moves 最新价,
-    # which the desk already has on the position rows, so this stays off that path.
-    if fills is not None:
-        payload["fills"] = [plain(row) for row in fills]
-    if trades is not None:
-        payload["trades"] = [plain(row) for row in trades]
-    if orders is not None:
-        payload["orders"] = [plain(row) for row in orders]
-    if local_orders is not None:
-        payload["local_orders"] = [plain(row) for row in local_orders]
-    # The frozen scanner's text stdout uses the system code page. Chinese such
-    # as 买 then arrives as replacement diamonds. Write UTF-8 bytes instead.
-    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    try:
-        sys.stdout.buffer.write(line)
-        sys.stdout.buffer.flush()
-    except BrokenPipeError:
-        raise SystemExit(0)
-
-
-def scan_once() -> None:
-    """Locate every row, then reread those records several times a second."""
-    pid = lp.find_pid()
-    logging.info("scan client %s pid %s", lp.find_client(), pid)
-    handle = lp.kernel32.OpenProcess(0x0410, False, pid)
-    if not handle:
-        raise SystemExit(f"无法读取融航进程（错误 {ctypes.get_last_error()}）。请用管理员身份运行。")
-    try:
-        need_details = True
-        kept: dict = {}
-        current_accounts: list = []
-        current_positions: list = []
-        last_tick = 0.0
-
-        def pump(accounts: list) -> None:
-            nonlocal last_tick
-            now = time.perf_counter()
-            if not accounts or now - last_tick < 0.05:
-                return
-            last_tick = now
-            started = time.perf_counter()
-            lp.retick_accounts(handle, accounts)
-            _emit(accounts, None, time.perf_counter() - started)
-            lp.retick_positions(handle, current_positions)
-            _emit(accounts, current_positions, time.perf_counter() - started)
-
-        def publish_deals(trades, orders, local_orders, elapsed: float) -> None:
-            counted: dict[str, int] = {}
-            for row in trades:
-                counted[row["account"]] = counted.get(row["account"], 0) + 1
-            logging.info("deals %s trades %s orders %s", len(trades), len(orders), counted)
-            _emit(
-                current_accounts, current_positions, elapsed,
-                None, trades, orders, local_orders,
-            )
-
-        def on_deals(trades, orders, local_orders) -> None:
-            # This book is from the image just read. Skip an empty one so a
-            # scan that started before Ronghang loaded 成交明细 cannot blank
-            # rows a later read already showed.
-            if not current_accounts or not (trades or orders or local_orders):
-                return
-            publish_deals(trades, orders, local_orders, 0.0)
-
-        loaded_orders = False
-        while True:
-            started = time.perf_counter()
-            accounts, positions, fills, trades, orders, local_orders = lp.snapshot(
-                handle, with_details=need_details, pump=pump, live_accounts=current_accounts,
-                on_deals=on_deals,
-            )
-            if need_details:
-                kept = lp.remember_prices(positions)
-            else:
-                lp.restore_prices(positions, kept)
-            current_accounts = accounts
-            current_positions = positions
-            counted: dict[str, int] = {}
-            for row in trades:
-                counted[row["account"]] = counted.get(row["account"], 0) + 1
-            logging.info(
-                "located %s fills %s trades %s orders %s local %s",
-                len(fills), len(trades), len(orders), len(local_orders), counted,
-            )
-            # The scan image is seconds old. Reread stored P&L before the first paint.
-            lp.retick(handle, accounts, positions)
-            _emit(accounts, positions, time.perf_counter() - started, fills, trades, orders, local_orders)
-            if not loaded_orders:
-                # First pass asks the risk client for every account. Later
-                # passes only ask again when that account's money shows a new
-                # fill or a new working order.
-                loaded_orders = True
-                logging.info("order load begin")
-
-                def pull() -> None:
-                    pulled_trades, pulled_orders, pulled_local = lp.pack_deals({}, {}, {})
-                    publish_deals(pulled_trades, pulled_orders, pulled_local, 0.0)
-
-                lp.load_missing_orders(on_progress=pull)
-                logging.info("order load end")
-                started = time.perf_counter()
-                trades, orders, local_orders = lp.deal_book(
-                    handle, pump=pump, live_accounts=accounts,
-                )
-                publish_deals(trades, orders, local_orders, time.perf_counter() - started)
-                lp.retick(handle, accounts, positions)
-                lp.accounts_to_refresh(accounts, baseline=True)
-            deadline = time.perf_counter() + 60
-            # Ronghang keeps 成交明细 only for the account it last queried.
-            # Keep rereading that book through the pause. One look used to
-            # leave the grid on 无成交 until the next full scan.
-            deals_at = time.perf_counter()
-            moved = False
-            while time.perf_counter() < deadline:
-                if time.perf_counter() >= deals_at:
-                    started = time.perf_counter()
-                    trades, orders, local_orders = lp.deal_book(
-                        handle, pump=pump, live_accounts=accounts,
-                    )
-                    publish_deals(trades, orders, local_orders, time.perf_counter() - started)
-                    due = lp.accounts_to_refresh(accounts)
-                    if due:
-                        ok = bool(lp.load_missing_orders(due[:1], force=True))
-                        lp.note_order_refresh(due[0], ok=ok)
-                        started = time.perf_counter()
-                        trades, orders, local_orders = lp.deal_book(
-                            handle, pump=pump, live_accounts=accounts,
-                        )
-                        publish_deals(trades, orders, local_orders, time.perf_counter() - started)
-                    deals_at = time.perf_counter() + 2
-                    continue
-                started = time.perf_counter()
-                if not lp.retick_accounts(handle, accounts):
-                    moved = True
-                    break
-                _emit(accounts, None, time.perf_counter() - started)
-                if not lp.retick_positions(handle, positions):
-                    moved = True
-                    break
-                elapsed = time.perf_counter() - started
-                _emit(accounts, positions, elapsed)
-                pause = 0.05 - elapsed
-                if pause > 0:
-                    time.sleep(pause)
-            need_details = moved
-    finally:
-        lp.kernel32.CloseHandle(handle)
 
 
 def _leave_for_admin_relaunch() -> bool:
@@ -6620,10 +6572,12 @@ def _leave_for_admin_relaunch() -> bool:
 
 
 def main() -> None:
-    if _leave_for_admin_relaunch():
-        return
     if "--scan" in sys.argv:
-        scan_once()
+        live_scan.scan_once()
+        return
+    # 服务器 reads the trading server through the website. That path does not
+    # open this computer's Ronghang memory, so it does not need administrator.
+    if desk_source.load() != desk_source.SERVER and _leave_for_admin_relaunch():
         return
     enable_dpi()
     try:

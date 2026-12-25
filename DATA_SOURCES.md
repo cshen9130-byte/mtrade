@@ -1,24 +1,36 @@
 # Where each part of the desk gets its data
 
-The desk has two data sources. They stay separate. A screen that watches the book does not read the trading server, and a screen that arms a strategy does not read this computer’s Ronghang memory.
+设置 → 数据源 chooses the live Ronghang book. 本地 reads this computer. 服务器 reads the Ronghang client on the trading server 47.102.251.152. The rest of the desk stays on the same sources either way.
 
-## This computer: Ronghang memory
+## Live book: 本地 or 服务器
 
-These screens read the Ronghang risk client that is running on **this PC**. The process has to be administrator or it cannot open the client’s memory. The window then stays on “正在读取…” with empty grids. That empty screen is a failed local read. It is not a sign that the trading server has no accounts.
-
-The client path is the one saved under 设置 → 融航路径. The reader is `live_positions.py`, driven by `win_desk.py --scan`.
+These screens follow 设置 → 数据源. They show accounts, positions, fills, orders, and the live point on the curves.
 
 | Screen | What it shows |
 |---|---|
 | 观测 → 主界面, top grid | 操作账户: equity, margin, balance, available |
-| 主界面, 当前持仓 | Positions in the risk client’s own memory |
+| 主界面, 当前持仓 | Positions in the chosen Ronghang memory |
 | 主界面, 持仓明细 | Position detail derived from that same memory |
 | 主界面, 成交明细 | Fills the risk client already has |
 | 主界面, 所有报单 and 全部报单 / 已成交 | Orders the risk client already has |
 | 主界面, 本地报单 | Local orders from the same client |
 | 观测 → 期权 | Option rows from the same client. 成交日期 is the open date on the position-detail row in that memory. The client only keeps that detail for the account it last refreshed, so the other rows take 实际成交日期 from `https://8.154.33.143/ma/api/mom-analysis/option-positions`, the same statement the risk report shows. Any computer that can open the site can read it. The local database is only the fallback when that request fails. A contract the statement does not list was opened after that statement, and the date is the current trading day. |
+| 组合VaR, 风贡时序, 板块持仓, 品种持仓, 期权敞口 | The live book from the same source |
+| 子层观测 → 净值曲线, last point | 当日盈亏, 保证金, 动态权益 from that live account row |
 
-Do not replace these with a query to `47.102.251.152`. Do not invent a second copy of the book from the server’s order service.
+### 本地
+
+The Ronghang risk client has to be running on **this PC**. The process has to be administrator or it cannot open the client’s memory. The window then stays on “正在读取…” with empty grids. That empty screen is a failed local read. It is not a sign that the trading server has no accounts.
+
+The client path is the one saved under 设置 → 融航路径. The reader is `live_positions.py`, driven by `win_desk.py --scan`.
+
+### 服务器
+
+The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ronghang`. `live_book_service.py` on that server reads that client’s memory and pushes the latest book to the website gate. The desk calls `https://8.154.33.143/api/desk/quant/book` with the same login token as 量化交易. The trading server still does not listen on the public IP, and a desk does not SSH there.
+
+This mode does not need a local Ronghang client, and it does not need administrator. Contract names come from the server’s `config.dat`.
+
+Do not invent a second copy of the book from the server’s order service. The live book is Ronghang memory, not `quant_service.py`.
 
 ## Trading server: strategy control
 
@@ -58,7 +70,7 @@ Showing that run in the quant page means displaying the server’s message (`买
 
 History is the settlement book published at `https://8.154.33.143`: `/ma/api/mom-analysis/equity-curve` for 当日盈亏, 保证金占用, 客户权益 and 名义本金, and `/ma/api/mom-analysis/benchmark` for the 南华指数. Any computer that can open the site can draw the curves. Do not require a local `DATABASE_URL` tunnel for this page.
 
-The last point is the current trading day, and it moves with this PC's Ronghang memory. 当日盈亏 for that point is 平盈 + 持盈. 保证金 and 动态权益 are the live account row. Do not replace that point with a query to the trading server, and do not freeze it on the last settlement row while the client is open.
+The last point is the current trading day, and it moves with the live book chosen under 设置 → 数据源. 当日盈亏 for that point is 平盈 + 持盈. 保证金 and 动态权益 are the live account row. Do not freeze it on the last settlement row while that book is open.
 
 ## What is not either of those sources
 

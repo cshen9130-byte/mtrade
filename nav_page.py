@@ -71,14 +71,14 @@ RANGES = (
 )
 
 LINE_COLORS = (
-    "#ef4444", "#3b82f6", "#22c55e", "#f59e0b", "#a855f7",
-    "#06b6d4", "#f97316", "#ec4899", "#14b8a6", "#8b5cf6",
-    "#84cc16", "#0ea5e9", "#d946ef", "#fb923c", "#6366f1",
+    "#ef4444", "#3b82f6", "#c026d3", "#f59e0b", "#a855f7",
+    "#06b6d4", "#f97316", "#ec4899", "#7c3aed", "#8b5cf6",
+    "#e11d48", "#0ea5e9", "#d946ef", "#fb923c", "#6366f1",
 )
 BLUE = "#3b82f6"
 ORANGE = "#f97316"
 PURPLE = "#8b5cf6"
-TEAL_LINE = "#0d9488"
+TEAL_LINE = "#ea580c"
 AMBER = "#d97706"
 RED = "#ef4444"
 
@@ -444,7 +444,7 @@ def _mix(base: str, tint: str, amount: float) -> str:
 
 
 def _on_teal(palette: dict) -> str:
-    return "#06221c" if _luma(palette.get("BG", "#ffffff")) < 80 else "#ffffff"
+    return "#1c1008" if _luma(palette.get("BG", "#ffffff")) < 80 else "#ffffff"
 
 
 def _safe_error(exc: BaseException) -> str:

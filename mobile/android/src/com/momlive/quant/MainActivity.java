@@ -2,10 +2,21 @@ package com.momlive.quant;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
+import android.content.res.Configuration;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.View;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
@@ -16,21 +27,66 @@ import android.webkit.WebViewClient;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Iterator;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.GZIPInputStream;
 
 public class MainActivity extends Activity {
     private static final String PREFS = "mom_quant";
+    private static final int MAX_BODY = 8_000_000;
+    private static final int MAX_APK = 80_000_000;
+    private static final String UPDATE_HOST = "8.154.33.143";
+    private static final String ACTION_INSTALL = "com.momlive.quant.INSTALL_RESULT";
     private final ExecutorService worker = Executors.newCachedThreadPool();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean updating = new AtomicBoolean(false);
     private WebView webView;
     private SharedPreferences prefs;
+    private String pendingUpdateId = "";
+    private final BroadcastReceiver installReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) {
+                return;
+            }
+            int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+            if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                if (confirm != null) {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try {
+                        startActivity(confirm);
+                        notifyUpdate(pendingUpdateId, "install", "请在系统安装确认中点安装");
+                    } catch (Exception exc) {
+                        notifyUpdate(pendingUpdateId, "error", "无法打开安装确认");
+                    }
+                } else {
+                    notifyUpdate(pendingUpdateId, "error", "系统没有给出安装确认");
+                }
+                return;
+            }
+            if (status == PackageInstaller.STATUS_SUCCESS) {
+                notifyUpdate(pendingUpdateId, "done", "安装完成，请重新打开应用");
+                return;
+            }
+            String message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+            if (message == null || message.trim().isEmpty()) {
+                message = "安装没有完成";
+            }
+            notifyUpdate(pendingUpdateId, "error", message);
+        }
+    };
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -38,6 +94,12 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        IntentFilter filter = new IntentFilter(ACTION_INSTALL);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(installReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(installReceiver, filter);
+        }
 
         webView = new WebView(this);
         webView.setBackgroundColor(0xFFE8EDF3);
@@ -65,6 +127,17 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (webView != null) {
+            webView.evaluateJavascript(
+                "window.__onNativeResize && window.__onNativeResize()",
+                null
+            );
+        }
+    }
+
+    @Override
     public void onBackPressed() {
         if (webView != null) {
             webView.evaluateJavascript(
@@ -82,12 +155,28 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        try {
+            unregisterReceiver(installReceiver);
+        } catch (Exception ignored) {
+        }
         worker.shutdownNow();
         if (webView != null) {
             webView.destroy();
             webView = null;
         }
         super.onDestroy();
+    }
+
+    private void notifyUpdate(String id, String state, String detail) {
+        final String script = "window.__onNativeUpdate && window.__onNativeUpdate("
+            + jsonString(id) + ","
+            + jsonString(state) + ","
+            + jsonString(detail) + ")";
+        main.post(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(script, null);
+            }
+        });
     }
 
     private final class Bridge {
@@ -108,6 +197,18 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String version() {
+            try {
+                PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+                long code = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+                String name = info.versionName == null ? String.valueOf(code) : info.versionName;
+                return "{\"versionCode\":" + code + ",\"versionName\":" + jsonString(name) + "}";
+            } catch (Exception exc) {
+                return "{\"versionCode\":0,\"versionName\":\"未标明\"}";
+            }
+        }
+
+        @JavascriptInterface
         public void http(String id, String method, String url, String headersJson, String body) {
             worker.execute(() -> {
                 HttpResult result = request(method, url, headersJson, body);
@@ -120,6 +221,22 @@ public class MainActivity extends Activity {
                         webView.evaluateJavascript(script, null);
                     }
                 });
+            });
+        }
+
+        @JavascriptInterface
+        public void installUpdate(String id, String url, String sha256, String sizeText) {
+            if (!updating.compareAndSet(false, true)) {
+                notifyUpdate(id, "error", "正在更新，请稍候");
+                return;
+            }
+            pendingUpdateId = id == null ? "" : id;
+            worker.execute(() -> {
+                try {
+                    runUpdate(pendingUpdateId, url, sha256, sizeText);
+                } finally {
+                    updating.set(false);
+                }
             });
         }
     }
@@ -138,11 +255,7 @@ public class MainActivity extends Activity {
         HttpURLConnection connection = null;
         try {
             URL target = new URL(url);
-            if (!"https".equalsIgnoreCase(target.getProtocol())) {
-                return new HttpResult(0, "{\"ok\":false,\"error\":\"只允许 HTTPS\"}");
-            }
-            String host = target.getHost() == null ? "" : target.getHost();
-            if (!"8.154.33.143".equals(host)) {
+            if (!allowedHost(target)) {
                 return new HttpResult(0, "{\"ok\":false,\"error\":\"拒绝访问这个地址\"}");
             }
             connection = (HttpURLConnection) target.openConnection();
@@ -151,7 +264,8 @@ public class MainActivity extends Activity {
             connection.setReadTimeout(20000);
             connection.setRequestMethod(method == null || method.isEmpty() ? "GET" : method.toUpperCase());
             connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("User-Agent", "mom-live-quant-mobile/1");
+            connection.setRequestProperty("Accept-Encoding", "gzip");
+            connection.setRequestProperty("User-Agent", "mom-live-desk-mobile/3");
             if (headersJson != null && !headersJson.isEmpty()) {
                 JSONObject headers = new JSONObject(headersJson);
                 Iterator<String> keys = headers.keys();
@@ -173,6 +287,10 @@ public class MainActivity extends Activity {
             }
             int status = connection.getResponseCode();
             InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+            String encoding = connection.getContentEncoding();
+            if (stream != null && encoding != null && encoding.toLowerCase().contains("gzip")) {
+                stream = new GZIPInputStream(stream);
+            }
             String text = readAll(stream);
             return new HttpResult(status, text);
         } catch (Exception exc) {
@@ -185,17 +303,197 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean allowedHost(URL target) {
+        if (target == null || !"https".equalsIgnoreCase(target.getProtocol())) {
+            return false;
+        }
+        String host = target.getHost() == null ? "" : target.getHost();
+        return UPDATE_HOST.equals(host);
+    }
+
+    private void runUpdate(String id, String url, String sha256, String sizeText) {
+        File apk = new File(getCacheDir(), "mom-quant-update.apk");
+        try {
+            URL target = new URL(url == null ? "" : url.trim());
+            String path = target.getPath() == null ? "" : target.getPath();
+            if (!allowedHost(target) || target.getUserInfo() != null || target.getPort() != -1 && target.getPort() != 443) {
+                notifyUpdate(id, "error", "安装包地址不在更新服务器上");
+                return;
+            }
+            if (!path.startsWith("/app/mobile/") || !path.toLowerCase().endsWith(".apk") || path.contains("..")) {
+                notifyUpdate(id, "error", "安装包地址不正确");
+                return;
+            }
+            String digest = sha256 == null ? "" : sha256.trim().toLowerCase();
+            if (digest.length() != 64) {
+                notifyUpdate(id, "error", "版本信息缺少安装包校验");
+                return;
+            }
+            for (int i = 0; i < digest.length(); i++) {
+                char ch = digest.charAt(i);
+                if ((ch < '0' || ch > '9') && (ch < 'a' || ch > 'f')) {
+                    notifyUpdate(id, "error", "版本信息缺少安装包校验");
+                    return;
+                }
+            }
+            long expected = 0;
+            try {
+                expected = Long.parseLong(sizeText == null ? "0" : sizeText.trim());
+            } catch (NumberFormatException ignored) {
+                expected = 0;
+            }
+            if (expected < 1 || expected > MAX_APK) {
+                notifyUpdate(id, "error", "安装包大小不正确");
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                settings.setData(Uri.parse("package:" + getPackageName()));
+                settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(settings);
+                notifyUpdate(id, "error", "请允许安装未知应用，然后再点下载并安装");
+                return;
+            }
+            notifyUpdate(id, "progress", "正在下载安装包…");
+            downloadApk(id, target.toString(), apk, expected);
+            notifyUpdate(id, "progress", "正在校验安装包…");
+            if (apk.length() != expected) {
+                apk.delete();
+                notifyUpdate(id, "error", "安装包大小与版本信息不一致");
+                return;
+            }
+            String actual = sha256File(apk);
+            if (!digest.equals(actual)) {
+                apk.delete();
+                notifyUpdate(id, "error", "安装包校验失败，请重试");
+                return;
+            }
+            notifyUpdate(id, "progress", "正在打开安装…");
+            installApk(apk);
+        } catch (Exception exc) {
+            if (apk.exists()) {
+                apk.delete();
+            }
+            String message = exc.getMessage() == null ? "更新失败" : exc.getMessage();
+            notifyUpdate(id, "error", message);
+        }
+    }
+
+    private void downloadApk(String id, String url, File dest, long expected) throws Exception {
+        HttpURLConnection connection = null;
+        File tmp = new File(dest.getAbsolutePath() + ".part");
+        try {
+            connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(20000);
+            connection.setReadTimeout(60000);
+            connection.setRequestMethod("GET");
+            connection.setRequestProperty("Accept", "application/vnd.android.package-archive");
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            connection.setRequestProperty("User-Agent", "mom-live-desk-mobile/3");
+            int status = connection.getResponseCode();
+            if (status != 200) {
+                throw new Exception("无法下载安装包（HTTP " + status + "）");
+            }
+            long total = connection.getContentLengthLong();
+            if (total > 0 && total != expected) {
+                throw new Exception("安装包大小与版本信息不一致");
+            }
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            long written = 0;
+            int lastPct = -1;
+            try (InputStream in = connection.getInputStream(); FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buffer = new byte[16384];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    written += read;
+                    if (written > MAX_APK || written > expected) {
+                        throw new Exception("安装包过大");
+                    }
+                    digest.update(buffer, 0, read);
+                    out.write(buffer, 0, read);
+                    int pct = expected > 0 ? (int) Math.min(99, written * 100 / expected) : 0;
+                    if (pct >= lastPct + 5) {
+                        lastPct = pct;
+                        notifyUpdate(id, "progress", "正在下载安装包 " + pct + "%");
+                    }
+                }
+            }
+            if (written != expected) {
+                throw new Exception("安装包下载不完整");
+            }
+            if (dest.exists() && !dest.delete()) {
+                throw new Exception("无法写入安装包");
+            }
+            if (!tmp.renameTo(dest)) {
+                throw new Exception("无法保存安装包");
+            }
+        } finally {
+            if (tmp.exists()) {
+                tmp.delete();
+            }
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
+    }
+
+    private static String sha256File(File file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] buffer = new byte[16384];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+        }
+        byte[] hash = digest.digest();
+        StringBuilder out = new StringBuilder(hash.length * 2);
+        for (byte value : hash) {
+            out.append(String.format("%02x", value));
+        }
+        return out.toString();
+    }
+
+    private void installApk(File apk) throws Exception {
+        PackageInstaller installer = getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL
+        );
+        params.setAppPackageName(getPackageName());
+        int sessionId = installer.createSession(params);
+        PackageInstaller.Session session = installer.openSession(sessionId);
+        try (OutputStream out = session.openWrite("mom-quant", 0, apk.length());
+             FileInputStream in = new FileInputStream(apk)) {
+            byte[] buffer = new byte[16384];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            session.fsync(out);
+        }
+        Intent callback = new Intent(ACTION_INSTALL);
+        callback.setPackage(getPackageName());
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 31) {
+            flags |= PendingIntent.FLAG_MUTABLE;
+        }
+        PendingIntent pending = PendingIntent.getBroadcast(this, sessionId, callback, flags);
+        session.commit(pending.getIntentSender());
+        session.close();
+    }
+
     private static String readAll(InputStream stream) throws Exception {
         if (stream == null) {
             return "";
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buffer = new byte[4096];
+        byte[] buffer = new byte[8192];
         int read;
         int total = 0;
         while ((read = stream.read(buffer)) != -1) {
             total += read;
-            if (total > 2_000_000) {
+            if (total > MAX_BODY) {
                 break;
             }
             out.write(buffer, 0, read);

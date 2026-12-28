@@ -34,8 +34,8 @@ _PALETTES = {
         "MUTED": "#8b95a7",
         "LINE": "#2a3340",
         "UP": "#ff5d5d",
-        "TEAL": "#3ecfb2",
-        "ON_TEAL": "#06221c",
+        "TEAL": "#fb923c",
+        "ON_TEAL": "#1c1008",
     },
     "light": {
         "BG": "#e8edf3",
@@ -46,7 +46,7 @@ _PALETTES = {
         "MUTED": "#667085",
         "LINE": "#e3e8ef",
         "UP": "#d92d20",
-        "TEAL": "#0f8f86",
+        "TEAL": "#ea580c",
         "ON_TEAL": "#ffffff",
     },
 }

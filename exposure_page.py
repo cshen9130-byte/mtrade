@@ -2678,7 +2678,7 @@ def self_check() -> None:
         "BG": "#ffffff", "PANEL": "#ffffff", "BAR": "#f7f9fb", "ROW": "#ffffff",
         "ROW_ALT": "#f4f7fb", "PICK": "#e3edf8", "HEAD": "#f3f6fa", "LINE": "#e3e8ef",
         "FIELD": "#ffffff", "INK": "#1c2430", "MUTED": "#667085", "UP": "#d92d20",
-        "DN": "#079455", "GOLD": "#b54708", "TEAL": "#0f8f86",
+        "DN": "#079455", "GOLD": "#b54708", "TEAL": "#ea580c",
     }
     root = tk.Tk()
     root.withdraw()

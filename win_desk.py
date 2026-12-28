@@ -74,7 +74,7 @@ THEMES = {
         "UP": "#ff5d5d",
         "DN": "#3dcc8a",
         "GOLD": "#e6b15a",
-        "TEAL": "#3ecfb2",
+        "TEAL": "#fb923c",
         "SCROLL": "#10161e",
         "SCROLL_THUMB": "#3a4554",
     },
@@ -94,7 +94,7 @@ THEMES = {
         "UP": "#d92d20",
         "DN": "#079455",
         "GOLD": "#b54708",
-        "TEAL": "#0f8f86",
+        "TEAL": "#ea580c",
         "SCROLL": "#f7f9fb",
         "SCROLL_THUMB": "#d5dbe3",
     },
@@ -296,7 +296,7 @@ def var_tone(value: float) -> str:
     if value > 0.5:
         return GOLD
     if value < -0.5:
-        return TEAL
+        return DN
     return INK
 
 
@@ -1080,7 +1080,6 @@ def _inside_widget(widget: tk.Widget, x: int, y: int) -> bool:
 
 
 _BAR_UP = "#f97316"
-_BAR_DN = "#2dd4bf"
 
 
 def option_pnl_bars(rows: list[dict], direction: str, kind: str) -> list[tuple[str, int]]:
@@ -1173,7 +1172,7 @@ def _category_layout(longest: float, line: float, slot: float) -> tuple[int, int
 
 
 class _PnlCanvas(tk.Canvas):
-    """One bar chart. Orange is a gain, teal is a loss."""
+    """One bar chart. Orange is a gain, green is a loss."""
 
     def __init__(self, master):
         super().__init__(master, height=236, highlightthickness=0, bd=0, bg=PANEL)
@@ -1289,7 +1288,7 @@ class _PnlCanvas(tk.Canvas):
         for index, (label, pnl) in enumerate(self._bars):
             center = left + slot * (index + 0.5)
             tip = y_of(pnl)
-            color = _BAR_UP if pnl > 0 else _BAR_DN if pnl < 0 else MUTED
+            color = _BAR_UP if pnl > 0 else DN if pnl < 0 else MUTED
             self.create_rectangle(center - bar_w / 2, min(zero, tip), center + bar_w / 2, max(zero, tip), fill=color, outline=color)
             if show_value and pnl:
                 anchor = "s" if pnl > 0 else "n"
@@ -1379,13 +1378,13 @@ class OptionPnlCharts(tk.Frame):
             amount = sum(pnl for _label, pnl in bars)
             total.configure(
                 text="" if not bars else f"合计 {amount:,}",
-                fg=_BAR_UP if amount > 0 else _BAR_DN if amount < 0 else MUTED,
+                fg=_BAR_UP if amount > 0 else DN if amount < 0 else MUTED,
             )
             canvas.set_bars(bars)
 
     def _style_dir(self) -> None:
         selected_bg = "#1a3a5c" if INK != "#e7ebf0" else TEAL
-        selected_fg = "#ffffff" if selected_bg == "#1a3a5c" else "#06221c"
+        selected_fg = "#ffffff"
         for name, button in self._dir_buttons.items():
             picked = name == self._dir
             button.configure(
@@ -1584,6 +1583,10 @@ class Sheet(tk.Frame):
         if size == self._view or event.width <= 1:
             return
         self._view = size
+        # A draw that shows or hides a bar resizes the body. Finish that
+        # layout from the sheet size instead of starting another draw here.
+        if self._drawing:
+            return
         self._draw()
 
     def _type_scales(self) -> dict[int, float]:
@@ -1639,11 +1642,52 @@ class Sheet(tk.Frame):
         self._num.configure(size=font)
         self._head_font.configure(size=max(font - 1, 6))
         self._pad = cell_pad(font)
+        self.rh, self._hh = self._metrics(font)
+        self.head.configure(height=self._hh)
+
+    def _bar_thickness(self) -> int:
+        return max(self.vsb.winfo_reqwidth(), self.hsb.winfo_reqheight(), 12)
+
+    def _metrics(self, font: int) -> tuple[int, int]:
         line = self._lines.get(font, 16)
         head = self._head_lines.get(font, 14)
-        self.rh = max(18, line + 12)
-        self._hh = max(22, head + 16)
-        self.head.configure(height=self._hh)
+        return max(18, line + 12), max(22, head + 16)
+
+    def _fit_view(self, view: int) -> tuple[list[int], int]:
+        bases = [col[2] for col in self.columns]
+        return fit_column_widths(bases, max(view, 1), self._type_scales(), self._fit_count or None)
+
+    def _layout_plan(self) -> tuple[list[int], int, bool, bool]:
+        """Column widths, point size, and which bars stay visible.
+
+        The body width shrinks when the vertical bar appears. Fitting type to
+        that narrower body made a borderline book flash: the bar came up, the
+        type shrank, the shorter rows fit, the bar left, and the type grew
+        again. Choose the bar from the wider layout and keep it.
+        """
+        frame_w = max(self.winfo_width(), 1)
+        frame_h = max(self.winfo_height(), 1)
+        bar = self._bar_thickness()
+        self._type_scales()
+
+        def plan(view_w: int) -> tuple[list[int], int, int, int, bool, bool]:
+            widths, font = self._fit_view(view_w)
+            rh, hh = self._metrics(font)
+            content_w = sum(widths) if widths else view_w
+            need_h = content_w > view_w + 1
+            foot = rh if self.total else 0
+            view_h = max(frame_h - hh - foot - (bar if need_h else 0), 1)
+            need_v = max(len(self.rows) * rh, 1) > view_h + 1
+            return widths, font, rh, hh, need_h, need_v
+
+        widths, font, rh, hh, need_h, need_v = plan(frame_w)
+        if need_h and not need_v:
+            foot = rh if self.total else 0
+            view_h = max(frame_h - hh - foot - bar, 1)
+            need_v = max(len(self.rows) * rh, 1) > view_h + 1
+        if need_v:
+            widths, font, _rh, _hh, need_h, _need_v = plan(max(frame_w - bar, 1))
+        return widths, font, need_v, need_h
 
     def _place_bar(self, bar: SlimBar, need: bool, **grid) -> None:
         mapped = bool(bar.winfo_ismapped())
@@ -1694,6 +1738,20 @@ class Sheet(tk.Frame):
         if rows:
             self.body.yview_moveto(y0)
             self._paint_body()
+
+    def refresh(self, rows: list[dict], total: dict | None = None, empty: str = "") -> None:
+        """Repaint the rows already on screen. A full draw is only for a new book."""
+        keys = [row["key"] for row in rows]
+        if [row["key"] for row in self.rows] != keys:
+            self.set_rows(rows, total, empty=empty)
+            return
+        self.rows = rows
+        self.total = total
+        self.empty = empty
+        if self.selected is not None and not any(row["key"] == self.selected for row in rows):
+            self.selected = rows[0]["key"] if rows else None
+        self._paint_body()
+        self._paint_foot()
 
     def select(self, key) -> None:
         self.selected = key
@@ -1771,12 +1829,15 @@ class Sheet(tk.Frame):
             self._draw_contents()
         finally:
             self._drawing = False
+        width = self.body.winfo_width()
+        height = self.body.winfo_height()
+        if width > 1:
+            self._view = (width, height)
 
     def _draw_contents(self) -> None:
         x0 = self.body.xview()[0]
-        view = max(self.body.winfo_width(), 1)
-        bases = [col[2] for col in self.columns]
-        widths, font = fit_column_widths(bases, view, self._type_scales(), self._fit_count or None)
+        widths, font, need_v, need_h = self._layout_plan()
+        view = max(self.winfo_width() - (self._bar_thickness() if need_v else 0), 1)
         self._apply_font(font)
         self._fitted = [
             (key, title, widths[index], anchor)
@@ -1785,8 +1846,8 @@ class Sheet(tk.Frame):
         content_w = sum(widths) if widths else view
         self._content_width = content_w
         width = max(content_w, view)
-        self._place_hbar(content_w, view)
-        self._place_vbar(max(len(self.rows) * self.rh, 1), max(self.body.winfo_height(), 1))
+        self._place_bar(self.hsb, need_h, row=3, column=0, sticky="ew")
+        self._place_bar(self.vsb, need_v, row=1, column=1, sticky="ns")
         self.head.delete("all")
         self.body.delete("all")
         self.foot.delete("all")
@@ -3822,7 +3883,7 @@ class Desk(tk.Tk):
                 "LINE": LINE,
                 "UP": UP,
                 "TEAL": TEAL,
-                "ON_TEAL": "#ffffff" if self._theme == "light" else "#06221c",
+                "ON_TEAL": "#ffffff" if self._theme == "light" else "#1c1008",
             },
             icon=self._logo,
             pending=pending,
@@ -5306,7 +5367,9 @@ class Desk(tk.Tk):
 
     def _draw_trades(self) -> None:
         raws = self._rows_for_detail(self.trades)
-        self.trade_sheet.columns = follow_columns(TRADE_COLS, "instrument", self._show_follow())
+        columns = follow_columns(TRADE_COLS, "instrument", self._show_follow())
+        columns_changed = [col[0] for col in self.trade_sheet.columns] != [col[0] for col in columns]
+        self.trade_sheet.columns = columns
         rows = [
             trade_row(row, self.names.get(row["instrument"], ""), self._follow_of(row))
             for row in raws
@@ -5316,7 +5379,8 @@ class Desk(tk.Tk):
         self.trade_sheet.sort_dir = self.trade_sort_dir
         total = self._trade_total(rows) if rows else None
         empty = "" if not self.accounts else "无成交"
-        self.trade_sheet.set_rows(rows, total, empty=empty if not rows else "")
+        show = self.trade_sheet.set_rows if columns_changed else self.trade_sheet.refresh
+        show(rows, total, empty=empty if not rows else "")
 
     def _order_trades(self, rows: list[dict]) -> list[dict]:
         key = self.trade_sort_key
@@ -5350,7 +5414,9 @@ class Desk(tk.Tk):
 
     def _draw_orders(self) -> None:
         raws = self._rows_for_detail(self.orders)
-        self.blot_sheet.columns = follow_columns(BLOT_COLS, "instrument", self._show_follow())
+        columns = follow_columns(BLOT_COLS, "instrument", self._show_follow())
+        columns_changed = [col[0] for col in self.blot_sheet.columns] != [col[0] for col in columns]
+        self.blot_sheet.columns = columns
         rows = [
             order_row(row, self.names.get(row["instrument"], ""), self._follow_of(row))
             for row in raws
@@ -5360,7 +5426,8 @@ class Desk(tk.Tk):
         self.blot_sheet.sort_dir = self.order_sort_dir
         total = self._order_total(rows) if rows else None
         empty = "" if not self.accounts else "无报单"
-        self.blot_sheet.set_rows(rows, total, empty=empty if not rows else "")
+        show = self.blot_sheet.set_rows if columns_changed else self.blot_sheet.refresh
+        show(rows, total, empty=empty if not rows else "")
         self._draw_live_orders()
 
     def _paint_live_filter(self) -> None:
@@ -5913,6 +5980,7 @@ class Desk(tk.Tk):
                 columns.append(("deal_price", "成交均价", 88, "e"))
             else:
                 columns.append(column)
+        columns_changed = [col[0] for col in self.live_sheet.columns] != [col[0] for col in columns]
         self.live_sheet.columns = columns
         self.live_sheet.sort_key = self.live_sort_key
         self.live_sheet.sort_dir = self.live_sort_dir
@@ -5929,7 +5997,8 @@ class Desk(tk.Tk):
             empty = "关注账户无报单"
         else:
             empty = "无报单"
-        self.live_sheet.set_rows(rows, total, empty=empty if not rows else "")
+        show = self.live_sheet.set_rows if columns_changed else self.live_sheet.refresh
+        show(rows, total, empty=empty if not rows else "")
 
     def _order_live(self, rows: list[dict]) -> list[dict]:
         key = self.live_sort_key
@@ -6037,7 +6106,9 @@ class Desk(tk.Tk):
 
     def _draw_local(self) -> None:
         raws = self._rows_for_detail(self.local_orders)
-        self.local_sheet.columns = follow_columns(LOCAL_COLS, "account", self._show_follow())
+        columns = follow_columns(LOCAL_COLS, "account", self._show_follow())
+        columns_changed = [col[0] for col in self.local_sheet.columns] != [col[0] for col in columns]
+        self.local_sheet.columns = columns
         rows = [
             local_row(row, self.names.get(row["instrument"], ""), self._follow_of(row))
             for row in raws
@@ -6047,7 +6118,8 @@ class Desk(tk.Tk):
         self.local_sheet.sort_dir = self.local_sort_dir
         total = self._local_total(rows) if rows else None
         empty = "" if not self.accounts else "无报单"
-        self.local_sheet.set_rows(rows, total, empty=empty if not rows else "")
+        show = self.local_sheet.set_rows if columns_changed else self.local_sheet.refresh
+        show(rows, total, empty=empty if not rows else "")
 
     def _order_local(self, rows: list[dict]) -> list[dict]:
         key = self.local_sort_key
@@ -6376,6 +6448,7 @@ class Desk(tk.Tk):
 
     def _scan_server(self) -> None:
         last_error = ""
+        last_as_of = 0.0
         while not self._stop.is_set() and self._source == desk_source.SERVER:
             started = time.perf_counter()
             payload = desk_source.fetch_book()
@@ -6384,24 +6457,27 @@ class Desk(tk.Tk):
                 return
             if payload.get("ok") and payload.get("accounts"):
                 last_error = ""
-                contracts = payload.get("contracts")
-                if isinstance(contracts, dict):
-                    self._queue.put(("contracts", contracts))
-                self._offer((
-                    payload["accounts"],
-                    payload.get("positions"),
-                    payload.get("elapsed") or elapsed,
-                    payload.get("fills"),
-                    payload.get("trades"),
-                    payload.get("orders"),
-                    payload.get("local_orders"),
-                ))
+                as_of = float(payload.get("as_of") or 0)
+                if not as_of or as_of != last_as_of:
+                    last_as_of = as_of
+                    contracts = payload.get("contracts")
+                    if isinstance(contracts, dict):
+                        self._queue.put(("contracts", contracts))
+                    self._offer((
+                        payload["accounts"],
+                        payload.get("positions"),
+                        payload.get("elapsed") or elapsed,
+                        payload.get("fills"),
+                        payload.get("trades"),
+                        payload.get("orders"),
+                        payload.get("local_orders"),
+                    ))
             else:
                 error = str(payload.get("error") or "服务器融航还没有数据")
                 if error != last_error:
                     last_error = error
                     self._queue.put(("err", error[:240]))
-            pause = 0.25 - (time.perf_counter() - started)
+            pause = 0.02 - (time.perf_counter() - started)
             if pause > 0:
                 time.sleep(pause)
 

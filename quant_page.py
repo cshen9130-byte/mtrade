@@ -1864,7 +1864,7 @@ class QuantPage(tk.Frame):
                 self.b_start.configure(state="disabled")
                 self.b_pause.configure(state="normal" if alive and not held else "disabled")
                 self.b_resume.configure(state="normal" if alive and held else "disabled")
-            self.b_remove.configure(state="disabled")
+            self.b_remove.configure(state="disabled" if source == "rx000" else "normal")
             self.b_withdraw.configure(state="disabled")
             return
         status = run.get("status") if run else ""
@@ -2324,6 +2324,19 @@ class QuantPage(tk.Frame):
             self._run_sig = None
             self._set_notice("")
             self._render()
+            return
+        source = self._current_source()
+        if source == "rx000":
+            self._set_notice("rx000 跟单不能从这里移除")
+            return
+        if source:
+            run = self._run_by_source(source)
+            if run is None:
+                return
+            question = "移除后 rx222 不再跟 %s 的新成交。已经跟上的仓不会自动平。确认移除？" % source
+            if not messagebox.askokcancel("移除", question, parent=self.winfo_toplevel()):
+                return
+            self._act("remove")
             return
         run = self._run()
         if run is None:

@@ -112,6 +112,13 @@ def scan_once() -> None:
 
         loaded_orders = False
         while True:
+            try:
+                if lp.find_pid() != pid:
+                    raise SystemExit("融航风控端已重新打开")
+            except SystemExit:
+                raise
+            except Exception:
+                raise SystemExit("融航风控端没有打开")
             started = time.perf_counter()
             accounts, positions, fills, trades, orders, local_orders = lp.snapshot(
                 handle, with_details=need_details, pump=pump, live_accounts=current_accounts,
@@ -180,6 +187,13 @@ def scan_once() -> None:
                     deals_at = time.perf_counter() + 2
                     continue
                 started = time.perf_counter()
+                try:
+                    if lp.find_pid() != pid:
+                        raise SystemExit("融航风控端已重新打开")
+                except SystemExit:
+                    raise
+                except Exception:
+                    raise SystemExit("融航风控端没有打开")
                 if not lp.retick_accounts(handle, accounts):
                     moved = True
                     break

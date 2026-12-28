@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0f8f86">
-  <title>量化交易</title>
-  <link rel="stylesheet" href="app.css">
+  <meta name="theme-color" content="#b42318">
+  <title>事件视界</title>
+  <link rel="stylesheet" href="app.css?v=26">
 </head>
 <body>
   <div id="login" class="screen">
     <div class="login-card">
       <img class="logo" src="logo.png" alt="">
-      <h1>事件视界量化系统</h1>
+      <h1>事件视界</h1>
       <p class="muted">使用母基金AI投研系统账户登录</p>
       <label>账户名</label>
       <input id="login-name" autocomplete="username" spellcheck="false">
@@ -19,108 +19,336 @@
       <input id="login-pass" type="password" autocomplete="current-password">
       <p id="login-error" class="error"></p>
       <button id="login-btn" class="primary block">登录</button>
-      <p class="hint">手机只控制交易服务器上的量化策略，本机不下单。</p>
+      <p class="hint">手机读交易服务器上的融航账本，和桌面设置里的数据源「服务器」同一路。本机不下单，也不装融航。</p>
     </div>
   </div>
 
   <div id="app" class="screen hidden">
     <header class="top">
-      <div>
-        <b>量化交易</b>
-        <div id="who" class="sub"></div>
+      <button id="menu-btn" class="ghost menu-btn">菜单</button>
+      <div class="brand">
+        <b id="view-title">主界面</b>
+        <div class="brand-meta">
+          <span id="who" class="sub"></span>
+          <span id="link" class="link">正在读取服务器融航</span>
+        </div>
       </div>
-      <div id="link" class="link">交易服务器未连接</div>
-      <button id="logout" class="ghost">退出</button>
+      <div class="header-actions">
+        <button id="focus-btn" class="ghost focus-btn" type="button">全屏</button>
+        <div id="group-pick" class="group-pick">
+          <button data-group="all" class="active">全部</button>
+          <button data-group="rc">RC</button>
+          <button data-group="rx">RX</button>
+        </div>
+      </div>
     </header>
 
-    <nav class="accounts" id="account-tabs"></nav>
+    <div id="drawer-mask" class="drawer-mask hidden"></div>
+    <aside id="drawer" class="drawer">
+      <div class="drawer-head">事件视界</div>
+      <div id="drawer-list"></div>
+      <button id="logout" class="ghost logout">退出</button>
+    </aside>
 
-    <main>
-      <section class="panel">
-        <div class="panel-head">
-          <span>本账户运行中 <b id="run-account">rx000</b></span>
-          <button id="emergency" class="danger">全停</button>
+    <div id="workspace">
+      <section class="view" data-view="main">
+        <p id="main-summary" class="summary"></p>
+        <div class="account-tools">
+          <input id="account-search" placeholder="搜账号，定位到该行" spellcheck="false" autocomplete="off">
         </div>
-        <div class="actions" id="strategy-actions"></div>
-        <div class="actions" id="run-actions">
-          <button data-act="create">加入运行</button>
-          <button data-act="start">启动</button>
-          <button data-act="pause">暂停</button>
-          <button data-act="resume">继续</button>
-          <button data-act="remove">移除</button>
+        <div id="main-accounts"></div>
+        <div class="main-detail-bar">
+          <p id="main-caption" class="summary"></p>
+          <button id="main-all" type="button">全部账户</button>
         </div>
-        <div id="runs" class="runs"></div>
+        <nav class="tabs" id="main-tabs"></nav>
+        <div id="main-body"></div>
       </section>
 
-      <section class="panel" id="follow-panel">
-        <div class="panel-head"><span>参数 · 跟日间信号</span></div>
-        <div class="row">
-          <label>倍数</label>
-          <input id="signal-scale" type="number" min="1" max="10" value="4">
-          <button id="apply-scale" class="primary">应用倍数</button>
+      <section class="view hidden" data-view="option">
+        <div class="filters">
+          <input id="option-query" placeholder="搜合约" spellcheck="false">
+          <select id="option-account"></select>
         </div>
-        <p id="scale-hint" class="teal">信号 1 手，本账户下 4 手</p>
-        <p class="muted small">每日一组，一多一空，上期所有色：CU 铜、AL 铝、ZN 锌、PB 铅、NI 镍、SN 锡。交易日期是日盘那天。开仓是前一晚 21:00 到 21:01。当天 14:55 平今。</p>
-        <textarea id="signal-box" rows="5" placeholder="在这里贴下单信号。需要交易日期、多头、空头。"></textarea>
-        <div class="actions">
-          <button id="parse-btn">解析信号</button>
-          <button id="send-btn" class="primary">发送执行</button>
-          <button id="withdraw-btn">撤回下单指令</button>
+        <div class="filters" id="option-dir">
+          <span class="muted">方向</span>
+          <button type="button" data-dir="合计" class="active">合计</button>
+          <button type="button" data-dir="买方">买方</button>
+          <button type="button" data-dir="卖方">卖方</button>
         </div>
-        <div id="preview" class="preview"></div>
+        <p id="option-summary" class="summary"></p>
+        <div class="split">
+          <div class="panel">
+            <div class="panel-head"><span>账户期权浮动盈亏</span><b id="option-acct-total"></b></div>
+            <canvas id="option-acct-chart" class="chart tall"></canvas>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><span>品种期权浮动盈亏</span><b id="option-prod-total"></b></div>
+            <canvas id="option-prod-chart" class="chart tall"></canvas>
+          </div>
+        </div>
+        <div id="option-body"></div>
       </section>
 
-      <section class="panel hidden" id="mirror-panel">
-        <div class="panel-head"><span id="mirror-title">参数 · 跟账户</span></div>
-        <p id="mirror-rules" class="muted small"></p>
-        <div class="row">
-          <label>跟单账户</label>
-          <input id="source-input" list="source-list" placeholder="选择或输入账户" spellcheck="false">
-          <datalist id="source-list"></datalist>
-          <button id="bind-source" class="primary">确认跟单</button>
+      <section class="view hidden" data-view="parent_exposure">
+        <div class="filters">
+          <select id="parent-account"></select>
         </div>
-        <div class="row">
-          <label>跟单倍数</label>
-          <button id="multiple-on" class="switch">开</button>
-          <input id="multiple" type="number" min="1" max="10" value="1">
-          <button id="apply-multiple" class="primary">应用倍数</button>
-        </div>
-        <p id="multiple-hint" class="teal"></p>
-        <div class="row">
-          <label>跳数偏好</label>
-          <button id="ticks-on" class="switch">开</button>
-          <input id="ticks" type="number" min="0" max="10" value="3">
-          <button id="apply-ticks" class="primary">应用跳数</button>
-        </div>
-        <p id="ticks-hint" class="teal"></p>
-        <div class="row">
-          <label>延迟下单</label>
-          <button id="delay-on" class="switch">开</button>
-          <input id="delay" type="number" min="0" max="30" value="1">
-          <span>秒</span>
-          <button id="apply-delay" class="primary">应用延迟</button>
-        </div>
-        <p id="delay-hint" class="teal"></p>
-        <div class="row">
-          <label>跟SP单</label>
-          <button id="sp-on" class="switch">开</button>
-        </div>
-        <p id="sp-hint" class="teal"></p>
-        <div class="row">
-          <label>SP延迟</label>
-          <button id="sp-delay-on" class="switch">关</button>
-          <input id="sp-delay" type="number" min="0" max="30" value="1">
-          <span>秒</span>
-          <button id="apply-sp-delay" class="primary">应用延迟</button>
-        </div>
-        <p id="sp-delay-hint" class="teal"></p>
+        <p id="parent-summary" class="summary"></p>
+        <canvas id="parent-greeks" class="chart tall"></canvas>
+        <div id="parent-body"></div>
       </section>
 
-      <section class="panel">
-        <div class="panel-head"><span>运行记录</span></div>
-        <pre id="log" class="log"></pre>
+      <section class="view hidden" data-view="var">
+        <p id="var-summary" class="summary"></p>
+        <div class="filters">
+          <button type="button" id="var-view-prod" class="active">按品种</button>
+          <button type="button" id="var-view-acct">按账户</button>
+          <select id="var-sort"></select>
+        </div>
+        <div class="split var-split">
+          <div class="panel sandbox-panel">
+            <canvas id="var-chart" class="chart sandbox"></canvas>
+          </div>
+          <div class="pies">
+            <canvas id="var-prod-pie" class="chart pie"></canvas>
+            <canvas id="var-sector-pie" class="chart pie"></canvas>
+          </div>
+        </div>
+        <div id="var-body"></div>
+        <div id="var-accounts"></div>
       </section>
-    </main>
+
+      <section class="view hidden" data-view="mcr">
+        <p id="mcr-summary" class="summary"></p>
+        <div class="charts mcr-charts">
+          <div class="panel"><canvas id="mcr-day-prod" class="chart tall"></canvas></div>
+          <div class="panel"><canvas id="mcr-min-prod" class="chart tall"></canvas></div>
+          <div class="panel"><canvas id="mcr-day-sector" class="chart tall"></canvas></div>
+          <div class="panel"><canvas id="mcr-min-sector" class="chart tall"></canvas></div>
+        </div>
+        <div class="split">
+          <div id="mcr-body"></div>
+          <div id="mcr-sectors"></div>
+        </div>
+      </section>
+
+      <section class="view hidden" data-view="sector">
+        <p id="sector-summary" class="summary"></p>
+        <div id="sector-body"></div>
+        <div class="split">
+          <div class="panel"><canvas id="sector-mv" class="chart tall"></canvas></div>
+          <div class="panel">
+            <div class="panel-head">
+              <span>板块当日盈亏</span>
+              <span class="filters" id="sector-pnl-mode">
+                <button type="button" data-mode="total" class="active">合计</button>
+                <button type="button" data-mode="ls">多空</button>
+              </span>
+            </div>
+            <canvas id="sector-pnl" class="chart tall"></canvas>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><span>盈亏贡献账户</span></div>
+          <p class="muted small">盈利前三和亏损前三。点账户展开它在该板块的持仓，随融航内存变</p>
+          <div id="sector-accounts"></div>
+        </div>
+      </section>
+
+      <section class="view hidden" data-view="product">
+        <p id="product-summary" class="summary"></p>
+        <div id="product-body"></div>
+        <div class="split">
+          <div class="panel chart-scroll"><canvas id="product-mv" class="chart tall"></canvas></div>
+          <div class="panel">
+            <div class="panel-head">
+              <span>品种当日盈亏</span>
+              <span class="filters" id="product-pnl-mode">
+                <button type="button" data-mode="total" class="active">合计</button>
+                <button type="button" data-mode="ls">多空</button>
+              </span>
+            </div>
+            <div class="chart-scroll"><canvas id="product-pnl" class="chart tall"></canvas></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><span>盈亏贡献账户</span></div>
+          <p class="muted small">盈利前三和亏损前三。点账户展开它在该品种的持仓，随融航内存变</p>
+          <div id="product-accounts"></div>
+        </div>
+      </section>
+
+      <section class="view hidden" data-view="nav">
+        <div class="filters">
+          <select id="nav-account"></select>
+          <select id="nav-compare"></select>
+          <select id="nav-bench"></select>
+        </div>
+        <div class="filters" id="nav-mode">
+          <button type="button" data-mode="return" class="active">收益率</button>
+          <button type="button" data-mode="pnl">盈亏</button>
+          <button type="button" data-capital="fixed" class="active">1000万</button>
+          <button type="button" data-capital="nominal">名义本金</button>
+          <button type="button" id="nav-align">起点对齐</button>
+        </div>
+        <nav class="tabs" id="nav-ranges"></nav>
+        <p id="nav-summary" class="summary"></p>
+        <div class="charts">
+          <div class="panel"><canvas id="nav-return" class="chart tall"></canvas></div>
+          <div class="panel"><canvas id="nav-vol" class="chart tall"></canvas></div>
+          <div class="panel"><canvas id="nav-dd" class="chart tall"></canvas></div>
+          <div class="panel"><canvas id="nav-yield" class="chart tall"></canvas></div>
+          <div class="panel"><canvas id="nav-util" class="chart tall"></canvas></div>
+        </div>
+      </section>
+
+      <section class="view hidden" data-view="exposure">
+        <div class="filters">
+          <select id="child-account"></select>
+        </div>
+        <p id="child-summary" class="summary"></p>
+        <nav class="tabs" id="child-books"></nav>
+        <div class="split">
+          <canvas id="child-payoff" class="chart payoff"></canvas>
+          <canvas id="child-greeks" class="chart tall"></canvas>
+        </div>
+        <div id="child-body"></div>
+      </section>
+
+      <section class="view hidden" data-view="quant">
+        <nav class="accounts" id="account-tabs"></nav>
+        <p id="quant-link" class="summary"></p>
+        <div class="quant-grid">
+          <section class="panel">
+            <div class="panel-head">
+              <span>本账户运行中 <b id="run-account">rx000</b></span>
+              <button id="emergency" class="danger">全停</button>
+            </div>
+            <div class="actions" id="strategy-actions"></div>
+            <div class="actions" id="run-actions">
+              <button data-act="create">加入运行</button>
+              <button data-act="start">启动</button>
+              <button data-act="pause">暂停</button>
+              <button data-act="resume">继续</button>
+              <button data-act="remove">移除</button>
+            </div>
+            <div id="runs" class="runs"></div>
+          </section>
+
+          <section class="panel" id="follow-panel">
+            <div class="panel-head"><span>参数 · 跟日间信号</span></div>
+            <div class="row">
+              <label>倍数</label>
+              <input id="signal-scale" type="number" min="1" max="10" value="4">
+              <button id="apply-scale" class="primary">应用倍数</button>
+            </div>
+            <p id="scale-hint" class="teal">信号 1 手，本账户下 4 手</p>
+            <p class="muted small">每日一组，一多一空，上期所有色：CU 铜、AL 铝、ZN 锌、PB 铅、NI 镍、SN 锡。交易日期是日盘那天。开仓是前一晚 21:00 到 21:01。当天 14:55 平今。</p>
+            <textarea id="signal-box" rows="5" placeholder="在这里贴下单信号。需要交易日期、多头、空头。"></textarea>
+            <div class="actions">
+              <button id="parse-btn">解析信号</button>
+              <button id="send-btn" class="primary">发送执行</button>
+              <button id="withdraw-btn">撤回下单指令</button>
+            </div>
+            <div id="preview" class="preview"></div>
+          </section>
+
+          <section class="panel hidden" id="mirror-panel">
+            <div class="panel-head"><span id="mirror-title">参数 · 跟账户</span></div>
+            <p id="mirror-rules" class="muted small"></p>
+            <div class="row">
+              <label>跟单账户</label>
+              <div class="source-pick">
+                <input id="source-input" placeholder="选择或输入账户" spellcheck="false" autocomplete="off">
+                <div id="source-menu" class="source-menu hidden"></div>
+              </div>
+              <button id="bind-source" class="primary">确认跟单</button>
+            </div>
+            <div class="row">
+              <label>跟单倍数</label>
+              <button id="multiple-on" class="switch">开</button>
+              <input id="multiple" type="number" min="1" max="10" value="1">
+              <button id="apply-multiple" class="primary">应用倍数</button>
+            </div>
+            <p id="multiple-hint" class="teal"></p>
+            <div class="row">
+              <label>跳数偏好</label>
+              <button id="ticks-on" class="switch">开</button>
+              <input id="ticks" type="number" min="0" max="10" value="3">
+              <button id="apply-ticks" class="primary">应用跳数</button>
+            </div>
+            <p id="ticks-hint" class="teal"></p>
+            <div class="row">
+              <label>延迟下单</label>
+              <button id="delay-on" class="switch">开</button>
+              <input id="delay" type="number" min="0" max="30" value="1">
+              <span>秒</span>
+              <button id="apply-delay" class="primary">应用延迟</button>
+            </div>
+            <p id="delay-hint" class="teal"></p>
+            <div class="row">
+              <label>跟SP单</label>
+              <button id="sp-on" class="switch">开</button>
+            </div>
+            <p id="sp-hint" class="teal"></p>
+            <div class="row">
+              <label>SP延迟</label>
+              <button id="sp-delay-on" class="switch">关</button>
+              <input id="sp-delay" type="number" min="0" max="30" value="1">
+              <span>秒</span>
+              <button id="apply-sp-delay" class="primary">应用延迟</button>
+            </div>
+            <p id="sp-delay-hint" class="teal"></p>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head"><span>运行记录</span></div>
+            <pre id="log" class="log"></pre>
+          </section>
+        </div>
+      </section>
+
+      <section class="view hidden" data-view="settings">
+        <section class="panel">
+          <div class="panel-head"><span>账户</span></div>
+          <p>当前登录 <b id="settings-user"></b></p>
+          <button id="logout-settings" class="block" onclick="document.getElementById('logout').click()">退出登录</button>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><span>数据源</span></div>
+          <p>当前 <b id="settings-source">服务器</b></p>
+          <p class="muted small">手机不能安装融航，所以账本固定走交易服务器，和桌面 设置 → 数据源 → 服务器 同一路。</p>
+          <p class="muted small" id="settings-host"></p>
+          <p id="settings-book" class="teal"></p>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><span>外观</span></div>
+          <div class="actions">
+            <button id="theme-light">浅色</button>
+            <button id="theme-dark">深色</button>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><span>更新</span></div>
+          <p>当前版本 <b id="update-current">2.1.5</b></p>
+          <p>服务器版本 <b id="update-remote">尚未检查</b></p>
+          <div class="row">
+            <label>自动更新</label>
+            <button id="update-auto" class="switch">开</button>
+          </div>
+          <p class="muted small">打开应用时只询问，不会在后台悄悄覆盖安装。下载后会校验安装包，再交给系统确认。</p>
+          <div class="actions">
+            <button id="update-check">检查更新</button>
+            <button id="update-install" class="primary">下载并安装</button>
+          </div>
+          <p id="update-status" class="teal"></p>
+          <p id="update-notes" class="muted small"></p>
+        </section>
+      </section>
+    </div>
+
+    <nav id="bottom-nav" class="bottom-nav"></nav>
     <div id="notice" class="notice hidden"></div>
   </div>
 
@@ -135,7 +363,14 @@
     </div>
   </div>
 
-  <script src="signal.js"></script>
-  <script src="app.js"></script>
+  <script src="signal.js?v=21"></script>
+  <script src="core.js?v=21"></script>
+  <script src="book.js?v=21"></script>
+  <script src="risk.js?v=21"></script>
+  <script src="charts.js?v=21"></script>
+  <script src="pages.js?v=21"></script>
+  <script src="quant.js?v=21"></script>
+  <script src="update.js?v=21"></script>
+  <script src="app.js?v=21"></script>
 </body>
 </html>

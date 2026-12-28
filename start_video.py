@@ -526,7 +526,7 @@ class StartVideo:
             logging.exception("start video transient failed")
         bar = tk.Frame(self.win, bg="#000000")
         bar.pack(side="bottom", fill="x")
-        line = tk.Frame(bar, bg="#3ecfb2", height=2)
+        line = tk.Frame(bar, bg="#fb923c", height=2)
         line.pack_propagate(False)
         line.pack(fill="x")
         tk.Label(

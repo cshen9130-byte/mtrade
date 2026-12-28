@@ -1536,7 +1536,7 @@ def _check_expand() -> None:
     palette = {
         "BG": "#e8edf3", "PANEL": "#ffffff", "BAR": "#f7f9fb", "ROW_ALT": "#f4f7fb",
         "PICK": "#e3edf8", "HEAD": "#f3f6fa", "LINE": "#e3e8ef", "FIELD": "#ffffff",
-        "INK": "#1c2430", "MUTED": "#667085", "UP": "#d92d20", "DN": "#079455", "TEAL": "#0f8f86",
+        "INK": "#1c2430", "MUTED": "#667085", "UP": "#d92d20", "DN": "#079455", "TEAL": "#ea580c",
     }
     page = SectorPage(root, palette, start_network=False)
     page.pack(fill="both", expand=True)
@@ -1594,7 +1594,7 @@ def _check_product_page() -> None:
     palette = {
         "BG": "#e8edf3", "PANEL": "#ffffff", "BAR": "#f7f9fb", "ROW_ALT": "#f4f7fb",
         "PICK": "#e3edf8", "HEAD": "#f3f6fa", "LINE": "#e3e8ef", "FIELD": "#ffffff",
-        "INK": "#1c2430", "MUTED": "#667085", "UP": "#d92d20", "DN": "#079455", "TEAL": "#0f8f86",
+        "INK": "#1c2430", "MUTED": "#667085", "UP": "#d92d20", "DN": "#079455", "TEAL": "#ea580c",
     }
     page = ProductPage(root, palette, start_network=False)
     model = RiskModel()

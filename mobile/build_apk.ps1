@@ -1,14 +1,66 @@
-﻿# Build a sideloadable 量化交易 APK for Huawei / Android phones.
+﻿# Build a sideloadable 事件视界 APK for Huawei / Android phones.
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Project = Split-Path -Parent $Root
-$Sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif (Test-Path "C:\Users\13904\Android\Sdk") { "C:\Users\13904\Android\Sdk" } else { $env:ANDROID_HOME }
-$JavaHome = if ($env:JAVA_HOME -and (Test-Path "$env:JAVA_HOME\bin\javac.exe")) { $env:JAVA_HOME } else { "C:\Program Files\Microsoft\jdk-17.0.20.101-hotspot" }
-$BuildTools = Join-Path $Sdk "build-tools\36.0.0"
-$PlatformJar = Join-Path $Sdk "platforms\android-37\android.jar"
-if (-not (Test-Path $PlatformJar)) { $PlatformJar = Join-Path $Sdk "platforms\android-37.0\android.jar" }
-if (-not (Test-Path $PlatformJar)) { $PlatformJar = Join-Path $Sdk "platforms\android-37.0-2\android.jar" }
+
+function Find-JavaHome {
+    $candidates = @()
+    if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME }
+    $candidates += @(
+        "C:\Program Files\Microsoft\jdk-17.0.21.101-hotspot",
+        "C:\Program Files\Microsoft\jdk-17.0.20.101-hotspot",
+        "C:\Program Files\Android\Android Studio\jbr"
+    )
+    foreach ($root in @("C:\Program Files\Microsoft", "C:\Program Files\Java", "C:\Program Files\Eclipse Adoptium")) {
+        if (Test-Path $root) {
+            $candidates += @(Get-ChildItem $root -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+        }
+    }
+    foreach ($javaHome in $candidates) {
+        if ($javaHome -and (Test-Path (Join-Path $javaHome "bin\javac.exe"))) { return $javaHome }
+    }
+    throw "缺少 JDK。请安装 Microsoft OpenJDK 17，或设置 JAVA_HOME。"
+}
+
+function Find-Sdk {
+    $candidates = @(
+        $env:ANDROID_SDK_ROOT,
+        $env:ANDROID_HOME,
+        "C:\Android\Sdk",
+        (Join-Path $env:LOCALAPPDATA "Android\Sdk"),
+        "C:\Users\13904\Android\Sdk"
+    )
+    foreach ($sdk in $candidates) {
+        if ($sdk -and (Test-Path (Join-Path $sdk "build-tools"))) { return $sdk }
+    }
+    throw "缺少 Android SDK。请安装 build-tools 和 platform，或设置 ANDROID_HOME。"
+}
+
+function Find-BuildTools([string]$Sdk) {
+    $dir = Join-Path $Sdk "build-tools"
+    $picked = Get-ChildItem $dir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName "aapt2.exe") } |
+        Sort-Object { try { [version]$_.Name } catch { [version]"0.0" } } -Descending |
+        Select-Object -First 1
+    if (-not $picked) { throw "缺少 Android build-tools: $dir" }
+    return $picked.FullName
+}
+
+function Find-PlatformJar([string]$Sdk) {
+    $dir = Join-Path $Sdk "platforms"
+    $picked = Get-ChildItem $dir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName "android.jar") } |
+        Sort-Object Name -Descending |
+        Select-Object -First 1
+    if (-not $picked) { throw "缺少 Android platform: $dir" }
+    return (Join-Path $picked.FullName "android.jar")
+}
+
+$JavaHome = Find-JavaHome
+$Sdk = Find-Sdk
+$BuildTools = Find-BuildTools $Sdk
+$PlatformJar = Find-PlatformJar $Sdk
 
 $Aapt2 = Join-Path $BuildTools "aapt2.exe"
 $D8 = Join-Path $BuildTools "d8.bat"
@@ -16,8 +68,9 @@ $Zipalign = Join-Path $BuildTools "zipalign.exe"
 $Apksigner = Join-Path $BuildTools "apksigner.bat"
 $Javac = Join-Path $JavaHome "bin\javac.exe"
 $Keytool = Join-Path $JavaHome "bin\keytool.exe"
+$Jar = Join-Path $JavaHome "bin\jar.exe"
 
-foreach ($path in @($Aapt2, $D8, $Zipalign, $Apksigner, $Javac, $PlatformJar)) {
+foreach ($path in @($Aapt2, $D8, $Zipalign, $Apksigner, $Javac, $Jar, $PlatformJar)) {
     if (-not (Test-Path $path)) { throw "缺少构建工具: $path" }
 }
 
@@ -34,11 +87,27 @@ $Unsigned = Join-Path $Out "unsigned.apk"
 $Aligned = Join-Path $Out "aligned.apk"
 $Apk = Join-Path $Dist "mom-quant.apk"
 $Keystore = Join-Path $Root "quant.keystore"
+$VersionFile = Join-Path $Root "version.json"
+
+if (-not (Test-Path $VersionFile)) { throw "缺少 $VersionFile" }
+$meta = Get-Content $VersionFile -Raw -Encoding UTF8 | ConvertFrom-Json
+$versionCode = [int]$meta.versionCode
+$versionName = [string]$meta.versionName
+if ($versionCode -lt 1 -or [string]::IsNullOrWhiteSpace($versionName)) {
+    throw "version.json 需要 versionCode >= 1 和 versionName"
+}
+
+$manifestPath = Join-Path $Android "AndroidManifest.xml"
+$manifest = Get-Content $manifestPath -Raw -Encoding UTF8
+$manifest = [regex]::Replace($manifest, 'android:versionCode="\d+"', "android:versionCode=`"$versionCode`"")
+$manifest = [regex]::Replace($manifest, 'android:versionName="[^"]+"', "android:versionName=`"$versionName`"")
+[System.IO.File]::WriteAllText($manifestPath, $manifest)
 
 if (Test-Path $Out) { Remove-Item $Out -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Out, $Dist, $Gen, $Obj, $Dex, (Join-Path $Res "mipmap-mdpi"), (Join-Path $Res "mipmap-hdpi"), (Join-Path $Res "mipmap-xhdpi"), (Join-Path $Res "mipmap-xxhdpi"), (Join-Path $Res "mipmap-xxxhdpi") | Out-Null
 
 Copy-Item (Join-Path $Project "assets\logo.png") (Join-Path $Assets "logo.png") -Force
+Copy-Item $VersionFile (Join-Path $Assets "version.json") -Force
 
 py -c @"
 from PIL import Image
@@ -65,7 +134,7 @@ Write-Host "compile resources"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
 
 Write-Host "link apk"
-& $Aapt2 link -o $Unsigned -I $PlatformJar --manifest (Join-Path $Android "AndroidManifest.xml") --java $Gen --min-sdk-version 24 --target-sdk-version 34 --auto-add-overlay -R $CompiledRes -A $Assets
+& $Aapt2 link -o $Unsigned -I $PlatformJar --manifest $manifestPath --java $Gen --min-sdk-version 24 --target-sdk-version 34 --auto-add-overlay -R $CompiledRes -A $Assets
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "compile java"
@@ -81,7 +150,7 @@ if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Write-Host "pack classes.dex"
 Push-Location $Dex
-jar uf $Unsigned classes.dex
+& $Jar uf $Unsigned classes.dex
 if ($LASTEXITCODE -ne 0) { Pop-Location; throw "jar failed" }
 Pop-Location
 

@@ -30,6 +30,8 @@ The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ron
 
 This mode does not need a local Ronghang client, and it does not need administrator. Contract names come from the server’s `config.dat`.
 
+账户 and 当前持仓 cover the whole server book, and 最新价 keeps moving. 成交明细 and 报单 are thinner. The server Ronghang runs as a Windows service with no window, so the live-book reader cannot press 刷新 for every account. Those grids then only contain the accounts already sitting in that client’s memory. Today that is mainly rx000 and rx388. The other accounts still show money and positions. A local desk with a Ronghang window can query every account; the server cannot do that without giving that client a GUI.
+
 Do not invent a second copy of the book from the server’s order service. The live book is Ronghang memory, not `quant_service.py`.
 
 ## Trading server: strategy control

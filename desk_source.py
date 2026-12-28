@@ -44,7 +44,7 @@ def label(name: str) -> str:
     return "服务器" if name == SERVER else "本地"
 
 
-def fetch_book(timeout: float = 8) -> dict:
+def fetch_book(timeout: float = 20) -> dict:
     """Latest book from the trading server. Same fields as a scanner publish."""
     token = desk_auth.desk_token()
     if not token:

@@ -740,6 +740,142 @@ def money(blob: bytes, at: int) -> dict | None:
     }
 
 
+# The 操作账户 grid also keeps a row with the account id inline. rx405 and
+# rx406 are on that grid, and in the position book, but the pointer-to-name
+# money record the scan usually reads was never allocated for them.
+# Offsets are from the account id. 上日结存 is -1 on the live copy, and the
+# same figure is 静态权益 at +405 plus 手续费 minus 平盈.
+INLINE_PRE = 37
+INLINE_FROZEN_M = 85
+INLINE_FROZEN_F = 101
+INLINE_MARGIN = 109
+INLINE_FEE = 125
+INLINE_CLOSE = 133
+INLINE_POS = 141
+INLINE_CASH = 149
+INLINE_AVAILABLE = 157
+INLINE_WITHDRAW = 165
+INLINE_STATIC = 405
+INLINE_EQUITY = 421
+INLINE_SPAN = INLINE_EQUITY + 8
+
+
+def inline_money(blob: bytes, at: int) -> dict | None:
+    """One 操作账户 grid row whose account id is stored in the row itself."""
+    if at < 0 or at + INLINE_SPAN > len(blob):
+        return None
+    if at > 0 and blob[at - 1] in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789":
+        return None
+    name = blob[at : at + 12].split(b"\x00", 1)[0]
+    if not ACCT_ID.match(name):
+        return None
+    pre = snap(struct.unpack_from("<d", blob, at + INLINE_PRE)[0])
+    frozen_m = snap(struct.unpack_from("<d", blob, at + INLINE_FROZEN_M)[0])
+    frozen_f = snap(struct.unpack_from("<d", blob, at + INLINE_FROZEN_F)[0])
+    margin = snap(struct.unpack_from("<d", blob, at + INLINE_MARGIN)[0])
+    fee = snap(struct.unpack_from("<d", blob, at + INLINE_FEE)[0])
+    close = struct.unpack_from("<d", blob, at + INLINE_CLOSE)[0]
+    pos = struct.unpack_from("<d", blob, at + INLINE_POS)[0]
+    cash = struct.unpack_from("<d", blob, at + INLINE_CASH)[0]
+    available = struct.unpack_from("<d", blob, at + INLINE_AVAILABLE)[0]
+    withdraw = struct.unpack_from("<d", blob, at + INLINE_WITHDRAW)[0]
+    static = struct.unpack_from("<d", blob, at + INLINE_STATIC)[0]
+    equity = struct.unpack_from("<d", blob, at + INLINE_EQUITY)[0]
+    if pre < 100:
+        pre = snap(static - close + fee)
+    if not (0 <= pre < 1e12 and 0 <= margin < 1e12 and 100 <= equity < 1e12):
+        return None
+    if not (-1e9 < pos < 1e9 and -1e9 < close < 1e9 and 0 <= fee < 1e9):
+        return None
+    if not (0 <= frozen_m < 1e12 and 0 <= frozen_f < 1e9):
+        return None
+    if not (-1e12 < cash < 1e12 and 0 <= static < 1e12):
+        return None
+    if abs(equity - (static + pos)) > 0.05:
+        return None
+    if abs(equity - (pre + pos + close - fee)) > 0.05:
+        return None
+    floating = pos if pos > 0 else 0.0
+    avail_limit = max(20.0, equity * 1e-4)
+    if abs(available - (equity - margin - floating - frozen_m - frozen_f)) > avail_limit:
+        return None
+    return {
+        "pre": pre,
+        "margin": margin,
+        "pos": pos,
+        "close": close,
+        "fee": fee,
+        "equity": equity,
+        "available": available,
+        "withdraw": withdraw,
+        "frozen_m": frozen_m,
+        "frozen_f": frozen_f,
+        "warn": 0.0,
+        "force": 0.0,
+        "cash": cash,
+        "cost": 0.0,
+        "account": name.decode("ascii"),
+    }
+
+
+def grid_accounts(blobs: list[tuple[int, bytes]], known: dict[str, dict]) -> list[dict]:
+    """Grid rows for accounts the pointer scan did not return.
+
+    Copies of a row sit in several places, and an older copy can still satisfy
+    the equity check. The live copies are the ones whose 动态权益, 保证金 and
+    持盈 match the pointer records. A missing account is taken from that same
+    address span.
+    """
+    found: list[tuple[int, dict]] = []
+    matched: list[int] = []
+    for base, data in blobs:
+        if len(data) < INLINE_SPAN:
+            continue
+        for match in ACCT.finditer(data):
+            at = match.start(1)
+            row = inline_money(data, at)
+            if row is None:
+                continue
+            addr = base + at
+            found.append((addr, row))
+            prev = known.get(row["account"].lower())
+            if prev is None:
+                continue
+            if (
+                abs(prev["equity"] - row["equity"]) < 0.05
+                and abs(prev["margin"] - row["margin"]) < 0.05
+                and abs(prev["pos"] - row["pos"]) < 0.05
+            ):
+                matched.append(addr)
+    if not matched:
+        return []
+    # Copies of the same account sit in several panes. The live 操作账户 copy
+    # is the one whose neighbouring rows still match the pointer book. A wide
+    # address span is not enough: another pane can sit inside that span and
+    # carry a different 持盈.
+    matched_set = set(matched)
+    best: dict[str, tuple[int, int, int, dict]] = {}
+    for addr, row in found:
+        key = row["account"].lower()
+        if key in known:
+            continue
+        near = 0
+        for other, other_row in found:
+            if other in matched_set and abs(other - addr) <= 0x3000:
+                near += 1
+        if near <= 0:
+            continue
+        row = dict(row)
+        row["_addr"] = addr
+        row["_inline"] = True
+        filled = sum(1 for value in row.values() if isinstance(value, float) and value)
+        prev = best.get(key)
+        rank = (near, filled, addr)
+        if prev is None or rank > prev[:3]:
+            best[key] = (near, filled, addr, row)
+    return [item[3] for item in best.values()]
+
+
 def cstr(raw: bytes) -> bytes:
     return raw.split(b"\x00", 1)[0]
 
@@ -1262,7 +1398,7 @@ def _monitor_logs() -> list[Path]:
     """
     global _LOG_PATHS, _LOG_SCAN
     now = time.perf_counter()
-    if _LOG_PATHS and now - _LOG_SCAN < 5 and all(path.is_file() for path in _LOG_PATHS):
+    if _LOG_PATHS and now - _LOG_SCAN < 5:
         return _LOG_PATHS
     _LOG_SCAN = now
     folder = find_client()
@@ -1277,6 +1413,22 @@ def _monitor_logs() -> list[Path]:
     logs.sort(key=lambda path: path.stat().st_mtime)
     _LOG_PATHS = logs
     return logs
+
+
+def _hot_logs(paths: list[Path]) -> list[Path]:
+    """Today and yesterday. Night session files keep growing after midnight.
+
+    Older files stay in the open-price book from the first read. Stating
+    every historical file on each tick made 最新价 sit still for minutes.
+    """
+    today = time.strftime("%Y-%m-%d")
+    yesterday = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+    hot = []
+    for path in paths:
+        text = str(path)
+        if today in text or yesterday in text:
+            hot.append(path)
+    return hot
 
 
 def _apply_pos_chunk(data: bytes, book: dict, closed: set, hedges: dict) -> None:
@@ -1346,30 +1498,28 @@ def _refresh_logged_opens() -> None:
 
     The first pass reads every RHMonitor file, oldest first, the same way a
     full scan does. After that only appended lines are applied, so a tick
-    does not reread the history. A new file or a shortened file is read
-    again from the start, because those are no longer a pure append.
+    does not reread the history. A new file is read from the start. A
+    shortened file rebuilds the book, because those are no longer a pure append.
     """
     global _LOG_BOOK, _LOG_CLOSED, _LOG_HEDGES, _LOG_STAMP, _LOG_NEXT, _LOG_FILES
     paths = _monitor_logs()
     if not paths:
         return
     names = tuple(str(path) for path in paths)
-    try:
-        sizes = [path.stat().st_size for path in paths]
-    except OSError:
-        return
-    shrunk = any(sizes[index] < _LOG_NEXT.get(names[index], 0) for index in range(len(paths)))
-    if names != _LOG_FILES or shrunk or _LOG_STAMP is None:
+
+    def rebuild() -> bool:
+        global _LOG_BOOK, _LOG_CLOSED, _LOG_HEDGES, _LOG_STAMP, _LOG_NEXT, _LOG_FILES
         book: dict[tuple, tuple] = {}
         closed: set[tuple] = set()
         hedges: dict[tuple, set] = {}
         nxt: dict[str, int] = {}
-        for path, name in zip(paths, names):
+        for path in paths:
+            name = str(path)
             data, offset = _consume_log(path, 0)
             _apply_pos_chunk(data, book, closed, hedges)
             nxt[name] = offset
         if not book and not closed:
-            return
+            return False
         _alias_opens(book, hedges)
         _LOG_BOOK = book
         _LOG_CLOSED = closed
@@ -1377,18 +1527,41 @@ def _refresh_logged_opens() -> None:
         _LOG_NEXT = nxt
         _LOG_FILES = names
         _LOG_STAMP = names
+        return True
+
+    if _LOG_STAMP is None:
+        rebuild()
         return
+    known = set(_LOG_FILES)
     changed = False
-    for path, name, size in zip(paths, names, sizes):
-        done = _LOG_NEXT.get(name, 0)
-        if size <= done:
+    for path in paths:
+        name = str(path)
+        if name in known:
             continue
-        data, offset = _consume_log(path, done)
-        if not data:
-            continue
-        _apply_pos_chunk(data, _LOG_BOOK, _LOG_CLOSED, _LOG_HEDGES)
+        data, offset = _consume_log(path, 0)
         _LOG_NEXT[name] = offset
-        changed = True
+        if data:
+            _apply_pos_chunk(data, _LOG_BOOK, _LOG_CLOSED, _LOG_HEDGES)
+            changed = True
+    try:
+        for path in _hot_logs(paths):
+            name = str(path)
+            size = path.stat().st_size
+            done = _LOG_NEXT.get(name, 0)
+            if size < done:
+                rebuild()
+                return
+            if size <= done:
+                continue
+            data, offset = _consume_log(path, done)
+            if not data:
+                continue
+            _apply_pos_chunk(data, _LOG_BOOK, _LOG_CLOSED, _LOG_HEDGES)
+            _LOG_NEXT[name] = offset
+            changed = True
+    except OSError:
+        return
+    _LOG_FILES = names
     if changed:
         _alias_opens(_LOG_BOOK, _LOG_HEDGES)
 
@@ -1408,9 +1581,11 @@ def _logged_opens(force: bool = False) -> dict[tuple, tuple]:
     """
     global _LOG_CHECK
     now = time.perf_counter()
-    if force or _LOG_STAMP is None or now - _LOG_CHECK >= 0.05:
-        _LOG_CHECK = now
+    if force or _LOG_STAMP is None or now - _LOG_CHECK >= 0.2:
         _refresh_logged_opens()
+        # Stamp after the read. A refresh slower than the cache window used
+        # to expire immediately, so every position restatted the log folder.
+        _LOG_CHECK = time.perf_counter()
     return _LOG_BOOK
 
 
@@ -1420,7 +1595,8 @@ def _position_closed(pos: dict) -> bool:
     Ronghang drops it from 当前持仓. The old struct can still sit in memory
     with the previous size, which is the extra product on the desk.
     """
-    _logged_opens()
+    if _LOG_STAMP is None:
+        _logged_opens()
     account = pos.get("account") or ""
     inst = pos.get("instrument") or ""
     side = pos.get("side") or ""
@@ -1434,7 +1610,7 @@ def _position_closed(pos: dict) -> bool:
 
 def _use_logged_opens(pos: dict) -> None:
     """Prefer the callback's two open prices when the position size still matches."""
-    book = _logged_opens()
+    book = _LOG_BOOK if _LOG_STAMP is not None else _logged_opens()
     if not book:
         return
     key = (pos.get("account") or "", pos.get("instrument") or "", pos.get("side") or "", pos.get("hedge") or "")
@@ -2375,6 +2551,11 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
     image = Image(blobs)
     best: dict[str, tuple[int, int, dict]] = {}
     held: dict[tuple, tuple[int, dict]] = {}
+    # A later callback copy can sit at a higher address and still show an old
+    # size. rx405 hc2705's newest copy was 41 lots while the account margin
+    # and the monitor log were still on 50.
+    sized: dict[tuple, tuple[int, dict]] = {}
+    _logged_opens()
     virtual: dict[tuple, tuple[tuple, dict]] = {}
     fills: dict[tuple, dict] = {}
     quotes: dict[str, list] = {}
@@ -2385,6 +2566,11 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
     for base, data in blobs:
         limit = len(data) - 4
         for off in range(0, limit + 1, 4):
+            # This walk is the long part of a snapshot. Without a tick here the
+            # desk keeps the last 最新价 until the walk finishes.
+            if pump is not None and live_accounts and (off & 0x1FFF) == 0 and time.perf_counter() >= next_pump:
+                pump(live_accounts)
+                next_pump = time.perf_counter() + 0.05
             ptr = struct.unpack_from("<I", data, off)[0]
             if off + need <= len(data):
                 account = names.get(ptr)
@@ -2417,11 +2603,19 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             prev_pos = held.get(key)
             if prev_pos is None or addr > prev_pos[0]:
                 held[key] = (addr, pos)
+            logged = _LOG_BOOK.get((pos["account"], pos["instrument"], pos["side"], pos["hedge"]))
+            if logged is not None and logged[2] == pos["volume"]:
+                prev_sized = sized.get(key)
+                if prev_sized is None or addr > prev_sized[0]:
+                    sized[key] = (addr, pos)
         if len(data) < FILL_SPAN:
             continue
         for mark in _FILL_MARKS:
             start = 0
             while True:
+                if pump is not None and live_accounts and time.perf_counter() >= next_pump:
+                    pump(live_accounts)
+                    next_pump = time.perf_counter() + 0.05
                 at = data.find(mark, start)
                 if at < 0:
                     break
@@ -2470,11 +2664,21 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
                 if prev_local is None or order["_addr"] > prev_local["_addr"]:
                     local_orders[order_ident] = order
     rows = [item[2] for item in best.values()]
+    known = {row["account"].lower(): row for row in rows}
+    rows.extend(grid_accounts(blobs, known))
     book = operator_accounts()
     if book:
-        visible = [row for row in rows if row["account"].lower() in book]
+        visible = [
+            row
+            for row in rows
+            if row["account"].lower() in book or row.get("_inline")
+        ]
         if visible:
-            dropped = sorted(row["account"] for row in rows if row["account"].lower() not in book)
+            dropped = sorted(
+                row["account"]
+                for row in rows
+                if row["account"].lower() not in book and not row.get("_inline")
+            )
             if dropped:
                 logging.info("outside 操作账户: %s", ", ".join(dropped))
             rows = visible
@@ -2541,15 +2745,18 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             if prev is not None and now is not None and now != prev:
                 live_addrs.add(addr)
     known = {row["account"] for row in rows}
+    mapped = {item[1]["account"] for item in virtual.values()}
     inline_match: dict[tuple, list[dict]] = {}
     # Hedge byte 0 keeps the open prices but the side byte does not match the
     # grid, so these never become their own 当前持仓 row.
     loose_price: dict[tuple, dict] = {}
     chosen: dict[tuple, dict] = {}
-    for item in held.values():
+    for key, item in held.items():
         pos = item[1]
         if pos["account"] not in known:
             continue
+        if pos["account"] not in mapped and key in sized:
+            pos = sized[key][1]
         if pos.get("_price_only"):
             loose_price[(pos["account"], pos["instrument"], round(pos["margin"], 2), pos["volume"])] = pos
             continue
@@ -2571,6 +2778,36 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
         for old in same or ():
             chosen.pop((*ident, old["hedge"]), None)
         chosen[(*ident, pos["hedge"])] = pos
+    _logged_opens(force=True)
+    # Hedge byte 0 is not a 当前持仓 row, and its side byte can disagree with
+    # the callback log. rx406's live ru2705 row is one of these, and that
+    # account has no map key, so the row never reached the book. Take the
+    # side from the log when the log still shows that size open.
+    covered = {(pos["account"], pos["instrument"], pos["side"]) for pos in chosen.values()}
+    for item in held.values():
+        pos = item[1]
+        if not pos.get("_price_only") or pos["account"] not in known or pos["account"] in mapped:
+            continue
+        if pos.get("margin", 0) <= 0 or pos.get("volume", 0) <= 0:
+            continue
+        opens = [
+            key
+            for key, logged in _LOG_BOOK.items()
+            if key[0] == pos["account"]
+            and key[1] == pos["instrument"]
+            and key[3]
+            and logged[2] == pos["volume"]
+        ]
+        if len(opens) != 1:
+            continue
+        key = opens[0]
+        if (key[0], key[1], key[2]) in covered:
+            continue
+        row = dict(pos)
+        row["side"] = key[2]
+        row["hedge"] = key[3]
+        chosen[(key[0], key[1], key[2], key[3])] = row
+        covered.add((key[0], key[1], key[2]))
     positions = [pos for pos in chosen.values() if not _position_closed(pos)]
     grouped: dict[tuple, list[dict]] = {}
     for detail in details.values():
@@ -2741,24 +2978,142 @@ def _read_stored_pnl(handle, pos: dict):
     return day, trade, value
 
 
+_INLINE_SCAN = 0.0
+_INLINE_PREV: dict[int, tuple] = {}
+_INLINE_REGIONS: list[tuple[int, int]] = []
+_INLINE_MISS = 0
+
+
+def _inline_stamp(row: dict) -> tuple:
+    return (
+        round(row["equity"], 2),
+        round(row["pos"], 2),
+        round(row["margin"], 2),
+        round(row["fee"], 2),
+    )
+
+
+def _scan_inline(handle, wanted: set[str], regions_only: bool) -> tuple[dict[int, dict], list[tuple[int, int]]]:
+    found: dict[int, dict] = {}
+    hit_regions: list[tuple[int, int]] = []
+    spans = _INLINE_REGIONS if regions_only and _INLINE_REGIONS else list(regions(handle))
+    for base, size in spans:
+        data = read(handle, base, size)
+        if len(data) < INLINE_SPAN:
+            continue
+        hit = False
+        for match in ACCT.finditer(data):
+            name = match.group(1).decode("ascii").lower()
+            if name not in wanted:
+                continue
+            row = inline_money(data, match.start(1))
+            if row is None:
+                continue
+            found[base + match.start(1)] = row
+            hit = True
+        if hit:
+            hit_regions.append((base, size))
+    return found, hit_regions
+
+
+def refresh_inline_accounts(handle, accounts: list[dict]) -> None:
+    """Follow 操作账户 rows that have no pointer record.
+
+    Those grid rows move when Ronghang rewrites the pane. A stale copy keeps
+    the old 持盈, and the address itself can disappear between ticks.
+    The live copy is the one whose money just changed.
+    """
+    global _INLINE_SCAN, _INLINE_PREV, _INLINE_REGIONS, _INLINE_MISS
+    wanted = {str(row.get("account") or "").lower() for row in accounts if row.get("_inline")}
+    if not wanted:
+        return
+    now = time.perf_counter()
+    if _INLINE_PREV and now - _INLINE_SCAN < 0.8:
+        return
+    _INLINE_SCAN = now
+    found, hit_regions = _scan_inline(handle, wanted, True)
+    missing = wanted - {row["account"].lower() for row in found.values()}
+    if missing:
+        found, hit_regions = _scan_inline(handle, wanted, False)
+    if hit_regions:
+        _INLINE_REGIONS = hit_regions
+    if not _INLINE_PREV:
+        _INLINE_PREV = {addr: _inline_stamp(row) for addr, row in found.items()}
+        _INLINE_MISS = 0 if not missing else _INLINE_MISS + 1
+        return
+    changed: dict[str, list[tuple[int, dict]]] = {}
+    for addr, row in found.items():
+        stamp = _inline_stamp(row)
+        if _INLINE_PREV.get(addr) != stamp:
+            changed.setdefault(row["account"].lower(), []).append((addr, row))
+    _INLINE_PREV = {addr: _inline_stamp(row) for addr, row in found.items()}
+    chosen: dict[str, tuple[int, dict]] = {}
+    for key, rows in changed.items():
+        counts: dict[tuple, int] = {}
+        for _addr, row in rows:
+            stamp = _inline_stamp(row)
+            counts[stamp] = counts.get(stamp, 0) + 1
+        best = max(rows, key=lambda item: (counts[_inline_stamp(item[1])], item[0]))
+        chosen[key] = best
+    missing_now = 0
+    for row in accounts:
+        if not row.get("_inline"):
+            continue
+        key = str(row.get("account") or "").lower()
+        hit = chosen.get(key)
+        if hit is None:
+            addr = row.get("_addr") or 0
+            current = found.get(addr)
+            if current is None:
+                missing_now += 1
+                continue
+            hit = (addr, current)
+        addr, parsed = hit
+        parsed = dict(parsed)
+        parsed["account"] = row["account"]
+        parsed["_addr"] = addr
+        parsed["_inline"] = True
+        row.clear()
+        row.update(parsed)
+    _INLINE_MISS = _INLINE_MISS + 1 if missing_now else 0
+
+
 def retick_accounts(handle, accounts: list[dict]) -> bool:
     """Reread 操作账户 money, including 持盈. False means the addresses moved.
 
     This is the block Ronghang adds into the 合计 row. It does not depend on
     the position walk or the monitor logs.
     """
+    refresh_inline_accounts(handle, accounts)
     bad = 0
     for row in accounts:
         addr = row.get("_addr") or 0
-        blob = read(handle, addr, SPAN) if addr else b""
-        parsed = money(blob, 0) if len(blob) >= SPAN else None
+        inline = bool(row.get("_inline"))
+        if inline:
+            blob = read(handle, addr, INLINE_SPAN) if addr else b""
+            parsed = inline_money(blob, 0) if len(blob) >= INLINE_SPAN else None
+            # The grid slot can be reused by the next account. Keeping the old
+            # id and copying that row's money put rx405 on another account.
+            if parsed is not None and parsed.get("account", "").lower() != str(row.get("account") or "").lower():
+                parsed = None
+        else:
+            blob = read(handle, addr, SPAN) if addr else b""
+            parsed = money(blob, 0) if len(blob) >= SPAN else None
         if parsed is None:
             bad += 1
+            # Keep the last inline money. The row may have moved, and the
+            # refresh above picks it up on the next pass.
             continue
         parsed["account"] = row["account"]
         parsed["_addr"] = addr
+        if inline:
+            parsed["_inline"] = True
+        # refresh may already have written this row. The address reread is
+        # the newer of the two when the slot is still this account.
         row.clear()
         row.update(parsed)
+    if _INLINE_MISS >= 3:
+        return False
     return not accounts or bad <= max(3, len(accounts) // 8)
 
 
@@ -2843,6 +3198,7 @@ def remember_prices(positions: list[dict]) -> dict:
 
 
 def restore_prices(positions: list[dict], kept: dict) -> None:
+    _logged_opens(force=True)
     for pos in positions:
         saved = kept.get((pos["account"], pos["instrument"], pos["side"]))
         if not saved:

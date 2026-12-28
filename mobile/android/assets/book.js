@@ -1,4 +1,4 @@
-/* Live Ronghang book from the trading server, same path as desktop 数据源 → 服务器. */
+/* Live Ronghang book from the Shanghai trading server. */
 (function (root) {
   const C = root.MomCore;
   const book = {
@@ -19,6 +19,7 @@
     listeners: [],
     timer: 0,
     busy: false,
+    contractsBusy: false,
   };
 
   function takeContracts(contracts) {
@@ -49,11 +50,31 @@
     });
   }
 
+  async function loadContracts() {
+    if (!C.state.token || book.contractsBusy) return;
+    if (Object.keys(book.names).length) return;
+    book.contractsBusy = true;
+    try {
+      const payload = await C.contractsGet();
+      if (payload && payload.contracts) takeContracts(payload.contracts);
+      else if (payload && payload.names) takeContracts(payload);
+      stamp(book.positions);
+      stamp(book.fills);
+      stamp(book.trades);
+      stamp(book.orders);
+      stamp(book.localOrders);
+      if (Object.keys(book.names).length) notify();
+    } finally {
+      book.contractsBusy = false;
+    }
+  }
+
   async function refresh() {
     if (!C.state.token || book.busy) return book;
     book.busy = true;
     try {
-      const payload = await C.apiGet("/book");
+      if (!Object.keys(book.names).length) loadContracts();
+      const payload = await C.bookGet();
       if (payload && payload.ok && payload.accounts) {
         book.ok = true;
         book.error = "";
@@ -84,8 +105,9 @@
 
   function start() {
     stop();
+    loadContracts();
     refresh();
-    book.timer = setInterval(refresh, 900);
+    book.timer = setInterval(refresh, 100);
   }
 
   function stop() {

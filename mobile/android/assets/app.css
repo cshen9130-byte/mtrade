@@ -587,6 +587,12 @@ body.fold .view:not(.hidden) {
   flex: 1;
   min-height: 0;
 }
+body.fold .view[data-view="product"] {
+  flex: 0 0 auto;
+}
+body.fold .view[data-view="product"] > .panel {
+  flex-shrink: 0;
+}
 body.fold .view[data-view="main"] {
   display: flex;
   flex-direction: column;
@@ -615,6 +621,9 @@ body.fold .charts {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
+}
+body.fold .mcr-charts {
+  grid-template-columns: 1fr;
 }
 body.fold .chart { height: 240px; }
 body.fold .chart.tall { height: 280px; }

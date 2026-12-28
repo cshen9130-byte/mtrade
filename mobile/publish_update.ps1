@@ -52,7 +52,7 @@ $env:MOBILE_SHA = $hash
 $env:MOBILE_SIZE = "$size"
 $env:MOBILE_URL = $packageUrl
 $env:MOBILE_MANIFEST = $manifestPath
-python -c "import json,os,pathlib; doc={'versionCode':int(os.environ['MOBILE_VERSION_CODE']),'versionName':os.environ['MOBILE_VERSION_NAME'],'notes':os.environ.get('MOBILE_NOTES',''),'url':os.environ['MOBILE_URL'],'size':int(os.environ['MOBILE_SIZE']),'sha256':os.environ['MOBILE_SHA']}; pathlib.Path(os.environ['MOBILE_MANIFEST']).write_text(json.dumps(doc, ensure_ascii=False, indent=2)+chr(10), encoding='utf-8')"
+py -3 -c "import json,os,pathlib; doc={'versionCode':int(os.environ['MOBILE_VERSION_CODE']),'versionName':os.environ['MOBILE_VERSION_NAME'],'notes':os.environ.get('MOBILE_NOTES',''),'url':os.environ['MOBILE_URL'],'size':int(os.environ['MOBILE_SIZE']),'sha256':os.environ['MOBILE_SHA']}; pathlib.Path(os.environ['MOBILE_MANIFEST']).write_text(json.dumps(doc, ensure_ascii=False, indent=2)+chr(10), encoding='utf-8')"
 if (-not (Test-Path $manifestPath)) { throw "Could not write version manifest" }
 
 Write-Output "Publishing $versionName ($code)  $size bytes"

@@ -141,7 +141,7 @@
   function paintSettings() {
     $("settings-user").textContent = C.state.user || "";
     $("settings-source").textContent = "服务器";
-    $("settings-host").textContent = "https://8.154.33.143/api/desk/quant/book";
+    $("settings-host").textContent = C.BOOK_API;
     $("theme-light").classList.toggle("active", C.state.theme !== "dark");
     $("theme-dark").classList.toggle("active", C.state.theme === "dark");
     $("settings-book").textContent = B.state.ok
@@ -149,8 +149,17 @@
       : (B.state.error || "还没有服务器融航");
   }
 
+  let paintedAsOf = 0;
+  let paintedOk = false;
+  let paintedError = "";
+
   function onBook() {
     paintLink();
+    const same = B.state.ok === paintedOk && B.state.asOf === paintedAsOf && B.state.error === paintedError;
+    paintedAsOf = B.state.asOf;
+    paintedOk = B.state.ok;
+    paintedError = B.state.error || "";
+    if (same) return;
     P.noteBook();
     if (C.state.view === "settings") paintSettings();
     else if (C.state.view !== "quant") P.render(C.state.view);

@@ -10,6 +10,7 @@ import ctypes
 import json
 import logging
 import sys
+import threading
 import time
 
 import live_positions as lp
@@ -79,18 +80,73 @@ def scan_once() -> None:
         current_accounts: list = []
         current_positions: list = []
         last_tick = 0.0
+        last_sync = 0.0
+        syncing = False
+        book_lock = threading.Lock()
+        stop_ticks = threading.Event()
+
+        def publish_prices() -> None:
+            # The memory walk can sit in one region for seconds. Prices have
+            # to keep moving on their own clock, the same way the desktop does.
+            rows = current_accounts
+            positions = current_positions
+            if not rows:
+                return
+            started = time.perf_counter()
+            lp.retick_accounts(handle, rows)
+            if positions:
+                lp.retick_positions(handle, positions)
+                emit(rows, positions, time.perf_counter() - started)
+            else:
+                emit(rows, None, time.perf_counter() - started)
+
+        def tick_accounts() -> None:
+            with book_lock:
+                publish_prices()
+
+        def tick_worker() -> None:
+            while not stop_ticks.wait(0.05):
+                try:
+                    with book_lock:
+                        publish_prices()
+                except Exception:
+                    logging.exception("price tick failed")
+
+        ticker = threading.Thread(target=tick_worker, name="price-tick", daemon=True)
+        ticker.start()
+
+        def sync_positions(accounts: list, positions: list, force: bool = False) -> list:
+            # New 当前持仓 rows used to wait for the next full snapshot. Read
+            # the live map instead, including while that snapshot is walking.
+            nonlocal last_sync, syncing
+            if syncing or not accounts:
+                return positions
+            behind = lp.positions_behind(accounts, positions)
+            # A full map locate copies every memory region and took about 12s
+            # on this server. A timer made that the hot path and froze 最新价.
+            # Run it when a fill has moved 保证金 away from the rows we have.
+            if not force and not behind:
+                return positions
+            syncing = True
+            try:
+                fresh = lp.sync_live_positions(handle, accounts, positions, tick=tick_accounts)
+                last_sync = time.perf_counter()
+                return fresh
+            finally:
+                syncing = False
 
         def pump(accounts: list) -> None:
-            nonlocal last_tick
+            nonlocal last_tick, current_accounts, current_positions
             now = time.perf_counter()
             if not accounts or now - last_tick < 0.05:
                 return
             last_tick = now
-            started = time.perf_counter()
-            lp.retick_accounts(handle, accounts)
-            emit(accounts, None, time.perf_counter() - started)
-            lp.retick_positions(handle, current_positions)
-            emit(accounts, current_positions, time.perf_counter() - started)
+            current_accounts = accounts
+            # Price ticks run on their own thread. This only looks for a new
+            # 当前持仓 row when 保证金 no longer matches the book.
+            fresh = sync_positions(accounts, current_positions)
+            with book_lock:
+                current_positions = fresh
 
         def publish_deals(trades, orders, local_orders, elapsed: float) -> None:
             counted: dict[str, int] = {}
@@ -128,8 +184,12 @@ def scan_once() -> None:
                 kept = lp.remember_prices(positions)
             else:
                 lp.restore_prices(positions, kept)
+            # The snapshot image was copied at the start of the walk. A fill
+            # that landed during those minutes is only on the live map.
             current_accounts = accounts
-            current_positions = positions
+            positions = sync_positions(accounts, positions, force=True)
+            with book_lock:
+                current_positions = positions
             counted: dict[str, int] = {}
             for row in trades:
                 counted[row["account"]] = counted.get(row["account"], 0) + 1
@@ -140,7 +200,8 @@ def scan_once() -> None:
             # Publish the located book first. The P&L reread can sit on the
             # monitor logs, and the desk should not wait on that for the first paint.
             emit(accounts, positions, time.perf_counter() - started, fills, trades, orders, local_orders)
-            lp.retick(handle, accounts, positions)
+            with book_lock:
+                lp.retick(handle, accounts, positions)
             emit(accounts, positions, time.perf_counter() - started, fills, trades, orders, local_orders)
             if not loaded_orders:
                 # First pass asks the risk client for every account. Later
@@ -185,7 +246,6 @@ def scan_once() -> None:
                         )
                         publish_deals(trades, orders, local_orders, time.perf_counter() - started)
                     deals_at = time.perf_counter() + 2
-                    continue
                 started = time.perf_counter()
                 try:
                     if lp.find_pid() != pid:
@@ -194,11 +254,17 @@ def scan_once() -> None:
                     raise
                 except Exception:
                     raise SystemExit("融航风控端没有打开")
-                if not lp.retick_accounts(handle, accounts):
+                with book_lock:
+                    accounts_ok = lp.retick_accounts(handle, accounts)
+                if not accounts_ok:
                     moved = True
                     break
                 emit(accounts, None, time.perf_counter() - started)
-                if not lp.retick_positions(handle, positions):
+                positions = sync_positions(accounts, positions)
+                with book_lock:
+                    current_positions = positions
+                    positions_ok = lp.retick_positions(handle, positions)
+                if not positions_ok:
                     moved = True
                     break
                 elapsed = time.perf_counter() - started
@@ -208,4 +274,8 @@ def scan_once() -> None:
                     time.sleep(pause)
             need_details = moved
     finally:
+        if "stop_ticks" in locals():
+            stop_ticks.set()
+        if "ticker" in locals():
+            ticker.join(timeout=2)
         lp.kernel32.CloseHandle(handle)

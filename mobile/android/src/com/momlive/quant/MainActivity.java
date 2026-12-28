@@ -47,6 +47,7 @@ public class MainActivity extends Activity {
     private static final int MAX_BODY = 8_000_000;
     private static final int MAX_APK = 80_000_000;
     private static final String UPDATE_HOST = "8.154.33.143";
+    private static final String BOOK_HOST = "47.102.251.152";
     private static final String ACTION_INSTALL = "com.momlive.quant.INSTALL_RESULT";
     private final ExecutorService worker = Executors.newCachedThreadPool();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -308,7 +309,7 @@ public class MainActivity extends Activity {
             return false;
         }
         String host = target.getHost() == null ? "" : target.getHost();
-        return UPDATE_HOST.equals(host);
+        return UPDATE_HOST.equals(host) || BOOK_HOST.equals(host);
     }
 
     private void runUpdate(String id, String url, String sha256, String sizeText) {
@@ -316,7 +317,8 @@ public class MainActivity extends Activity {
         try {
             URL target = new URL(url == null ? "" : url.trim());
             String path = target.getPath() == null ? "" : target.getPath();
-            if (!allowedHost(target) || target.getUserInfo() != null || target.getPort() != -1 && target.getPort() != 443) {
+            String host = target.getHost() == null ? "" : target.getHost();
+            if (!UPDATE_HOST.equals(host) || !"https".equalsIgnoreCase(target.getProtocol()) || target.getUserInfo() != null || target.getPort() != -1 && target.getPort() != 443) {
                 notifyUpdate(id, "error", "安装包地址不在更新服务器上");
                 return;
             }

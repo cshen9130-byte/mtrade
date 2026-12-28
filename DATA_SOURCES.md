@@ -26,7 +26,7 @@ The client path is the one saved under 设置 → 融航路径. The reader is `l
 
 ### 服务器
 
-The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ronghang`. `live_book_service.py` on that server reads that client’s memory and pushes the latest book to the website gate. The desk calls `https://8.154.33.143/api/desk/quant/book` with the same login token as 量化交易. The trading server still does not listen on the public IP, and a desk does not SSH there.
+The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ronghang`. `live_book_service.py` on that server reads that client’s memory. The phone reads the live rows at `https://47.102.251.152/api/tick` with the same login token as 量化交易. Contract names come once from `https://47.102.251.152/api/contracts`. The full book stays at `/api/book`. The desktop 服务器 source still calls `https://8.154.33.143/api/desk/quant/book`, which is the copy pushed to the website gate. A desk does not SSH to the trading server.
 
 This mode does not need a local Ronghang client, and it does not need administrator. Contract names come from the server’s `config.dat`.
 

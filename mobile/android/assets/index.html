@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#b42318">
   <title>事件视界</title>
-  <link rel="stylesheet" href="app.css?v=26">
+  <link rel="stylesheet" href="app.css?v=28">
 </head>
 <body>
   <div id="login" class="screen">
@@ -123,8 +123,8 @@
         <p id="mcr-summary" class="summary"></p>
         <div class="charts mcr-charts">
           <div class="panel"><canvas id="mcr-day-prod" class="chart tall"></canvas></div>
-          <div class="panel"><canvas id="mcr-min-prod" class="chart tall"></canvas></div>
           <div class="panel"><canvas id="mcr-day-sector" class="chart tall"></canvas></div>
+          <div class="panel"><canvas id="mcr-min-prod" class="chart tall"></canvas></div>
           <div class="panel"><canvas id="mcr-min-sector" class="chart tall"></canvas></div>
         </div>
         <div class="split">
@@ -135,20 +135,18 @@
 
       <section class="view hidden" data-view="sector">
         <p id="sector-summary" class="summary"></p>
-        <div id="sector-body"></div>
-        <div class="split">
-          <div class="panel"><canvas id="sector-mv" class="chart tall"></canvas></div>
-          <div class="panel">
-            <div class="panel-head">
-              <span>板块当日盈亏</span>
-              <span class="filters" id="sector-pnl-mode">
-                <button type="button" data-mode="total" class="active">合计</button>
-                <button type="button" data-mode="ls">多空</button>
-              </span>
-            </div>
-            <canvas id="sector-pnl" class="chart tall"></canvas>
+        <div class="panel"><canvas id="sector-mv" class="chart tall"></canvas></div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>板块当日盈亏</span>
+            <span class="filters" id="sector-pnl-mode">
+              <button type="button" data-mode="total" class="active">合计</button>
+              <button type="button" data-mode="ls">多空</button>
+            </span>
           </div>
+          <canvas id="sector-pnl" class="chart tall"></canvas>
         </div>
+        <div id="sector-body"></div>
         <div class="panel">
           <div class="panel-head"><span>盈亏贡献账户</span></div>
           <p class="muted small">盈利前三和亏损前三。点账户展开它在该板块的持仓，随融航内存变</p>
@@ -158,20 +156,20 @@
 
       <section class="view hidden" data-view="product">
         <p id="product-summary" class="summary"></p>
-        <div id="product-body"></div>
-        <div class="split">
-          <div class="panel chart-scroll"><canvas id="product-mv" class="chart tall"></canvas></div>
-          <div class="panel">
-            <div class="panel-head">
-              <span>品种当日盈亏</span>
-              <span class="filters" id="product-pnl-mode">
-                <button type="button" data-mode="total" class="active">合计</button>
-                <button type="button" data-mode="ls">多空</button>
-              </span>
-            </div>
-            <div class="chart-scroll"><canvas id="product-pnl" class="chart tall"></canvas></div>
-          </div>
+        <div class="panel">
+          <div class="chart-scroll"><canvas id="product-mv" class="chart tall"></canvas></div>
         </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>品种当日盈亏</span>
+            <span class="filters" id="product-pnl-mode">
+              <button type="button" data-mode="total" class="active">合计</button>
+              <button type="button" data-mode="ls">多空</button>
+            </span>
+          </div>
+          <div class="chart-scroll"><canvas id="product-pnl" class="chart tall"></canvas></div>
+        </div>
+        <div id="product-body"></div>
         <div class="panel">
           <div class="panel-head"><span>盈亏贡献账户</span></div>
           <p class="muted small">盈利前三和亏损前三。点账户展开它在该品种的持仓，随融航内存变</p>

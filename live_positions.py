@@ -1942,12 +1942,16 @@ def deal_book(handle, pump=None, live_accounts: list | None = None) -> tuple[lis
             pump(live_accounts)
             next_pump = time.perf_counter() + 0.05
         data = read(handle, base, size)
+        # A large region can take longer than a tick to copy and walk.
+        if pump is not None and live_accounts and time.perf_counter() >= next_pump:
+            pump(live_accounts)
+            next_pump = time.perf_counter() + 0.05
         if len(data) < 220:
             continue
         seen = 0
         for match in _TRADE_TIME.finditer(data):
             seen += 1
-            if pump is not None and live_accounts and seen % 500 == 0 and time.perf_counter() >= next_pump:
+            if pump is not None and live_accounts and seen % 200 == 0 and time.perf_counter() >= next_pump:
                 pump(live_accounts)
                 next_pump = time.perf_counter() + 0.05
             at = match.start(1)
@@ -2537,6 +2541,9 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
             pump(live_accounts)
             next_pump = time.perf_counter() + 0.05
         data = read(handle, base, size)
+        if pump is not None and live_accounts and time.perf_counter() >= next_pump:
+            pump(live_accounts)
+            next_pump = time.perf_counter() + 0.05
         if len(data) < SPAN + PTR_BACK:
             continue
         blobs.append((base, data))
@@ -2703,7 +2710,9 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
                 next_pump = time.perf_counter() + 0.05
             for off in range(0, end, 8):
                 step += 1
-                if pump is not None and rows and step % 8000 == 0 and time.perf_counter() >= next_pump:
+                # parse_detail can sit on the process for a long time. Yield on
+                # the clock so 最新价 does not wait for the next 8000 steps.
+                if pump is not None and rows and time.perf_counter() >= next_pump:
                     pump(rows)
                     next_pump = time.perf_counter() + 0.05
                 detail = parse_detail(data, off, handle)
@@ -2933,7 +2942,190 @@ def snapshot(handle, with_details: bool = True, pump=None, live_accounts: list |
     fill_rows = list(fills.values())
     fill_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
     trade_rows, order_rows, local_rows = pack_deals(trades, orders, local_orders)
+    remember_mapped(positions)
     return rows, positions, fill_rows, trade_rows, order_rows, local_rows
+
+
+# Accounts whose 当前持仓 rows come from the map. A later live read can
+# replace those rows without waiting for the next full memory snapshot.
+_MAP_ACCOUNTS: set[str] = set()
+_KEEP_FROM_OLD = (
+    "day_avg", "trade_avg", "avg_price", "today", "today_known", "mult",
+    "quote_last", "pre_settle", "market_oi", "_quote", "_quote_addrs",
+    "_detail", "_detail_px", "_inline_avg", "_pnl_src",
+)
+
+
+def remember_mapped(positions: list[dict]) -> None:
+    """Remember which accounts the last full scan found on the 当前持仓 map."""
+    for pos in positions:
+        if pos.get("_vol_cell"):
+            _MAP_ACCOUNTS.add(str(pos.get("account") or "").lower())
+
+
+def positions_behind(accounts: list[dict], positions: list[dict]) -> bool:
+    """True when an account's 保证金 no longer matches its position rows.
+
+    Account money is reread from fixed addresses. New contracts only appear
+    after a locate, so a fill shows up here as margin with no matching row.
+    """
+    held: dict[str, float] = {}
+    for pos in positions:
+        name = str(pos.get("account") or "").lower()
+        held[name] = held.get(name, 0.0) + float(pos.get("margin") or 0.0)
+    for row in accounts:
+        name = str(row.get("account") or "").lower()
+        margin = float(row.get("margin") or 0.0)
+        if abs(margin - held.get(name, 0.0)) > 1.0:
+            return True
+    return False
+
+
+def _map_nodes(data: bytes, vkeys: dict[int, tuple[str, str, str]]):
+    """Yield aligned offsets whose pointer is a 当前持仓 map key."""
+    try:
+        import numpy as np
+    except Exception:
+        np = None
+    if np is not None and not hasattr(np, "frombuffer"):
+        np = None
+    if np is not None and len(data) >= 4 and vkeys:
+        words = np.frombuffer(data[: len(data) // 4 * 4], dtype="<u4")
+        keys = np.fromiter(vkeys, dtype="<u4", count=len(vkeys))
+        for index in np.nonzero(np.isin(words, keys))[0]:
+            off = int(index) * 4
+            yield off, vkeys[int(words[index])]
+        return
+    unpack = struct.unpack_from
+    limit = len(data) - 4
+    for off in range(0, limit + 1, 4):
+        key = vkeys.get(unpack("<I", data, off)[0])
+        if key is not None:
+            yield off, key
+
+
+def locate_virtual(handle, tick=None) -> list[dict] | None:
+    """Read the live 当前持仓 map. None means the read did not produce a book.
+
+    A full snapshot copies every region and then walks fills, orders and
+    持仓明细. That walk is what left a new fill off the grid for minutes.
+    The map keys are enough to rebuild the position rows.
+    """
+    blobs: list[tuple[int, bytes]] = []
+    vkeys: dict[int, tuple[str, str, str]] = {}
+    next_tick = time.perf_counter()
+    for base, size in regions(handle):
+        if tick is not None and time.perf_counter() >= next_tick:
+            tick()
+            next_tick = time.perf_counter() + 0.05
+        data = bytearray()
+        remain = size
+        at = base
+        while remain > 0:
+            piece = read(handle, at, min(remain, 4 * 1024 * 1024))
+            if not piece:
+                break
+            data.extend(piece)
+            at += len(piece)
+            remain -= len(piece)
+            if tick is not None and time.perf_counter() >= next_tick:
+                tick()
+                next_tick = time.perf_counter() + 0.05
+        data = bytes(data)
+        if len(data) < 16:
+            continue
+        blobs.append((base, data))
+        for match in VKEY.finditer(data):
+            vkeys[base + match.start()] = (
+                match.group(1).decode("ascii"),
+                match.group(2).decode("ascii"),
+                match.group(3).decode("ascii"),
+            )
+    if not blobs or not vkeys:
+        return None
+    image = Image(blobs)
+    found: dict[tuple, tuple[tuple, dict]] = {}
+    for base, data in blobs:
+        if tick is not None and time.perf_counter() >= next_tick:
+            tick()
+            next_tick = time.perf_counter() + 0.05
+        walked = 0
+        for off, key in _map_nodes(data, vkeys):
+            walked += 1
+            if tick is not None and walked % 400 == 0 and time.perf_counter() >= next_tick:
+                tick()
+                next_tick = time.perf_counter() + 0.05
+            pos = parse_virtual(image, data, off, *key)
+            if pos is None:
+                continue
+            ident = (pos["account"], pos["instrument"], pos["side"])
+            rank = (pos["margin"], base + off)
+            prev = found.get(ident)
+            if prev is None or rank > prev[0]:
+                found[ident] = (rank, pos)
+    if not found:
+        return None
+    return [item[1] for item in found.values()]
+
+
+def merge_live_positions(accounts: list[dict], positions: list[dict], virtual: list[dict]) -> list[dict]:
+    """Put live map rows on the book and keep accounts that have no map key."""
+    known = {str(row.get("account") or "").lower(): row.get("account") for row in accounts}
+    mapped_now: set[str] = set()
+    fresh: list[dict] = []
+    previous = {
+        (str(pos.get("account") or "").lower(), pos.get("instrument"), pos.get("side")): pos
+        for pos in positions
+    }
+    for raw in virtual:
+        name = known.get(str(raw.get("account") or "").lower())
+        if not name:
+            continue
+        pos = dict(raw)
+        pos["account"] = name
+        mapped_now.add(name.lower())
+        old = previous.get((name.lower(), pos["instrument"], pos["side"]))
+        if old is not None and old.get("volume") == pos.get("volume"):
+            for field in _KEEP_FROM_OLD:
+                if pos.get(field) in (None, "", 0, 0.0, False) and old.get(field) not in (None, ""):
+                    pos[field] = old[field]
+        if _position_closed(pos):
+            continue
+        reprice(pos)
+        fresh.append(pos)
+    _MAP_ACCOUNTS.update(mapped_now)
+    kept = [
+        pos for pos in positions
+        if str(pos.get("account") or "").lower() not in _MAP_ACCOUNTS
+    ]
+    merged = kept + fresh
+    merged.sort(key=lambda row: (-row["margin"], row["account"], row["instrument"]))
+    return merged
+
+
+def sync_live_positions(handle, accounts: list[dict], positions: list[dict], tick=None) -> list[dict]:
+    """Refresh 当前持仓 from the live map. The previous rows stay if the read fails."""
+    if not accounts:
+        return positions
+    started = time.perf_counter()
+    _logged_opens(force=True)
+    virtual = locate_virtual(handle, tick=tick)
+    if virtual is None:
+        return positions
+    # A torn read can miss the map for a moment. Keep the book that still
+    # matches 保证金 rather than publishing an empty 当前持仓.
+    if positions and len(virtual) * 2 < sum(1 for pos in positions if pos.get("_vol_cell")):
+        live_margin = sum(float(pos.get("margin") or 0.0) for pos in virtual)
+        book_margin = sum(float(row.get("margin") or 0.0) for row in accounts)
+        if book_margin > 1.0 and live_margin < book_margin * 0.5:
+            return positions
+    merged = merge_live_positions(accounts, positions, virtual)
+    if len(merged) != len(positions):
+        logging.info(
+            "live positions %s in %.3fs",
+            len(merged), time.perf_counter() - started,
+        )
+    return merged
 
 
 def _pnl_pair(handle, addr: int):
@@ -3119,7 +3311,7 @@ def retick_accounts(handle, accounts: list[dict]) -> bool:
 
 def retick_positions(handle, positions: list[dict]) -> bool:
     """Reread located position cells and quotes. False means the addresses moved."""
-    _logged_opens(force=True)
+    _logged_opens()
     bad_pos = 0
     watched = 0
     for pos in positions:

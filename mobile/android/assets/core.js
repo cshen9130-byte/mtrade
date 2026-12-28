@@ -2,6 +2,8 @@
 (function (root) {
   const AUTH_URL = "https://8.154.33.143/api/auth/login";
   const QUANT_API = "https://8.154.33.143/api/desk/quant";
+  const BOOK_API = "https://47.102.251.152/api/tick";
+  const CONTRACT_API = "https://47.102.251.152/api/contracts";
   const SITE = "https://8.154.33.143";
   const TRADING_HOST = "izu599vtldpfiiz";
   const OPTION_RE = /^[A-Za-z]{1,3}\d{3,4}(?:[CP]\d+|-[CP]-\d+)$/;
@@ -187,6 +189,36 @@
     const result = await request("GET", SITE + path, { Accept: "application/json" }, "");
     const payload = parseBody(result.body);
     if (!result.status) return { ok: false, error: "投研系统没连上" };
+    return payload;
+  }
+
+  async function bookGet() {
+    if (!state.token) return { ok: false, error: "请重新登录" };
+    const result = await request("GET", BOOK_API, {
+      Authorization: "Bearer " + state.token,
+      Accept: "application/json",
+    }, "");
+    const payload = parseBody(result.body);
+    if (result.status === 401) {
+      onAuthLost();
+      return { ok: false, error: "请重新登录" };
+    }
+    if (!result.status) return { ok: false, error: payload.error || "交易服务器没连上" };
+    return payload;
+  }
+
+  async function contractsGet() {
+    if (!state.token) return { ok: false, error: "请重新登录" };
+    const result = await request("GET", CONTRACT_API, {
+      Authorization: "Bearer " + state.token,
+      Accept: "application/json",
+    }, "");
+    const payload = parseBody(result.body);
+    if (result.status === 401) {
+      onAuthLost();
+      return { ok: false, error: "请重新登录" };
+    }
+    if (!result.status) return { ok: false, error: payload.error || "交易服务器没连上" };
     return payload;
   }
 
@@ -637,6 +669,8 @@
   root.MomCore = {
     AUTH_URL: AUTH_URL,
     QUANT_API: QUANT_API,
+    BOOK_API: BOOK_API,
+    CONTRACT_API: CONTRACT_API,
     SITE: SITE,
     TRADING_HOST: TRADING_HOST,
     PROD_NAMES: PROD_NAMES,
@@ -651,6 +685,8 @@
     api: api,
     apiGet: apiGet,
     apiPost: apiPost,
+    bookGet: bookGet,
+    contractsGet: contractsGet,
     siteGet: siteGet,
     isTradingServer: isTradingServer,
     showNotice: showNotice,

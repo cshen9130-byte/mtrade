@@ -26,7 +26,7 @@ The client path is the one saved under 设置 → 融航路径. The reader is `l
 
 ### 服务器
 
-The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ronghang`. `live_book_service.py` on that server reads that client’s memory. The phone reads the live rows at `https://47.102.251.152/api/tick` with the same login token as 量化交易. Contract names come once from `https://47.102.251.152/api/contracts`. The full book stays at `/api/book`. The desktop 服务器 source still calls `https://8.154.33.143/api/desk/quant/book`, which is the copy pushed to the website gate. A desk does not SSH to the trading server.
+The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ronghang`. `live_book_service.py` on that server reads that client’s memory. The phone and the desktop 服务器 source read the live rows at `https://47.102.251.152/api/tick` with the same login token as 量化交易. The first reply is the full tick. Later polls send `as_of` and `delta=1`, and the server returns only the rows that changed. Contract names come once from `https://47.102.251.152/api/contracts`. The full book stays at `/api/book`. A desk does not SSH to the trading server. Aliyun traffic rates, the 100 ms poll, and the rules for new features are in `TRAFFIC.md`.
 
 This mode does not need a local Ronghang client, and it does not need administrator. Contract names come from the server’s `config.dat`.
 

@@ -536,12 +536,12 @@ class BarChart(tk.Canvas):
             bottom = 0.0
         if abs(top - bottom) < 1e-9:
             top = bottom + 1.0
-        pad = (top - bottom) * 0.18
+        pad = (top - bottom) * 0.28
         y_max = top + pad
         y_min = bottom - (pad if signed and bottom < 0 else 0.0)
         left = 56
         right = 12
-        plot_top = 36 if title else 28
+        plot_top = 40 if title else 28
         categories = spec.get("categories") or []
         slot_guess = (width - left - right) / max(len(categories), 1)
         widest = max((self._font.measure(name) for name in categories), default=0)
@@ -568,6 +568,7 @@ class BarChart(tk.Canvas):
         bar_w = min(slot * 0.72 / bars, 28)
         widest = max((self._font.measure(name) for name in categories), default=0)
         rotate = widest > slot - 6
+        label_jobs: list[tuple[float, float, float, str]] = []
         for index, name in enumerate(categories):
             center = left + slot * (index + 0.5)
             origin = center - bar_w * bars / 2
@@ -585,13 +586,24 @@ class BarChart(tk.Canvas):
                 if labels and index < len(labels):
                     label = labels[index]
                 if label and abs(y - zero) > 12:
-                    anchor_y = y - 2 if value >= 0 else y + 2
-                    anchor = "s" if value >= 0 else "n"
-                    self.create_text((x0 + bar_w / 2), anchor_y, text=label, anchor=anchor, fill=colors["INK"], font=self._font)
+                    label_jobs.append((x0 + bar_w / 2, y, value, label))
             if rotate:
                 self.create_text(center, plot_bottom + 8, text=name, anchor="e", angle=35, fill=colors["MUTED"], font=self._font)
             else:
                 self.create_text(center, height - 16, text=name, anchor="n", fill=colors["MUTED"], font=self._font)
+        placed: list[tuple[float, float, float]] = []
+        label_jobs.sort(key=lambda item: item[1] if item[2] >= 0 else -item[1])
+        for x, y, value, label in label_jobs:
+            width = self._font.measure(label)
+            anchor_y = y - 2 if value >= 0 else y + 2
+            guard = 0
+            while guard < 8 and any(abs(px - x) < (pw + width) / 2 + 2 and abs(py - anchor_y) < 12 for px, py, pw in placed):
+                anchor_y += -12 if value >= 0 else 12
+                guard += 1
+            if value >= 0:
+                anchor_y = max(anchor_y, plot_top + 10)
+            self.create_text(x, anchor_y, text=label, anchor="s" if value >= 0 else "n", fill=colors["INK"], font=self._font)
+            placed.append((x, anchor_y, width))
 
 
 class SectorPage(tk.Frame):
@@ -1000,7 +1012,7 @@ class SectorPage(tk.Frame):
             return
         self._signature = signature
         self._paint_table(ordered, view)
-        self._paint_mv(ordered, view)
+        self._paint_mv(view)
         self._paint_pnl(view)
         self._paint_accounts(view)
 
@@ -1228,8 +1240,14 @@ class SectorPage(tk.Frame):
             canvas.create_text(text_x, y + row_h / 2, text=text, anchor=anchor, fill=fill, font=self._head_font)
             x += col_w
 
-    def _paint_mv(self, ordered: list[SectorLine], view: BookView) -> None:
+    def _chart_lines(self, view: BookView) -> list[SectorLine]:
+        lines = [line for line in view.sectors if abs(line.pnl) >= 0.5 or abs(line.long_pnl) >= 0.5 or abs(line.short_pnl) >= 0.5]
+        lines.sort(key=lambda line: (-line.pnl, line.sector))
+        return lines
+
+    def _paint_mv(self, view: BookView) -> None:
         capital = view.capital
+        ordered = self._chart_lines(view)
         categories = [line.sector for line in ordered]
         long_vals = [(_ratio(line.long_mv, capital) or 0.0) for line in ordered]
         short_vals = [(_ratio(line.short_mv, capital) or 0.0) for line in ordered]
@@ -1251,8 +1269,7 @@ class SectorPage(tk.Frame):
         })
 
     def _paint_pnl(self, view: BookView) -> None:
-        lines = [line for line in view.sectors if abs(line.pnl) >= 0.5 or abs(line.long_pnl) >= 0.5 or abs(line.short_pnl) >= 0.5]
-        lines.sort(key=lambda line: (-line.pnl, line.sector))
+        lines = self._chart_lines(view)
         colors = self.palette
         categories = [line.sector for line in lines]
 

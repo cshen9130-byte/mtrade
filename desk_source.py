@@ -1,7 +1,7 @@
 """Where the desk reads the live Ronghang book.
 
 本地 is this computer's risk-client memory. 服务器 is the same book from
-the Ronghang client on 47.102.251.152, carried through the website gate.
+the Ronghang client on 47.102.251.152. The desk reads that tick directly.
 """
 
 from __future__ import annotations
@@ -16,10 +16,15 @@ import app_paths
 import desk_auth
 
 SOURCE_FILE = app_paths.data_dir() / "desk_source.json"
-BOOK_API = desk_auth.QUANT_API + "/book"
+BOOK_API = "https://47.102.251.152/api/tick"
+HEALTH_API = "https://47.102.251.152/api/health"
+CONTRACT_API = "https://47.102.251.152/api/contracts"
 LOCAL = "local"
 SERVER = "server"
 SOURCES = (LOCAL, SERVER)
+_last_as_of = 0.0
+_local: dict | None = None
+_contracts: dict | None = None
 
 
 def load() -> str:
@@ -44,13 +49,72 @@ def label(name: str) -> str:
     return "服务器" if name == SERVER else "本地"
 
 
-def fetch_book(timeout: float = 20) -> dict:
-    """Latest book from the trading server. Same fields as a scanner publish."""
-    token = desk_auth.desk_token()
-    if not token:
-        return {"ok": False, "error": "请重新登录"}
+def _pos_key(row: dict) -> tuple:
+    return (
+        row.get("account"),
+        row.get("instrument"),
+        row.get("side") or row.get("direction"),
+        row.get("hedge"),
+    )
+
+
+def _merge_rows(current: list, patches: list, key_fn) -> list:
+    rows = [dict(row) for row in current]
+    index = {key_fn(row): i for i, row in enumerate(rows)}
+    for patch in patches or []:
+        key = key_fn(patch)
+        found = index.get(key)
+        if found is None:
+            index[key] = len(rows)
+            rows.append(dict(patch))
+        else:
+            merged = dict(rows[found])
+            merged.update(patch)
+            rows[found] = merged
+    return rows
+
+
+def _apply_delta(payload: dict) -> dict | None:
+    global _local
+    if not _local or not _local.get("accounts"):
+        return None
+    book = dict(_local)
+    accounts = list(book.get("accounts") or [])
+    gone_accounts = set(payload.get("gone_accounts") or [])
+    if gone_accounts:
+        accounts = [row for row in accounts if row.get("account") not in gone_accounts]
+    book["accounts"] = _merge_rows(accounts, payload.get("accounts") or [], lambda row: row.get("account"))
+    positions = list(book.get("positions") or [])
+    gone = {_pos_key(row) for row in payload.get("gone") or []}
+    if gone:
+        positions = [row for row in positions if _pos_key(row) not in gone]
+    book["positions"] = _merge_rows(positions, payload.get("positions") or [], _pos_key)
+    for name in ("fills", "trades", "orders", "local_orders"):
+        if name in payload:
+            book[name] = list(payload.get(name) or [])
+    book["ok"] = True
+    book["closed"] = bool(payload.get("closed"))
+    book["as_of"] = float(payload.get("as_of") or 0.0)
+    book["elapsed"] = float(payload.get("elapsed") or book.get("elapsed") or 0.0)
+    book["source"] = payload.get("source") or book.get("source") or ""
+    if _contracts:
+        book["contracts"] = _contracts
+    _local = book
+    return dict(book)
+
+
+def _store_full(payload: dict) -> dict:
+    global _local
+    book = dict(payload)
+    if _contracts and not book.get("contracts"):
+        book["contracts"] = _contracts
+    _local = book
+    return dict(book)
+
+
+def _get(url: str, token: str, timeout: float) -> dict:
     request = urllib.request.Request(
-        BOOK_API,
+        url,
         headers={
             "Authorization": "Bearer " + token,
             "Accept": "application/json",
@@ -79,6 +143,63 @@ def fetch_book(timeout: float = 20) -> dict:
     payload = _decode(raw, encoding)
     if not payload:
         return {"ok": False, "error": "服务器融航还没有数据"}
+    return payload
+
+
+def _ensure_contracts(token: str, timeout: float) -> None:
+    global _contracts
+    if _contracts:
+        return
+    payload = _get(CONTRACT_API, token, timeout)
+    contracts = payload.get("contracts") if isinstance(payload, dict) else None
+    if isinstance(contracts, dict) and contracts.get("names"):
+        _contracts = contracts
+
+
+def fetch_health(timeout: float = 10) -> dict:
+    token = desk_auth.desk_token()
+    if not token:
+        return {"ok": False, "error": "请重新登录"}
+    return _get(HEALTH_API, token, timeout)
+
+
+def fetch_book(timeout: float = 20, retry: bool = True) -> dict:
+    """Latest book from the trading server. Same fields as a scanner publish."""
+    global _last_as_of, _local
+    token = desk_auth.desk_token()
+    if not token:
+        return {"ok": False, "error": "请重新登录"}
+    _ensure_contracts(token, timeout)
+    url = BOOK_API + "?delta=1"
+    if _last_as_of and _local and _local.get("accounts"):
+        url += "&as_of=" + str(_last_as_of)
+    payload = _get(url, token, timeout)
+    if not payload.get("ok"):
+        return payload
+    as_of = float(payload.get("as_of") or 0)
+    if payload.get("unchanged"):
+        if as_of:
+            _last_as_of = as_of
+        if _contracts:
+            payload = dict(payload)
+            payload["contracts"] = _contracts
+        return payload
+    if payload.get("delta"):
+        merged = _apply_delta(payload)
+        if merged is None:
+            _last_as_of = 0.0
+            _local = None
+            if retry:
+                return fetch_book(timeout, retry=False)
+            return {"ok": False, "error": "服务器融航还没有数据"}
+        if as_of:
+            _last_as_of = as_of
+        return merged
+    if payload.get("accounts"):
+        stored = _store_full(payload)
+        if as_of:
+            _last_as_of = as_of
+        return stored
     return payload
 
 

@@ -1,6 +1,7 @@
 package com.momlive.quant;
 
 import android.annotation.SuppressLint;
+import android.Manifest;
 import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
@@ -49,6 +50,8 @@ public class MainActivity extends Activity {
     private static final String UPDATE_HOST = "8.154.33.143";
     private static final String BOOK_HOST = "47.102.251.152";
     private static final String ACTION_INSTALL = "com.momlive.quant.INSTALL_RESULT";
+    private static final int REQ_NOTIFY = 41;
+    static volatile boolean foreground = false;
     private final ExecutorService worker = Executors.newCachedThreadPool();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean updating = new AtomicBoolean(false);
@@ -125,6 +128,35 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new Bridge(), "MomNative");
         setContentView(webView);
         webView.loadUrl("file:///android_asset/index.html");
+        askNotifyPermission();
+        maybeOpenRadar(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        maybeOpenRadar(intent);
+    }
+
+    @Override
+    protected void onPause() {
+        foreground = false;
+        if (webView != null) {
+            webView.onPause();
+            webView.pauseTimers();
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        foreground = true;
+        if (webView != null) {
+            webView.onResume();
+            webView.resumeTimers();
+        }
     }
 
     @Override
@@ -166,6 +198,29 @@ public class MainActivity extends Activity {
             webView = null;
         }
         super.onDestroy();
+    }
+
+    private void askNotifyPermission() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+            == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY);
+    }
+
+    private void maybeOpenRadar(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("open_radar", false) || webView == null) {
+            return;
+        }
+        intent.removeExtra("open_radar");
+        main.post(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript("window.__openRadar && window.__openRadar()", null);
+            }
+        });
     }
 
     private void notifyUpdate(String id, String state, String detail) {
@@ -223,6 +278,36 @@ public class MainActivity extends Activity {
                     }
                 });
             });
+        }
+
+        @JavascriptInterface
+        public void startRadar() {
+            askNotifyPermission();
+            Intent intent = new Intent(MainActivity.this, RadarService.class);
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+        }
+
+        @JavascriptInterface
+        public void stopRadar() {
+            Intent intent = new Intent(MainActivity.this, RadarService.class);
+            intent.setAction(RadarService.ACTION_STOP);
+            try {
+                startService(intent);
+            } catch (Exception ignored) {
+            }
+            stopService(new Intent(MainActivity.this, RadarService.class));
+        }
+
+        @JavascriptInterface
+        public void radarNote(String seq) {
+            if (seq == null || seq.isEmpty()) {
+                return;
+            }
+            prefs.edit().putString("radar_seq", seq).apply();
         }
 
         @JavascriptInterface

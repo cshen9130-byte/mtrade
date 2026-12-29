@@ -247,6 +247,28 @@
     return { accounts: accounts, rows: rows, var: C.jsRound(model.z * sigma) };
   }
 
+  function positionRisk(positions) {
+    const kept = reportPositions(positions);
+    const found = componentVars(kept);
+    const total = found ? Number(found.var) || 0 : 0;
+    const rows = [];
+    kept.forEach(function (row, index) {
+      const signed = signedPosition(row);
+      if (!signed) return;
+      const piece = found ? Number(found.rows[index] || 0) : 0;
+      rows.push({
+        account: String(row.account || "").trim(),
+        instrument: String(row.instrument || ""),
+        product: signed.product,
+        side: row.side || "",
+        lots: Number(row.volume) || 0,
+        risk: piece,
+        share: total ? piece / total * 100 : 0,
+      });
+    });
+    return { rows: rows, var: total };
+  }
+
   function ownComponentVars(positions) {
     const grouped = {};
     (positions || []).forEach(function (row) {
@@ -954,6 +976,7 @@
     liveAccounts: liveAccounts,
     portfolioVar: portfolioVar,
     componentVars: componentVars,
+    positionRisk: positionRisk,
     ownComponentVars: ownComponentVars,
     shares: shares,
     reportPositions: reportPositions,

@@ -259,7 +259,10 @@ def scan_once() -> None:
                 if not accounts_ok:
                     moved = True
                     break
-                emit(accounts, None, time.perf_counter() - started)
+                # Publishing 持盈 before the position retick made 当前持仓 lag
+                # the main table and left the two PnL totals apart for a tick.
+                if not positions:
+                    emit(accounts, None, time.perf_counter() - started)
                 positions = sync_positions(accounts, positions)
                 with book_lock:
                     current_positions = positions

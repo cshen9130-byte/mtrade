@@ -18,6 +18,7 @@ import sqlite3
 import re
 import string
 import struct
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -1165,6 +1166,10 @@ def _pnl(price: float, avg: float, sign: int, mult: float, vol: float, tick: flo
 
 
 _QUOTE_CLOCK = re.compile(rb"^[0-2][0-9]:[0-5][0-9]:[0-5][0-9]$")
+# Snapshot finds quotes in the first memory walk, then spends minutes on
+# 持仓明细. The published 当前持仓 rows come from the live map during that
+# walk, so they need these addresses before the snapshot returns.
+_QUOTE_ADDRS: dict[str, list[int]] = {}
 
 
 def parse_quote(data: bytes, at: int) -> dict | None:
@@ -1215,10 +1220,32 @@ def _keep_quote(quotes: dict, quote: dict) -> None:
     bucket.append((rank, quote))
     bucket.sort(key=lambda item: item[0], reverse=True)
     del bucket[8:]
+    addr = quote.get("_addr") or 0
+    if addr:
+        _QUOTE_ADDRS[quote["instrument"]] = [item[1]["_addr"] for item in bucket if item[1].get("_addr")]
+
+
+def _bind_quote_addrs(pos: dict) -> None:
+    """Give a map row the quote copies found by the current scan."""
+    cached = list(_QUOTE_ADDRS.get(pos.get("instrument") or "") or [])
+    current = list(pos.get("_quote_addrs") or [])
+    single = pos.get("_quote") or 0
+    if single and single not in current:
+        current.insert(0, single)
+    if not cached and not current:
+        return
+    merged: list[int] = []
+    for addr in cached + current:
+        if addr and addr not in merged:
+            merged.append(addr)
+    pos["_quote_addrs"] = merged[:8]
+    if merged:
+        pos["_quote"] = merged[0]
 
 
 def _freshest_quote(handle, pos: dict) -> dict | None:
     """The quote copy whose clock is newest and whose last is on the tick."""
+    _bind_quote_addrs(pos)
     addrs = list(pos.get("_quote_addrs") or [])
     single = pos.get("_quote") or 0
     if single and single not in addrs:
@@ -1387,6 +1414,7 @@ _LOG_SCAN = 0.0
 _LOG_NEXT: dict[str, int] = {}
 _LOG_FILES: tuple[str, ...] = ()
 _LOG_CHECK = 0.0
+_LOG_LOCK = threading.RLock()
 
 
 def _monitor_logs() -> list[Path]:
@@ -1580,13 +1608,14 @@ def _logged_opens(force: bool = False) -> dict[tuple, tuple]:
     same lines a full reread would see.
     """
     global _LOG_CHECK
-    now = time.perf_counter()
-    if force or _LOG_STAMP is None or now - _LOG_CHECK >= 0.2:
-        _refresh_logged_opens()
-        # Stamp after the read. A refresh slower than the cache window used
-        # to expire immediately, so every position restatted the log folder.
-        _LOG_CHECK = time.perf_counter()
-    return _LOG_BOOK
+    with _LOG_LOCK:
+        now = time.perf_counter()
+        if force or _LOG_STAMP is None or now - _LOG_CHECK >= 0.2:
+            _refresh_logged_opens()
+            # Stamp after the read. A refresh slower than the cache window used
+            # to expire immediately, so every position restatted the log folder.
+            _LOG_CHECK = time.perf_counter()
+        return _LOG_BOOK
 
 
 def _position_closed(pos: dict) -> bool:
@@ -1595,28 +1624,32 @@ def _position_closed(pos: dict) -> bool:
     Ronghang drops it from 当前持仓. The old struct can still sit in memory
     with the previous size, which is the extra product on the desk.
     """
-    if _LOG_STAMP is None:
-        _logged_opens()
-    account = pos.get("account") or ""
-    inst = pos.get("instrument") or ""
-    side = pos.get("side") or ""
-    hedge = pos.get("hedge") or ""
-    if (account, inst, side, hedge) in _LOG_CLOSED:
+    with _LOG_LOCK:
+        if _LOG_STAMP is None:
+            _logged_opens()
+        account = pos.get("account") or ""
+        inst = pos.get("instrument") or ""
+        side = pos.get("side") or ""
+        hedge = pos.get("hedge") or ""
+        closed_keys = tuple(_LOG_CLOSED)
+        book_keys = tuple(_LOG_BOOK)
+    if (account, inst, side, hedge) in closed_keys:
         return True
-    open_side = [key for key in _LOG_BOOK if key[0] == account and key[1] == inst and key[2] == side and key[3]]
-    closed_side = [key for key in _LOG_CLOSED if key[0] == account and key[1] == inst and key[2] == side and key[3]]
+    open_side = [key for key in book_keys if key[0] == account and key[1] == inst and key[2] == side and key[3]]
+    closed_side = [key for key in closed_keys if key[0] == account and key[1] == inst and key[2] == side and key[3]]
     return bool(closed_side) and not open_side
 
 
 def _use_logged_opens(pos: dict) -> None:
     """Prefer the callback's two open prices when the position size still matches."""
-    book = _LOG_BOOK if _LOG_STAMP is not None else _logged_opens()
-    if not book:
-        return
-    key = (pos.get("account") or "", pos.get("instrument") or "", pos.get("side") or "", pos.get("hedge") or "")
-    row = book.get(key)
-    if row is None:
-        row = book.get((key[0], key[1], key[2], ""))
+    with _LOG_LOCK:
+        book = _LOG_BOOK if _LOG_STAMP is not None else _logged_opens()
+        if not book:
+            return
+        key = (pos.get("account") or "", pos.get("instrument") or "", pos.get("side") or "", pos.get("hedge") or "")
+        row = book.get(key)
+        if row is None:
+            row = book.get((key[0], key[1], key[2], ""))
     if row is None or row[2] != pos.get("volume"):
         return
     day, trade, logged_today, frozen = row[0], row[1], row[3], row[4]
@@ -3089,6 +3122,7 @@ def merge_live_positions(accounts: list[dict], positions: list[dict], virtual: l
             for field in _KEEP_FROM_OLD:
                 if pos.get(field) in (None, "", 0, 0.0, False) and old.get(field) not in (None, ""):
                     pos[field] = old[field]
+        _bind_quote_addrs(pos)
         if _position_closed(pos):
             continue
         reprice(pos)
@@ -3317,7 +3351,13 @@ def retick_positions(handle, positions: list[dict]) -> bool:
     for pos in positions:
         vol_ptr = pos.get("_vol_cell") or 0
         if not vol_ptr and not pos.get("_detail"):
-            # No grid cell and no detail. The snapshot price is the only one.
+            # Map rows still have a live quote even when the grid cell is gone.
+            quote = _freshest_quote(handle, pos)
+            if quote is not None:
+                pos["market_oi"] = quote["oi"]
+                pos["pre_settle"] = quote["pre_settle"]
+                pos["quote_last"] = quote["last"]
+                pos["_quote"] = quote["_addr"]
             reprice(pos)
             continue
         watched += 1
@@ -3328,11 +3368,11 @@ def retick_positions(handle, positions: list[dict]) -> bool:
             val = _read_cell(handle, pos.get("_val_cell") or 0)
             if vol is None or mar is None or not (0 < vol[0] <= 100000) or not (0 <= mar[1] < 1e12):
                 bad_pos += 1
-                continue
-            pos["volume"] = vol[0]
-            pos["margin"] = mar[1]
-            if val is not None and val[1] > 0:
-                cell_value = val[1]
+            else:
+                pos["volume"] = vol[0]
+                pos["margin"] = mar[1]
+                if val is not None and val[1] > 0:
+                    cell_value = val[1]
         quote = _freshest_quote(handle, pos)
         if quote is not None:
             pos["market_oi"] = quote["oi"]

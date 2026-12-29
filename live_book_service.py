@@ -2,9 +2,9 @@
 """Publish the trading server's Ronghang memory as the live desk book.
 
 This process reads the risk client on this machine. It keeps the latest
-snapshot on localhost, pushes that snapshot to the website gate, and serves
-the same book over HTTPS on this server. The phone reads that HTTPS book
-with the same login token as 量化交易.
+snapshot on localhost and serves that book over HTTPS on this server. A
+client downloads the book only when it asks. The phone reads that HTTPS
+book with the same login token as 量化交易.
 
 The last complete book is written to disk while the session is open. After
 the close, or when Ronghang comes back without 持仓, that recorded book is
@@ -27,10 +27,10 @@ import ssl
 import sys
 import threading
 import time
-import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
-from datetime import datetime, time as clock
+from datetime import date, datetime, time as clock, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -43,13 +43,18 @@ os.environ.setdefault("MOM_RONGHANG_CLIENT", r"C:\mom_trading\ronghang")
 
 import live_positions as lp  # noqa: E402
 import live_scan  # noqa: E402
+import radar  # noqa: E402
+
+try:
+    import signal_rules as _session_rules  # noqa: E402
+except ImportError:
+    _session_rules = None
 
 HOST = "127.0.0.1"
 PORT = 8772
 PUBLIC_HOST = "0.0.0.0"
 HTTPS_PORT = 443
 HTTP_PORT = 80
-GATE = "https://8.154.33.143/api/desk/quant/book/push"
 OPTION_URL = "https://8.154.33.143/ma/api/mom-analysis/option-positions"
 FUTURE_URL = "https://8.154.33.143/ma/api/mom-analysis/today-position-detail"
 EQUITY_URL = "https://8.154.33.143/ma/api/mom-analysis/equity-curve"
@@ -61,11 +66,16 @@ SECRET_FILE = HERE / "quant_gate.secret"
 CERT_FILE = HERE / "certs" / "fullchain.pem"
 KEY_FILE = HERE / "certs" / "privkey.pem"
 ACME_ROOT = HERE / "acme"
-PUSH_IDLE = 0.02
 STALE_AFTER = 180
 SAVE_EVERY = 5.0
+SLEEP_AFTER = 20.0
+HISTORY_KEEP = 8.0
+HISTORY_MAX = 120
+TICK_GZIP = 6
+RADAR_WAIT = 45.0
 
 _lock = threading.Lock()
+_history: list[dict] = []
 _saved_at = 0.0
 _https_server = None
 _https_stamp = None
@@ -76,7 +86,8 @@ _tick_key = None
 _tick_bytes = b""
 _contract_stamp = None
 _contract_bytes = b""
-PUSH_EVERY = 0.1
+_live_stamp = None
+_live_moved_at = 0.0
 _book = {
     "ok": False,
     "error": "服务器融航还没有数据",
@@ -162,14 +173,225 @@ def _incomplete_read(accounts: list, positions: list | None) -> bool:
     return not positions and _held_margin(accounts) > 1
 
 
-def _market_closed(now: datetime | None = None) -> bool:
+def _is_holiday(day: date) -> bool:
+    if _session_rules is None:
+        return False
+    closed = getattr(_session_rules, "_CLOSED", None)
+    return bool(closed) and day in closed
+
+
+def _calendar_closed(now: datetime | None = None) -> bool:
+    """Known shut windows. Night session after midnight stays open until 03:00."""
     now = now or datetime.now()
-    if now.weekday() >= 5:
-        return True
+    day = now.date()
     current = now.time()
-    if clock(15, 0) <= current < clock(21, 0):
+    weekday = day.weekday()
+    if weekday == 6:
         return True
-    return current < clock(9, 0)
+    if weekday == 5 and current >= clock(3, 0):
+        return True
+    if _is_holiday(day) and current >= clock(3, 0):
+        return True
+    tomorrow = day + timedelta(days=1)
+    if weekday < 5 and _is_holiday(tomorrow) and current >= clock(15, 5):
+        return True
+    if weekday < 5 and not _is_holiday(day) and clock(15, 5) <= current < clock(20, 55):
+        return True
+    if weekday < 5 and not _is_holiday(day) and clock(3, 0) <= current < clock(8, 55):
+        return True
+    return False
+
+
+def _ronghang_sleeping(now: float | None = None) -> bool:
+    """True when live Ronghang rows have stopped changing."""
+    if not _live_moved_at:
+        return False
+    return (now or time.time()) - _live_moved_at >= SLEEP_AFTER
+
+
+def _market_closed(now: datetime | None = None) -> bool:
+    return _calendar_closed(now) or _ronghang_sleeping()
+
+
+def _live_fingerprint(accounts: list, positions: list, fills: list, orders: list) -> tuple:
+    account_stamp = tuple(
+        (
+            row.get("account"),
+            row.get("equity"),
+            row.get("available"),
+            row.get("margin"),
+            row.get("pos"),
+        )
+        for row in accounts or []
+    )
+    position_stamp = tuple(
+        (
+            row.get("account"),
+            row.get("instrument"),
+            row.get("side") or row.get("direction"),
+            row.get("volume") or row.get("qty"),
+            row.get("last_price") or row.get("last") or row.get("price"),
+            row.get("day_pnl") if row.get("day_pnl") is not None else (row.get("pnl") or row.get("pos")),
+            row.get("trade_pnl"),
+            row.get("margin"),
+        )
+        for row in positions or []
+    )
+    return (account_stamp, position_stamp, len(fills or []), len(orders or []))
+
+
+def _refresh_closed_locked() -> None:
+    sleeping = _market_closed()
+    if sleeping and _complete(_book):
+        _book["closed"] = True
+        if _book.get("source") == "live":
+            _book["source"] = "recorded"
+    elif not sleeping and _live_moved_at and _book.get("source") != "settlement":
+        _book["closed"] = False
+        _book["source"] = "live"
+
+
+def _query(handler: BaseHTTPRequestHandler) -> dict:
+    return urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+
+
+def _request_as_of(handler: BaseHTTPRequestHandler) -> float:
+    raw = (_query(handler).get("as_of") or [""])[0]
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _request_delta(handler: BaseHTTPRequestHandler) -> bool:
+    raw = (_query(handler).get("delta") or [""])[0].strip().lower()
+    return raw in ("1", "true", "yes")
+
+
+def _request_group(handler: BaseHTTPRequestHandler) -> str:
+    raw = (_query(handler).get("group") or ["all"])[0].strip().lower()
+    return raw if raw in ("all", "rc", "rx") else "all"
+
+
+def _request_after(handler: BaseHTTPRequestHandler) -> int:
+    raw = (_query(handler).get("after") or ["0"])[0]
+    try:
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pos_key(row: dict) -> tuple[str, str, str, str]:
+    return (
+        str(row.get("account") or ""),
+        str(row.get("instrument") or ""),
+        str(row.get("side") or row.get("direction") or ""),
+        str(row.get("hedge") or ""),
+    )
+
+
+def _row_patch(before: dict | None, row: dict, identity: dict) -> dict | None:
+    if before is None:
+        return dict(row)
+    patch = dict(identity)
+    changed = False
+    for name, value in row.items():
+        if before.get(name) != value:
+            patch[name] = value
+            changed = True
+    return patch if changed else None
+
+
+def _remember_locked() -> None:
+    as_of = float(_book.get("as_of") or 0.0)
+    if not as_of or not _complete(_book):
+        return
+    if _history and abs(float(_history[-1]["as_of"]) - as_of) < 1e-9:
+        return
+    _history.append({
+        "as_of": as_of,
+        "accounts": {row.get("account"): dict(row) for row in _book.get("accounts") or []},
+        "positions": {_pos_key(row): dict(row) for row in _book.get("positions") or []},
+        "fills": list(_book.get("fills") or []),
+        "trades": list(_book.get("trades") or []),
+        "orders": list(_book.get("orders") or []),
+        "local_orders": list(_book.get("local_orders") or []),
+    })
+    cutoff = time.time() - HISTORY_KEEP
+    while len(_history) > 1 and (len(_history) > HISTORY_MAX or float(_history[0]["as_of"]) < cutoff):
+        _history.pop(0)
+
+
+def _delta_locked(want: float) -> dict | None:
+    base = None
+    for item in _history:
+        if abs(float(item["as_of"]) - want) < 1e-6:
+            base = item
+            break
+    if base is None or not _complete(_book):
+        return None
+    accounts = []
+    seen_accounts = set()
+    for row in _book.get("accounts") or []:
+        account = row.get("account")
+        seen_accounts.add(account)
+        patch = _row_patch(base["accounts"].get(account), row, {"account": account})
+        if patch:
+            accounts.append(patch)
+    gone_accounts = [account for account in base["accounts"] if account not in seen_accounts]
+    positions = []
+    seen_positions = set()
+    for row in _book.get("positions") or []:
+        key = _pos_key(row)
+        seen_positions.add(key)
+        patch = _row_patch(
+            base["positions"].get(key),
+            row,
+            {
+                "account": row.get("account"),
+                "instrument": row.get("instrument"),
+                "side": row.get("side"),
+                "hedge": row.get("hedge"),
+            },
+        )
+        if patch:
+            positions.append(patch)
+    gone = [
+        {"account": key[0], "instrument": key[1], "side": key[2], "hedge": key[3]}
+        for key in base["positions"]
+        if key not in seen_positions
+    ]
+    body = {
+        "ok": True,
+        "delta": True,
+        "closed": bool(_book.get("closed") or _market_closed()),
+        "as_of": float(_book.get("as_of") or 0.0),
+        "elapsed": float(_book.get("elapsed") or 0.0),
+        "source": _book.get("source") or "",
+        "accounts": accounts,
+        "positions": positions,
+    }
+    if gone:
+        body["gone"] = gone
+    if gone_accounts:
+        body["gone_accounts"] = gone_accounts
+    for name in ("fills", "trades", "orders", "local_orders"):
+        current = list(_book.get(name) or [])
+        if current != base[name]:
+            body[name] = current
+    return body
+
+
+def _unchanged_payload() -> dict:
+    with _lock:
+        _refresh_closed_locked()
+        return {
+            "ok": True,
+            "unchanged": True,
+            "closed": bool(_book.get("closed") or _market_closed()),
+            "as_of": float(_book.get("as_of") or 0.0),
+            "source": _book.get("source") or "",
+        }
 
 
 def _store_payload(book: dict) -> dict:
@@ -231,9 +453,10 @@ def _apply_recorded(payload: dict, source: str) -> None:
     _book["closed"] = True
     _book["source"] = source
     _book["trade_date"] = payload.get("trade_date") or ""
-    _book["as_of"] = time.time()
+    _book["as_of"] = float(payload.get("as_of") or payload.get("saved_at") or time.time())
     _book["host"] = socket.gethostname()
     _book.pop("error", None)
+    _remember_locked()
 
 
 def _restore_recorded() -> None:
@@ -335,6 +558,7 @@ def _keep_lists(payload: dict) -> None:
 
 
 def _merge(payload: dict) -> None:
+    global _live_stamp, _live_moved_at
     with _lock:
         if payload.get("accounts"):
             _book["accounts"] = payload["accounts"]
@@ -351,12 +575,44 @@ def _merge(payload: dict) -> None:
         if _book["accounts"] and (_book["have_snapshot"] or _book.get("positions")):
             _book["ok"] = True
             _book.pop("error", None)
-            _book["as_of"] = time.time()
-            _book["host"] = socket.gethostname()
+            stamp = _live_fingerprint(
+                _book.get("accounts") or [],
+                _book.get("positions") or [],
+                _book.get("fills") or [],
+                _book.get("orders") or [],
+            )
+            moved = stamp != _live_stamp
+            if moved:
+                _live_stamp = stamp
+                _live_moved_at = time.time()
+                # After 15:05 Ronghang still marks 持盈 to the settlement
+                # price. Freezing as_of here left the phone on the last
+                # daytime tick, so 合计 sat under the risk client.
+                _book["as_of"] = _live_moved_at
+                _book["host"] = socket.gethostname()
+            _refresh_closed_locked()
+            _remember_locked()
+
+
+def health_payload() -> dict:
+    body = snapshot()
+    return {
+        "ok": True,
+        "service": "live-book",
+        "host": socket.gethostname(),
+        "ready": bool(body.get("ok")),
+        "accounts": len(body.get("accounts") or []),
+        "positions": len(body.get("positions") or []),
+        "closed": bool(body.get("closed")),
+        "sleeping": _ronghang_sleeping(),
+        "source": body.get("source") or "",
+        "as_of": body.get("as_of") or 0,
+    }
 
 
 def snapshot(include_contracts: bool = True) -> dict:
     with _lock:
+        _refresh_closed_locked()
         body = dict(_book)
         if include_contracts:
             body["contracts"] = _plain_maps(_book.get("contracts") or {})
@@ -410,7 +666,7 @@ def packed_tick() -> tuple[bool, bytes]:
     with _pack_lock:
         if _tick_bytes and _tick_key == key:
             return bool(body.get("ok")), _tick_bytes
-    packed = _gzip_json(body, 1)
+    packed = _gzip_json(body, TICK_GZIP)
     with _pack_lock:
         _tick_key = key
         _tick_bytes = packed
@@ -482,7 +738,6 @@ def _scan_loop() -> None:
                     if _book.get("source") != "settlement":
                         _book["source"] = "recorded"
                     _book.pop("error", None)
-                    _book["as_of"] = time.time()
                 else:
                     _book["ok"] = False
                     _book["error"] = str(exc) or "服务器融航读取中断"
@@ -495,7 +750,6 @@ def _scan_loop() -> None:
                     if _book.get("source") != "settlement":
                         _book["source"] = "recorded"
                     _book.pop("error", None)
-                    _book["as_of"] = time.time()
                 else:
                     _book["ok"] = False
                     _book["error"] = "服务器融航读取中断"
@@ -514,15 +768,31 @@ def _contract_loop() -> None:
         time.sleep(600)
 
 
+def _radar_loop() -> None:
+    radar.start(STORE_DIR)
+    while True:
+        try:
+            body = snapshot(include_contracts=True)
+            if body.get("ok"):
+                radar.observe(body)
+        except Exception:
+            logging.exception("radar failed")
+        time.sleep(1.0)
+
+
 def _heartbeat_loop() -> None:
     # A full deal walk on this server can sit inside one memory region for
     # more than a minute. Keep the last full snapshot available while that runs.
     while True:
         time.sleep(5)
         with _lock:
+            _refresh_closed_locked()
+            if _book.get("closed"):
+                continue
             if _book.get("ok") and _book.get("accounts") and (_book.get("have_snapshot") or _book.get("positions")):
                 _book["as_of"] = time.time()
                 _book["host"] = socket.gethostname()
+                _remember_locked()
 
 
 def _fetch_json(url: str) -> dict:
@@ -765,6 +1035,7 @@ def _close_loop() -> None:
                             _book["as_of"] = time.time()
                             _book["host"] = socket.gethostname()
                             _book.pop("error", None)
+                            _remember_locked()
                             try:
                                 _write_store(CLOSE_PATH, _book)
                             except OSError:
@@ -773,40 +1044,6 @@ def _close_loop() -> None:
         except Exception:
             logging.exception("close book fallback failed")
         time.sleep(20)
-
-
-def _push_loop() -> None:
-    last_as_of = 0.0
-    last_push = 0.0
-    while True:
-        with _lock:
-            ready = bool(_book.get("ok") and _book.get("accounts"))
-            as_of = float(_book.get("as_of") or 0)
-        now = time.time()
-        if not ready or as_of == last_as_of or now - last_push < PUSH_EVERY:
-            time.sleep(PUSH_IDLE)
-            continue
-        body = snapshot()
-        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        packed = gzip.compress(raw, compresslevel=5)
-        request = urllib.request.Request(
-            GATE,
-            data=packed,
-            headers={
-                "Content-Type": "application/json",
-                "Content-Encoding": "gzip",
-                "Accept": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=12) as response:
-                response.read(4096)
-            last_as_of = as_of
-            last_push = time.time()
-        except Exception:
-            logging.info("book push failed: %s", traceback.format_exc().splitlines()[-1])
-            time.sleep(1)
 
 
 def _b64_decode(text: str) -> bytes:
@@ -846,6 +1083,7 @@ def _bearer(handler: BaseHTTPRequestHandler) -> str:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 70
 
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -870,32 +1108,44 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(packed)
 
+    def _send_book(self, tick: bool) -> None:
+        want = _request_as_of(self)
+        want_delta = tick and _request_delta(self)
+        with _lock:
+            _refresh_closed_locked()
+            current = float(_book.get("as_of") or 0.0)
+            ready = _complete(_book)
+            delta = _delta_locked(want) if want_delta and want and ready else None
+        if want and ready and abs(want - current) < 1e-6:
+            self._send(200, _unchanged_payload())
+            return
+        ok, packed = packed_tick() if tick else packed_book()
+        if delta is not None:
+            packed_delta = _gzip_json(delta, TICK_GZIP)
+            if len(packed_delta) < len(packed):
+                self._send_packed(200, packed_delta)
+                return
+        self._send_packed(200 if ok else 503, packed)
+
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         if path == "/api/health":
-            body = snapshot()
-            self._send(200, {
-                "ok": True,
-                "service": "live-book",
-                "host": socket.gethostname(),
-                "ready": bool(body.get("ok")),
-                "accounts": len(body.get("accounts") or []),
-                "positions": len(body.get("positions") or []),
-                "closed": bool(body.get("closed")),
-                "source": body.get("source") or "",
-                "as_of": body.get("as_of") or 0,
-            })
+            self._send(200, health_payload())
             return
         if path in ("/api/book", "/book"):
-            ok, packed = packed_book()
-            self._send_packed(200 if ok else 503, packed)
+            self._send_book(tick=False)
             return
         if path in ("/api/tick", "/tick"):
-            ok, packed = packed_tick()
-            self._send_packed(200 if ok else 503, packed)
+            self._send_book(tick=True)
             return
         if path in ("/api/contracts", "/contracts"):
             self._send_packed(200, packed_contracts())
+            return
+        if path in ("/api/radar", "/radar"):
+            self._send(200, radar.payload(_request_group(self), _request_after(self)))
+            return
+        if path in ("/api/radar/wait", "/radar/wait"):
+            self._send(200, radar.wait_notify(_request_after(self), RADAR_WAIT))
             return
         self._send(404, {"ok": False, "error": "没有这个接口"})
 
@@ -903,21 +1153,33 @@ class Handler(BaseHTTPRequestHandler):
 class PublicHandler(Handler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
-        if path not in ("/api/book", "/book", "/api/tick", "/tick", "/api/contracts", "/contracts"):
+        allowed = (
+            "/api/health", "/health",
+            "/api/book", "/book", "/api/tick", "/tick", "/api/contracts", "/contracts",
+            "/api/radar", "/radar", "/api/radar/wait", "/radar/wait",
+        )
+        if path not in allowed:
             self._send(404, {"ok": False, "error": "没有这个接口"})
             return
         if not _token_ok(_bearer(self)):
             self._send(401, {"ok": False, "error": "请重新登录"})
             return
+        if path in ("/api/health", "/health"):
+            self._send(200, health_payload())
+            return
         if path in ("/api/contracts", "/contracts"):
             self._send_packed(200, packed_contracts())
             return
-        if path in ("/api/tick", "/tick"):
-            ok, packed = packed_tick()
-            self._send_packed(200 if ok else 503, packed)
+        if path in ("/api/radar", "/radar"):
+            self._send(200, radar.payload(_request_group(self), _request_after(self)))
             return
-        ok, packed = packed_book()
-        self._send_packed(200 if ok else 503, packed)
+        if path in ("/api/radar/wait", "/radar/wait"):
+            self._send(200, radar.wait_notify(_request_after(self), RADAR_WAIT))
+            return
+        if path in ("/api/tick", "/tick"):
+            self._send_book(tick=True)
+            return
+        self._send_book(tick=False)
 
 
 class AcmeHandler(BaseHTTPRequestHandler):
@@ -955,12 +1217,37 @@ def _cert_stamp():
         return None
 
 
+class BookHTTPSServer(ThreadingHTTPServer):
+    """Accept TCP first, then finish TLS in the worker thread.
+
+    Wrapping the listening socket makes accept() wait for the TLS handshake.
+    A stalled client then fills the small listen queue, and Windows refuses
+    every later connection to port 443.
+    """
+
+    request_queue_size = 64
+    daemon_threads = True
+
+    def __init__(self, server_address, handler, context: ssl.SSLContext):
+        self.context = context
+        super().__init__(server_address, handler)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            request.settimeout(70)
+            request = self.context.wrap_socket(request, server_side=True)
+            request.settimeout(70)
+        except Exception:
+            self.shutdown_request(request)
+            return
+        super().process_request_thread(request, client_address)
+
+
 def _start_https() -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((PUBLIC_HOST, HTTPS_PORT), PublicHandler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(str(CERT_FILE), str(KEY_FILE))
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server = BookHTTPSServer((PUBLIC_HOST, HTTPS_PORT), PublicHandler, context)
     threading.Thread(target=server.serve_forever, name="https", daemon=True).start()
     return server
 
@@ -1002,9 +1289,9 @@ def main() -> None:
     _restore_recorded()
     threading.Thread(target=_scan_loop, name="scan", daemon=True).start()
     threading.Thread(target=_contract_loop, name="contracts", daemon=True).start()
+    threading.Thread(target=_radar_loop, name="radar", daemon=True).start()
     threading.Thread(target=_heartbeat_loop, name="heartbeat", daemon=True).start()
     threading.Thread(target=_close_loop, name="close", daemon=True).start()
-    threading.Thread(target=_push_loop, name="push", daemon=True).start()
     threading.Thread(target=_pack_loop, name="pack", daemon=True).start()
     threading.Thread(target=_persist_loop, name="persist", daemon=True).start()
     threading.Thread(target=_http_loop, name="acme", daemon=True).start()

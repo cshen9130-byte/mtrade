@@ -88,6 +88,140 @@
     ctx.textAlign = "left";
   }
 
+  function lineValue(point) {
+    if (!point || point.y == null || !isFinite(point.y)) return null;
+    return Number(point.y);
+  }
+
+  function drawLineInspect(canvas, box, spec, layout) {
+    const index = canvas._inspectIndex;
+    if (index == null || !layout || layout.pointsN < 1) return;
+    const ctx = box.ctx;
+    const colors = box.colors;
+    const pad = layout.pad;
+    const plotW = layout.plotW;
+    const plotH = layout.plotH;
+    const n = layout.pointsN;
+    const at = Math.max(0, Math.min(n - 1, index));
+    const x = pad.l + (n <= 1 ? 0 : at / (n - 1) * plotW);
+    function yOf(value) { return pad.t + (1 - (value - layout.min) / (layout.max - layout.min)) * plotH; }
+    ctx.strokeStyle = colors.muted;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, pad.t);
+    ctx.lineTo(x, pad.t + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const rows = [];
+    (spec.series || []).forEach(function (item) {
+      if (item.tip === false) return;
+      const value = lineValue((item.points || [])[at]);
+      if (value == null) return;
+      if (spec.kind === "pct" && value <= 0.5) return;
+      rows.push({ value: value, item: item });
+    });
+    rows.sort(function (a, b) { return b.value - a.value; });
+    const shown = spec.kind === "pct" ? rows.slice(0, 12) : rows;
+    shown.forEach(function (row) {
+      ctx.fillStyle = row.item.color || colors.teal;
+      ctx.beginPath();
+      ctx.arc(x, yOf(row.value), 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = colors.panel;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    });
+    const axis = spec.axisLabels || [];
+    const header = axis[at] != null ? String(axis[at]) : "";
+    const digits = spec.kind === "pct" ? 2 : (spec.digits == null ? 1 : spec.digits);
+    const lines = [header];
+    shown.forEach(function (row) {
+      const name = row.item.name || row.item.legendName || "";
+      const text = spec.kind === "pct" ? row.value.toFixed(2) + "%" : row.value.toFixed(digits);
+      lines.push(name + "  " + text);
+    });
+    if (lines.length === 1 && !header) return;
+    ctx.font = "11px Microsoft YaHei, sans-serif";
+    let textW = 0;
+    lines.forEach(function (line) { textW = Math.max(textW, ctx.measureText(line).width); });
+    const lineH = 15;
+    const tipW = Math.min(box.width - 8, textW + 22);
+    const tipH = lineH * lines.length + 8;
+    let tipX = (canvas._inspectX == null ? x : canvas._inspectX) + 14;
+    let tipY = (canvas._inspectY == null ? pad.t + 8 : canvas._inspectY) + 14;
+    if (tipX + tipW > box.width - 4) tipX = (canvas._inspectX == null ? x : canvas._inspectX) - tipW - 14;
+    if (tipY + tipH > box.height - 4) tipY = (canvas._inspectY == null ? pad.t + 8 : canvas._inspectY) - tipH - 14;
+    tipX = Math.max(4, Math.min(tipX, box.width - tipW - 4));
+    tipY = Math.max(4, Math.min(tipY, box.height - tipH - 4));
+    ctx.fillStyle = colors.panel;
+    ctx.strokeStyle = colors.line;
+    ctx.globalAlpha = 0.96;
+    ctx.fillRect(tipX, tipY, tipW, tipH);
+    ctx.globalAlpha = 1;
+    ctx.strokeRect(tipX, tipY, tipW, tipH);
+    lines.forEach(function (line, row) {
+      if (row === 0) {
+        ctx.fillStyle = colors.muted;
+        ctx.font = "11px Microsoft YaHei, sans-serif";
+        ctx.fillText(line, tipX + 8, tipY + 14);
+        return;
+      }
+      const item = shown[row - 1].item;
+      ctx.fillStyle = item.color || colors.teal;
+      ctx.fillRect(tipX + 8, tipY + 6 + row * lineH, 8, 3);
+      ctx.fillStyle = colors.ink;
+      ctx.font = "11px Microsoft YaHei, sans-serif";
+      ctx.fillText(line, tipX + 20, tipY + 14 + row * lineH);
+    });
+  }
+
+  function hideInspect(canvas) {
+    if (!canvas || canvas._inspectIndex == null) return;
+    canvas._inspectIndex = null;
+    canvas._inspectX = null;
+    canvas._inspectY = null;
+    if (canvas._lineSpec) lines(canvas, canvas._lineSpec);
+  }
+
+  function bindInspect(canvas) {
+    if (!canvas || canvas.getAttribute("data-inspect") === "1") return;
+    canvas.setAttribute("data-inspect", "1");
+    canvas.style.touchAction = "pan-y";
+    function locate(event) {
+      const layout = canvas._lineLayout;
+      if (!layout || !layout.pointsN) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const ratio = layout.pointsN <= 1 ? 0 : (x - layout.pad.l) / Math.max(layout.plotW, 1);
+      const index = Math.max(0, Math.min(layout.pointsN - 1, Math.round(ratio * (layout.pointsN - 1))));
+      canvas._inspectIndex = index;
+      canvas._inspectX = x;
+      canvas._inspectY = y;
+      if (canvas._lineSpec) lines(canvas, canvas._lineSpec);
+    }
+    canvas.addEventListener("pointerdown", function (event) {
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      document.querySelectorAll("canvas[data-inspect='1']").forEach(function (other) {
+        if (other !== canvas) hideInspect(other);
+      });
+      try { canvas.setPointerCapture(event.pointerId); } catch (exc) {}
+      locate(event);
+    });
+    canvas.addEventListener("pointermove", function (event) {
+      if (event.pointerType === "mouse" || canvas.hasPointerCapture(event.pointerId)) locate(event);
+    });
+    canvas.addEventListener("pointerup", function (event) {
+      if (event.pointerType === "mouse") return;
+      canvas._inspectX = null;
+      canvas._inspectY = null;
+      if (canvas._lineSpec) lines(canvas, canvas._lineSpec);
+    });
+    canvas.addEventListener("pointerleave", function (event) {
+      if (event.pointerType === "mouse") hideInspect(canvas);
+    });
+  }
+
   const pieScroll = {};
 
   function pie(canvas, title, slices, options) {
@@ -251,6 +385,22 @@
     const box = setup(canvas, height);
     const ctx = box.ctx;
     const colors = box.colors;
+    const legend = spec.legend || [];
+    let legendW = 0;
+    if (legend.length) {
+      ctx.font = "11px Microsoft YaHei, sans-serif";
+      legend.forEach(function (item) {
+        legendW += 14 + ctx.measureText(item[0]).width + 12;
+      });
+    }
+    let titleW = 0;
+    if (spec.title) {
+      ctx.font = "bold 12px Microsoft YaHei, sans-serif";
+      titleW = ctx.measureText(spec.title).width;
+    }
+    const legendBesideTitle = !!(spec.title && legend.length && 8 + titleW + 24 + legendW <= box.width - 8);
+    const legendBelowTitle = !!(legend.length && (!spec.title || !legendBesideTitle));
+    const headerBottom = legendBelowTitle ? (spec.title ? 40 : 22) : (spec.title || legend.length ? 22 : 6);
     if (spec.title) {
       ctx.fillStyle = colors.ink;
       ctx.font = "bold 12px Microsoft YaHei, sans-serif";
@@ -266,16 +416,21 @@
     });
     let low = signed ? Math.min(0, Math.min.apply(null, values)) : 0;
     let high = Math.max(0, Math.max.apply(null, values.concat([0])));
+    const dataHigh = high;
     const span = high - low || 1;
-    high += span * 0.22;
-    if (low < 0) low -= span * 0.16;
     const left = 46;
     const right = 8;
-    const top = spec.title ? 28 : 10;
+    const showLabels = count <= 12;
+    const labelLines = showLabels ? Math.max(series.length, 1) : 0;
+    const labelNeed = labelLines * 12 + 6;
+    const top = headerBottom + 8;
     const longest = categories.reduce(function (best, text) { return Math.max(best, String(text).length); }, 0);
     const bottom = longest > 4 ? 58 : 36;
     const plotW = Math.max(box.width - left - right, 1);
     const plotH = Math.max(box.height - top - bottom, 1);
+    const room = Math.max(plotH - labelNeed, 1);
+    high += Math.max(span * 0.16, labelNeed * Math.max(dataHigh - low, span) / room);
+    if (low < 0) low -= Math.max(span * 0.16, labelNeed * Math.max(0 - low, span) / room);
     const slot = plotW / count;
     function yOf(value) { return top + (high - value) / (high - low) * plotH; }
     ticks(low, high).forEach(function (tick) {
@@ -296,6 +451,7 @@
     const groups = series.length;
     const barW = Math.min(22, Math.max(slot * 0.7 / groups, 2));
     const zero = yOf(0);
+    const labelJobs = [];
     categories.forEach(function (label, index) {
       const center = left + slot * (index + 0.5);
       series.forEach(function (item, seriesIndex) {
@@ -308,13 +464,9 @@
         if (!color) color = value > 0 ? colors.up : value < 0 ? colors.dn : colors.muted;
         ctx.fillStyle = color;
         ctx.fillRect(x - barW / 2, Math.min(zero, tip), barW, Math.max(Math.abs(tip - zero), 1));
-        if (count <= 12 && value) {
-          ctx.fillStyle = colors.ink;
-          ctx.font = "10px Microsoft YaHei, sans-serif";
-          ctx.textAlign = "center";
+        if (showLabels && value) {
           const text = item.labels ? item.labels[index] : (spec.axis ? spec.axis(value) : axisMoney(value));
-          ctx.fillText(text, x, value > 0 ? tip - 4 : tip + 12);
-          ctx.textAlign = "left";
+          labelJobs.push({ x: x, tip: tip, value: value, text: String(text || "") });
         }
       });
       ctx.save();
@@ -326,14 +478,51 @@
       ctx.fillText(String(label), 0, longest > 4 ? 0 : 10);
       ctx.restore();
     });
-    if (spec.legend && spec.legend.length) {
-      let x = left;
-      spec.legend.forEach(function (item) {
+    if (labelJobs.length) {
+      ctx.fillStyle = colors.ink;
+      ctx.font = "10px Microsoft YaHei, sans-serif";
+      ctx.textAlign = "center";
+      const placed = [];
+      labelJobs.sort(function (a, b) {
+        const ay = a.value > 0 ? a.tip : -a.tip;
+        const by = b.value > 0 ? b.tip : -b.tip;
+        return ay - by;
+      });
+      labelJobs.forEach(function (job) {
+        const width = ctx.measureText(job.text).width;
+        let x = job.x;
+        let y = job.value > 0 ? job.tip - 4 : job.tip + 12;
+        const hits = function () {
+          return placed.some(function (box) {
+            return Math.abs(box.x - x) < (box.w + width) / 2 + 2 && Math.abs(box.y - y) < 11;
+          });
+        };
+        let guard = 0;
+        while (hits() && guard < 8) {
+          y += job.value > 0 ? -12 : 12;
+          guard += 1;
+        }
+        if (job.value > 0 && y < headerBottom + 11) y = headerBottom + 11;
+        if (job.value < 0 && y > top + plotH - 2) y = top + plotH - 2;
+        guard = 0;
+        while (hits() && guard < 6) {
+          x += job.x >= left + plotW / 2 ? -6 : 6;
+          guard += 1;
+        }
+        ctx.fillText(job.text, x, y);
+        placed.push({ x: x, y: y, w: width });
+      });
+      ctx.textAlign = "left";
+    }
+    if (legend.length) {
+      let x = legendBesideTitle ? box.width - 8 - legendW : (legendBelowTitle && spec.title ? 8 : left);
+      const y = legendBelowTitle && spec.title ? 26 : 8;
+      legend.forEach(function (item) {
         ctx.fillStyle = item[1];
-        ctx.fillRect(x, 8, 10, 10);
+        ctx.fillRect(x, y, 10, 10);
         ctx.fillStyle = colors.ink;
         ctx.font = "11px Microsoft YaHei, sans-serif";
-        ctx.fillText(item[0], x + 14, 17);
+        ctx.fillText(item[0], x + 14, y + 9);
         x += 14 + ctx.measureText(item[0]).width + 12;
       });
     }
@@ -341,6 +530,7 @@
 
   function lines(canvas, spec) {
     spec = spec || {};
+    canvas._lineSpec = spec;
     const series = spec.series || [];
     const height = spec.height || canvas.clientHeight || 220;
     const box = setup(canvas, height);
@@ -367,6 +557,7 @@
       pointsN = Math.max(pointsN, (item.points || []).length);
     });
     if (!count) {
+      canvas._lineLayout = null;
       empty(ctx, box.width, box.height, spec.empty || "还没有曲线", colors);
       return;
     }
@@ -470,6 +661,7 @@
       lx += 18 + ctx.measureText(name).width + 10;
       if (lx > box.width - 80) { lx = 8; ly += 14; }
     });
+    canvas._lineLayout = { pad: pad, plotW: plotW, plotH: plotH, pointsN: pointsN, min: min, max: max };
     if (spec.cursor != null && pointsN > 1) {
       const ratio = spec.cursor <= 1 ? spec.cursor : spec.cursor / (pointsN - 1);
       const x = pad.l + Math.max(0, Math.min(1, ratio)) * plotW;
@@ -481,6 +673,7 @@
       ctx.stroke();
       ctx.setLineDash([]);
     }
+    if (spec.inspect) drawLineInspect(canvas, box, spec, canvas._lineLayout);
   }
 
   function payoff(canvas, book) {
@@ -715,6 +908,8 @@
     sandboxBars: sandboxBars,
     vBars: vBars,
     lines: lines,
+    bindInspect: bindInspect,
+    hideInspect: hideInspect,
     payoff: payoff,
     greeks: greeks,
     LONG_COLOR: LONG_COLOR,

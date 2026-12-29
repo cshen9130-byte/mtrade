@@ -148,9 +148,23 @@ button.switch.on { background: var(--teal); color: #fff; border-color: var(--tea
   border-color: transparent;
   font-size: 12px;
 }
+.account-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .account-tools input {
+  flex: 1;
+  min-width: 0;
   min-height: 38px;
   padding: 8px 12px;
+}
+#accounts-only-btn {
+  flex: none;
+  min-height: 38px;
+  padding: 8px 10px;
+  white-space: nowrap;
+  font-size: 13px;
 }
 .group-pick {
   display: flex;
@@ -235,7 +249,7 @@ button.switch.on { background: var(--teal); color: #fff; border-color: var(--tea
   gap: 8px;
   flex-wrap: wrap;
 }
-.tabs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
+.tabs { flex: none; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; touch-action: pan-x pan-y; }
 .tabs button, .accounts button { flex: 1; min-width: 72px; white-space: nowrap; }
 .tabs button { flex: none; }
 .filters input, .filters select { flex: 1; min-width: 120px; }
@@ -391,15 +405,19 @@ body.dark .run.picked { background: var(--panel); }
 }
 .table-wrap {
   overflow-x: auto;
-  overflow-y: auto;
+  overflow-y: hidden;
   max-width: 100%;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 14px;
   box-shadow: var(--shadow);
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior: contain;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
   touch-action: pan-x pan-y;
+}
+.table-wrap.can-scroll-y {
+  overflow-y: auto;
 }
 table.grid {
   width: max-content;
@@ -439,13 +457,23 @@ table.grid tr.picked { background: var(--pick); }
 table.grid.pickable tbody tr { cursor: pointer; }
 #main-accounts .table-wrap { max-height: 30vh; }
 #main-body .table-wrap { max-height: 28vh; }
-.main-detail-bar {
+.main-tabbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
-.main-detail-bar .summary { flex: 1; min-width: 0; }
+.main-tabbar .tabs {
+  flex: 1;
+  min-width: 0;
+}
+#main-all {
+  flex: none;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  background: var(--panel);
+}
 #main-all.active { background: var(--teal); color: #fff; border-color: var(--teal); }
 table.grid tr.warn { background: #fff7ed; }
 table.grid tr.danger { background: #fef2f2; }
@@ -455,7 +483,7 @@ table.grid td.empty { text-align: center; color: var(--muted); padding: 28px 8px
 .chart.pie { height: 280px; }
 .chart.payoff { height: 300px; }
 .chart.sandbox { height: auto; min-height: 120px; border: 0; border-radius: 0; }
-.sandbox-panel { padding: 0; overflow: auto; max-height: 62vh; }
+.sandbox-panel { padding: 0; overflow: auto; max-height: 62vh; overscroll-behavior: auto; }
 .pies { display: flex; flex-direction: column; gap: 10px; }
 .charts { display: flex; flex-direction: column; gap: 10px; }
 .filters button {
@@ -632,8 +660,42 @@ body.fold .chart.payoff { height: 340px; }
 body.fold .var-split { grid-template-columns: 1fr; }
 body.fold .pies { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 body.fold .sandbox-panel { max-height: 70vh; }
-.chart-scroll { overflow-x: auto; }
+.chart-scroll { overflow-x: auto; overflow-y: hidden; touch-action: pan-x pan-y; overscroll-behavior-x: contain; }
 .chart-scroll .chart { min-width: 720px; }
+.chart-card { position: relative; }
+.chart-card-head {
+  display: flex;
+  justify-content: flex-end;
+  margin: -4px 0 4px;
+}
+.chart-full-btn {
+  min-height: 28px;
+  min-width: 44px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bar);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+}
+.chart-card canvas[data-inspect] { touch-action: pan-y; }
+body.chart-focus { overflow: hidden; }
+body.chart-focus .chart-card.chart-full {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  margin: 0;
+  border-radius: 0;
+  padding: calc(10px + var(--safe-top)) 8px calc(10px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+}
+body.chart-focus .chart-card.chart-full canvas.chart {
+  flex: 1;
+  width: 100%;
+  height: calc(100vh - 56px - var(--safe-top) - var(--safe-bottom)) !important;
+}
 body.fold table.grid { font-size: 14px; }
 body.fold #main-accounts .table-wrap,
 body.fold #main-body .table-wrap {
@@ -666,3 +728,64 @@ body.focus.fold #workspace { padding: 8px 10px 12px; }
 body.focus.fold #main-accounts .table-wrap,
 body.focus.fold #main-body .table-wrap { max-height: 100%; }
 body.focus .notice { left: 12px; }
+body.accounts-only .drawer,
+body.accounts-only .drawer-mask,
+body.accounts-only .bottom-nav,
+body.accounts-only .group-pick,
+body.accounts-only .brand-meta,
+body.accounts-only .menu-btn,
+body.accounts-only #focus-btn,
+body.accounts-only #main-summary,
+body.accounts-only .account-tools input,
+body.accounts-only #main-caption,
+body.accounts-only .main-tabbar,
+body.accounts-only #main-body { display: none !important; }
+body.accounts-only,
+body.accounts-only #app {
+  height: 100vh;
+  min-height: 100vh;
+  overflow: hidden;
+}
+body.accounts-only #app {
+  display: flex;
+  flex-direction: column;
+}
+body.accounts-only .top {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: calc(6px + var(--safe-top)) 10px 8px;
+  flex: none;
+}
+body.accounts-only #workspace {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 8px 8px calc(8px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+}
+body.accounts-only .view[data-view="main"] {
+  flex: 1;
+  min-height: 0;
+  gap: 8px;
+}
+body.accounts-only .account-tools { justify-content: flex-end; }
+body.accounts-only #main-accounts {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+body.accounts-only #main-accounts .table-wrap {
+  flex: 1;
+  max-height: none;
+  min-height: 0;
+  height: 100%;
+}
+body.accounts-only .notice { left: 12px; bottom: calc(12px + var(--safe-bottom)); }
+body.accounts-only.fold #app {
+  grid-template-columns: 1fr;
+}
+body.accounts-only.fold .top,
+body.accounts-only.fold #workspace { grid-column: 1; }
+body.accounts-only.fold #workspace { padding: 8px 10px calc(8px + var(--safe-bottom)); }
+body.accounts-only.fold #main-accounts { flex: 1 1 0; }

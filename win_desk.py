@@ -6449,13 +6449,36 @@ class Desk(tk.Tk):
     def _scan_server(self) -> None:
         last_error = ""
         last_as_of = 0.0
+        holding_close = False
         while not self._stop.is_set() and self._source == desk_source.SERVER:
             started = time.perf_counter()
+            if holding_close:
+                health = desk_source.fetch_health()
+                if self._stop.is_set() or self._source != desk_source.SERVER:
+                    return
+                if health.get("ok"):
+                    health_as_of = float(health.get("as_of") or 0)
+                    if health.get("closed") and (not health_as_of or abs(health_as_of - last_as_of) < 1e-6):
+                        pause = 60.0 - (time.perf_counter() - started)
+                        if pause > 0:
+                            time.sleep(pause)
+                        continue
+                    holding_close = False
+                else:
+                    pause = 60.0 - (time.perf_counter() - started)
+                    if pause > 0:
+                        time.sleep(pause)
+                    continue
             payload = desk_source.fetch_book()
             elapsed = time.perf_counter() - started
             if self._stop.is_set() or self._source != desk_source.SERVER:
                 return
-            if payload.get("ok") and payload.get("accounts"):
+            if payload.get("ok") and payload.get("unchanged"):
+                last_error = ""
+                as_of = float(payload.get("as_of") or 0)
+                if as_of:
+                    last_as_of = as_of
+            elif payload.get("ok") and payload.get("accounts"):
                 last_error = ""
                 as_of = float(payload.get("as_of") or 0)
                 if not as_of or as_of != last_as_of:
@@ -6477,7 +6500,8 @@ class Desk(tk.Tk):
                 if error != last_error:
                     last_error = error
                     self._queue.put(("err", error[:240]))
-            pause = 0.02 - (time.perf_counter() - started)
+            holding_close = bool(payload.get("ok") and payload.get("closed") and last_as_of)
+            pause = (60.0 if holding_close else 0.10) - (time.perf_counter() - started)
             if pause > 0:
                 time.sleep(pause)
 

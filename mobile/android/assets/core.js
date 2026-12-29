@@ -3,7 +3,9 @@
   const AUTH_URL = "https://8.154.33.143/api/auth/login";
   const QUANT_API = "https://8.154.33.143/api/desk/quant";
   const BOOK_API = "https://47.102.251.152/api/tick";
+  const HEALTH_API = "https://47.102.251.152/api/health";
   const CONTRACT_API = "https://47.102.251.152/api/contracts";
+  const RADAR_API = "https://47.102.251.152/api/radar";
   const SITE = "https://8.154.33.143";
   const TRADING_HOST = "izu599vtldpfiiz";
   const OPTION_RE = /^[A-Za-z]{1,3}\d{3,4}(?:[CP]\d+|-[CP]-\d+)$/;
@@ -194,7 +196,42 @@
 
   async function bookGet() {
     if (!state.token) return { ok: false, error: "请重新登录" };
-    const result = await request("GET", BOOK_API, {
+    const asOf = root.MomBook && root.MomBook.state ? Number(root.MomBook.state.asOf) || 0 : 0;
+    const ready = root.MomBook && root.MomBook.state && (root.MomBook.state.accounts || []).length;
+    const url = BOOK_API + "?delta=1" + (asOf && ready ? "&as_of=" + encodeURIComponent(String(asOf)) : "");
+    const result = await request("GET", url, {
+      Authorization: "Bearer " + state.token,
+      Accept: "application/json",
+    }, "");
+    const payload = parseBody(result.body);
+    if (result.status === 401) {
+      onAuthLost();
+      return { ok: false, error: "请重新登录" };
+    }
+    if (!result.status) return { ok: false, error: payload.error || "交易服务器没连上" };
+    return payload;
+  }
+
+  async function radarGet(group, after) {
+    if (!state.token) return { ok: false, error: "请重新登录" };
+    const url = RADAR_API + "?group=" + encodeURIComponent(group || "all")
+      + "&after=" + encodeURIComponent(String(after || 0));
+    const result = await request("GET", url, {
+      Authorization: "Bearer " + state.token,
+      Accept: "application/json",
+    }, "");
+    const payload = parseBody(result.body);
+    if (result.status === 401) {
+      onAuthLost();
+      return { ok: false, error: "请重新登录" };
+    }
+    if (!result.status) return { ok: false, error: payload.error || "交易服务器没连上" };
+    return payload;
+  }
+
+  async function healthGet() {
+    if (!state.token) return { ok: false, error: "请重新登录" };
+    const result = await request("GET", HEALTH_API, {
       Authorization: "Bearer " + state.token,
       Accept: "application/json",
     }, "");
@@ -399,6 +436,23 @@
     }).map(function (item) { return item.row; });
   }
 
+  function syncWrapScroll(wrap) {
+    if (!wrap) return;
+    wrap.classList.toggle("can-scroll-y", wrap.scrollHeight - wrap.clientHeight > 2);
+  }
+
+  function pageScroller(from) {
+    let node = from && from.parentElement;
+    while (node && node !== document.body && node !== document.documentElement) {
+      const overflowY = window.getComputedStyle(node).overflowY;
+      if ((overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") && node.scrollHeight - node.clientHeight > 2) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
   function bindWrap(wrap) {
     if (!wrap || wrap.dataset.bound === "1") return;
     wrap.dataset.bound = "1";
@@ -418,6 +472,112 @@
     wrap.addEventListener("pointercancel", release);
     window.addEventListener("pointerup", release);
     window.addEventListener("touchend", release, { passive: true });
+    bindPageScroll(wrap);
+    syncWrapScroll(wrap);
+    if (window.ResizeObserver) {
+      const observer = new ResizeObserver(function () { syncWrapScroll(wrap); });
+      observer.observe(wrap);
+      if (wrap.firstElementChild) observer.observe(wrap.firstElementChild);
+    }
+  }
+
+  function bindPageScroll(wrap) {
+    let startX = 0;
+    let startY = 0;
+    let lastY = 0;
+    let lastT = 0;
+    let axis = "";
+    let parent = null;
+    let parentOrigin = 0;
+    let forwardY = 0;
+    let forwardParent = 0;
+    let forwarding = false;
+    let parentMoved = false;
+    let velocity = 0;
+    let flingId = 0;
+
+    function stopFling() {
+      if (flingId) {
+        cancelAnimationFrame(flingId);
+        flingId = 0;
+      }
+    }
+
+    function atTop() { return wrap.scrollTop <= 1; }
+    function atBottom() { return wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 1; }
+
+    wrap.addEventListener("touchstart", function (event) {
+      if (!event.touches || !event.touches[0]) return;
+      stopFling();
+      const touch = event.touches[0];
+      startX = touch.clientX;
+      startY = lastY = touch.clientY;
+      lastT = Date.now();
+      axis = "";
+      parent = pageScroller(wrap);
+      parentOrigin = parent ? parent.scrollTop : 0;
+      forwarding = false;
+      parentMoved = false;
+      velocity = 0;
+      syncWrapScroll(wrap);
+    }, { passive: true });
+
+    wrap.addEventListener("touchmove", function (event) {
+      if (!event.touches || !event.touches[0] || !parent) return;
+      const touch = event.touches[0];
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+      if (!axis && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
+        axis = Math.abs(dy) >= Math.abs(dx) ? "y" : "x";
+      }
+      const now = Date.now();
+      const dt = Math.max(1, now - lastT);
+      velocity = (lastY - touch.clientY) / dt;
+      lastY = touch.clientY;
+      lastT = now;
+      if (axis !== "y") return;
+      if (!forwarding && Math.abs(parent.scrollTop - parentOrigin) > 1) parentMoved = true;
+      const canY = wrap.classList.contains("can-scroll-y");
+      const towardTop = dy > 0;
+      const towardBottom = dy < 0;
+      const trapped = !canY || (towardTop && atTop()) || (towardBottom && atBottom());
+      if (!trapped) {
+        forwarding = false;
+        parentOrigin = parent.scrollTop;
+        return;
+      }
+      if (parentMoved) return;
+      if (!forwarding) {
+        forwarding = true;
+        forwardY = touch.clientY;
+        forwardParent = parent.scrollTop;
+      }
+      parent.scrollTop = forwardParent - (touch.clientY - forwardY);
+      wrap.dataset.scrolled = String(Date.now());
+    }, { passive: true });
+
+    function endForward() {
+      if (!forwarding || parentMoved || !parent) {
+        forwarding = false;
+        return;
+      }
+      forwarding = false;
+      let speed = velocity * 16;
+      if (Math.abs(speed) < 0.4) return;
+      const step = function () {
+        speed *= 0.95;
+        parent.scrollTop += speed;
+        if (Math.abs(speed) < 0.4) {
+          flingId = 0;
+          return;
+        }
+        flingId = requestAnimationFrame(step);
+      };
+      flingId = requestAnimationFrame(step);
+    }
+
+    wrap.addEventListener("touchend", endForward, { passive: true });
+    wrap.addEventListener("touchcancel", function () { forwarding = false; stopFling(); }, { passive: true });
   }
 
   function tableHeld(host) {
@@ -503,7 +663,7 @@
 
   function table(host, columns, rows, options) {
     options = options || {};
-    if (!sortClick && tableHeld(host)) return;
+    if (!options.force && !sortClick && tableHeld(host)) return;
     const sortId = options.sortId || host.id || "";
     const sortable = options.sortable !== false && !!sortId;
     const sourceRows = rows;
@@ -554,6 +714,7 @@
     });
     paintBody(tableEl.querySelector("tbody"), columns, rows, options);
     paintFoot(tableEl, columns, rows, options);
+    syncWrapScroll(wrap);
     host._tableRows = sourceRows;
     host._tableOptions = options;
     if (options.revealKey) {
@@ -671,6 +832,7 @@
     QUANT_API: QUANT_API,
     BOOK_API: BOOK_API,
     CONTRACT_API: CONTRACT_API,
+    RADAR_API: RADAR_API,
     SITE: SITE,
     TRADING_HOST: TRADING_HOST,
     PROD_NAMES: PROD_NAMES,
@@ -686,6 +848,8 @@
     apiGet: apiGet,
     apiPost: apiPost,
     bookGet: bookGet,
+    healthGet: healthGet,
+    radarGet: radarGet,
     contractsGet: contractsGet,
     siteGet: siteGet,
     isTradingServer: isTradingServer,

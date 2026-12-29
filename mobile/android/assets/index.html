@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#b42318">
   <title>事件视界</title>
-  <link rel="stylesheet" href="app.css?v=28">
+  <link rel="stylesheet" href="app.css?v=34">
 </head>
 <body>
   <div id="login" class="screen">
@@ -55,13 +55,14 @@
         <p id="main-summary" class="summary"></p>
         <div class="account-tools">
           <input id="account-search" placeholder="搜账号，定位到该行" spellcheck="false" autocomplete="off">
+          <button id="accounts-only-btn" type="button">只看主表</button>
         </div>
         <div id="main-accounts"></div>
-        <div class="main-detail-bar">
-          <p id="main-caption" class="summary"></p>
+        <p id="main-caption" class="summary"></p>
+        <div class="main-tabbar">
           <button id="main-all" type="button">全部账户</button>
+          <nav class="tabs" id="main-tabs"></nav>
         </div>
-        <nav class="tabs" id="main-tabs"></nav>
         <div id="main-body"></div>
       </section>
 
@@ -122,14 +123,61 @@
       <section class="view hidden" data-view="mcr">
         <p id="mcr-summary" class="summary"></p>
         <div class="charts mcr-charts">
-          <div class="panel"><canvas id="mcr-day-prod" class="chart tall"></canvas></div>
-          <div class="panel"><canvas id="mcr-day-sector" class="chart tall"></canvas></div>
-          <div class="panel"><canvas id="mcr-min-prod" class="chart tall"></canvas></div>
-          <div class="panel"><canvas id="mcr-min-sector" class="chart tall"></canvas></div>
+          <div class="panel chart-card">
+            <div class="chart-card-head"><button type="button" class="chart-full-btn" data-chart="mcr-day-prod">全屏</button></div>
+            <canvas id="mcr-day-prod" class="chart tall"></canvas>
+          </div>
+          <div class="panel chart-card">
+            <div class="chart-card-head"><button type="button" class="chart-full-btn" data-chart="mcr-day-sector">全屏</button></div>
+            <canvas id="mcr-day-sector" class="chart tall"></canvas>
+          </div>
+          <div class="panel chart-card">
+            <div class="chart-card-head"><button type="button" class="chart-full-btn" data-chart="mcr-min-prod">全屏</button></div>
+            <canvas id="mcr-min-prod" class="chart tall"></canvas>
+          </div>
+          <div class="panel chart-card">
+            <div class="chart-card-head"><button type="button" class="chart-full-btn" data-chart="mcr-min-sector">全屏</button></div>
+            <canvas id="mcr-min-sector" class="chart tall"></canvas>
+          </div>
         </div>
         <div class="split">
           <div id="mcr-body"></div>
           <div id="mcr-sectors"></div>
+        </div>
+      </section>
+
+      <section class="view hidden" data-view="radar">
+        <p id="radar-summary" class="summary"></p>
+        <div class="panel">
+          <canvas id="radar-prod" class="chart tall"></canvas>
+        </div>
+        <div class="panel">
+          <canvas id="radar-sector" class="chart tall"></canvas>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>全部账户持仓</span>
+            <span class="filters" id="radar-order-mode">
+              <button type="button" data-mode="product" class="active">品种</button>
+              <button type="button" data-mode="account">账户</button>
+            </span>
+          </div>
+          <p class="muted small">按边际风险贡献从高到低。成交时间是该持仓最近一次开仓成交。点箭头展开该品种下的账户和合约，或该账户下的品种和合约。</p>
+          <div id="radar-orders"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><span>当前在预警线上</span></div>
+          <div id="radar-above"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><span>最近检测到的事件</span></div>
+          <p class="muted small">品种越过 30%/50%，板块越过 50%/65%，以及从线上回到线下。点一行看是哪个账户推动的。</p>
+          <div id="radar-events"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><span>这次变动的账户</span></div>
+          <p id="radar-detail" class="muted small"></p>
+          <div id="radar-accounts"></div>
         </div>
       </section>
 
@@ -328,6 +376,10 @@
           </div>
         </section>
         <section class="panel">
+          <div class="panel-head"><span>边际雷达</span></div>
+          <p class="muted small">品种或板块风贡越过预警线、回到线下，以及账户持仓变动推动这次越线时，服务器会记下事件。应用滑到后台后不再拉账本，只在服务器发现需要提醒的事件时通知手机。</p>
+        </section>
+        <section class="panel">
           <div class="panel-head"><span>更新</span></div>
           <p>当前版本 <b id="update-current">2.1.5</b></p>
           <p>服务器版本 <b id="update-remote">尚未检查</b></p>
@@ -362,13 +414,14 @@
   </div>
 
   <script src="signal.js?v=21"></script>
-  <script src="core.js?v=21"></script>
-  <script src="book.js?v=21"></script>
-  <script src="risk.js?v=21"></script>
-  <script src="charts.js?v=21"></script>
-  <script src="pages.js?v=21"></script>
+  <script src="core.js?v=25"></script>
+  <script src="book.js?v=22"></script>
+  <script src="risk.js?v=22"></script>
+  <script src="charts.js?v=24"></script>
+  <script src="pages.js?v=27"></script>
+  <script src="radar.js?v=4"></script>
   <script src="quant.js?v=21"></script>
   <script src="update.js?v=21"></script>
-  <script src="app.js?v=21"></script>
+  <script src="app.js?v=28"></script>
 </body>
 </html>

@@ -12,6 +12,7 @@
     { id: "parent_exposure", title: "期权敞口", group: "母层观测" },
     { id: "var", title: "组合VaR", group: "母层观测", bottom: true },
     { id: "mcr", title: "风贡时序", group: "母层观测" },
+    { id: "radar", title: "边际雷达", group: "母层观测" },
     { id: "sector", title: "板块持仓", group: "母层观测" },
     { id: "product", title: "品种持仓", group: "母层观测" },
     { id: "nav", title: "净值曲线", group: "子层观测" },
@@ -29,6 +30,7 @@
   function showLogin(message) {
     B.stop();
     Q.stop();
+    if (window.MomRadar) MomRadar.haltWatch();
     $("app").classList.add("hidden");
     $("login").classList.remove("hidden");
     $("login-error").textContent = message || "";
@@ -49,6 +51,7 @@
     paintNav();
     try { await R.fetchModel(); } catch (exc) { C.showNotice(exc.message || "组合VaR模型没有取到"); }
     B.start();
+    if (window.MomRadar) MomRadar.start();
     chooseView(C.storeLoad("view") || "main");
     if (window.MomUpdate) MomUpdate.startupCheck();
   }
@@ -105,8 +108,16 @@
     closeDrawer();
     if (!$("app").classList.contains("hidden")) {
       if (C.state.view === "quant") Q.render();
-      else if (C.state.view !== "settings") P.render(C.state.view);
+      else if (C.state.view === "radar" && window.MomRadar) MomRadar.render();
+      else if (C.state.view !== "settings") P.render(C.state.view, true);
     }
+  }
+
+  function setAccountsOnly(on) {
+    document.body.classList.toggle("accounts-only", !!on);
+    $("accounts-only-btn").textContent = on ? "显示全部" : "只看主表";
+    closeDrawer();
+    if (!$("app").classList.contains("hidden") && C.state.view === "main") P.render("main", true);
   }
 
   function chooseView(id) {
@@ -114,17 +125,23 @@
     C.state.view = meta.id;
     C.storeSave("view", meta.id);
     $("view-title").textContent = meta.title;
+    if (meta.id !== "main" && document.body.classList.contains("accounts-only")) setAccountsOnly(false);
     document.querySelectorAll(".view").forEach(function (node) {
       node.classList.toggle("hidden", node.getAttribute("data-view") !== meta.id);
     });
     paintNav();
+    if (meta.id !== "mcr" && P.exitChartFull) P.exitChartFull();
     if (meta.id === "quant") Q.start();
     else Q.stop();
     if (meta.id === "settings") {
       paintSettings();
       if (window.MomUpdate) MomUpdate.paint();
     }
-    else P.render(meta.id);
+    else if (meta.id === "radar" && window.MomRadar) {
+      MomRadar.render();
+      MomRadar.pull();
+    }
+    else P.render(meta.id, true);
     closeDrawer();
   }
 
@@ -155,6 +172,10 @@
 
   function onBook() {
     paintLink();
+    if (window.MomRadar) {
+      if (B.state.closed) MomRadar.haltWatch();
+      else if (C.state.token && !document.hidden) MomRadar.start();
+    }
     const same = B.state.ok === paintedOk && B.state.asOf === paintedAsOf && B.state.error === paintedError;
     paintedAsOf = B.state.asOf;
     paintedOk = B.state.ok;
@@ -162,6 +183,7 @@
     if (same) return;
     P.noteBook();
     if (C.state.view === "settings") paintSettings();
+    else if (C.state.view === "radar" && window.MomRadar) MomRadar.render();
     else if (C.state.view !== "quant") P.render(C.state.view);
   }
 
@@ -170,7 +192,8 @@
     if (!$("app").classList.contains("hidden")) {
       paintNav();
       if (C.state.view === "quant") Q.render();
-      else if (C.state.view !== "settings") P.render(C.state.view);
+      else if (C.state.view === "radar" && window.MomRadar) MomRadar.render();
+      else if (C.state.view !== "settings") P.render(C.state.view, true);
     }
   }
 
@@ -178,6 +201,11 @@
   window.__onAndroidBack = function () {
     if (!$("dialog").classList.contains("hidden")) {
       $("dialog-cancel").click();
+      return true;
+    }
+    if (P.exitChartFull && P.exitChartFull()) return true;
+    if (document.body.classList.contains("accounts-only")) {
+      setAccountsOnly(false);
       return true;
     }
     if (document.body.classList.contains("focus")) {
@@ -233,18 +261,38 @@
     $("menu-btn").onclick = openDrawer;
     $("drawer-mask").onclick = closeDrawer;
     $("focus-btn").onclick = function () { setFocus(!document.body.classList.contains("focus")); };
+    $("accounts-only-btn").onclick = function () {
+      setAccountsOnly(!document.body.classList.contains("accounts-only"));
+    };
     document.querySelectorAll("#group-pick button").forEach(function (button) {
       button.onclick = function () {
         C.state.group = button.getAttribute("data-group");
         C.storeSave("group", C.state.group);
         paintGroup();
-        if (C.state.view !== "quant" && C.state.view !== "settings") P.render(C.state.view);
+        if (C.state.view === "radar" && window.MomRadar) MomRadar.pull();
+        else if (C.state.view !== "quant" && C.state.view !== "settings") P.render(C.state.view, true);
       };
     });
     $("theme-light").onclick = function () { C.applyTheme("light"); paintSettings(); };
     $("theme-dark").onclick = function () { C.applyTheme("dark"); paintSettings(); };
     window.addEventListener("resize", onResize);
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        B.stop();
+        Q.stop();
+        if (window.MomRadar) MomRadar.stop();
+        return;
+      }
+      if (!C.state.token) return;
+      B.start();
+      if (window.MomRadar && !B.state.closed) MomRadar.start();
+      if (C.state.view === "quant") Q.start();
+    });
+    window.__openRadar = function () {
+      if (C.state.token) chooseView("radar");
+    };
     P.bind();
+    if (window.MomRadar) MomRadar.bind();
     Q.bind();
     if (window.MomUpdate) MomUpdate.bind();
     B.onChange(onBook);

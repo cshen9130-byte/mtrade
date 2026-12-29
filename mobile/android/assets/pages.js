@@ -32,7 +32,10 @@
     bench: {},
     mcrHistory: null,
     mcrGroup: "",
+    mcrHistoryAt: 0,
+    mcrHistoryBusy: "",
     mcrBars: [],
+    mcrFull: "",
     navTape: {},
     navTapeDay: "",
     marketVol: {},
@@ -270,7 +273,7 @@
     ui.pickedAccount = hit.account;
     ui.allAccounts = false;
     ui.revealAccount = hit.account;
-    renderMain();
+    renderMain(true);
   }
 
   function ensurePicked(accounts) {
@@ -345,11 +348,12 @@
     return raws;
   }
 
-  function renderMain() {
+  function renderMain(force) {
     stampVar();
     const host = C.$("main-body");
     const accountHost = C.$("main-accounts");
     const summary = C.$("main-summary");
+    const paint = !!force;
     const accounts = C.filterGroup(B.state.accounts);
     ensurePicked(accounts);
     const equity = accounts.reduce(function (sum, row) { return sum + (Number(row.equity) || 0); }, 0);
@@ -385,10 +389,11 @@
         defaultSort: "var_share",
         defaultDir: -1,
         revealKey: reveal,
+        force: paint,
         onPick: function (row) {
           ui.pickedAccount = row._key;
           ui.allAccounts = false;
-          renderMain();
+          renderMain(true);
         },
       });
     });
@@ -410,7 +415,7 @@
         const button = document.createElement("button");
         button.textContent = item[1];
         button.setAttribute("data-tab", item[0]);
-        button.onclick = function () { ui.mainTab = item[0]; renderMain(); };
+        button.onclick = function () { ui.mainTab = item[0]; renderMain(true); };
         nav.appendChild(button);
       });
       nav.setAttribute("data-ready", "1");
@@ -447,6 +452,7 @@
           empty: emptyBook() || "没有持仓",
           total: positions.length ? positionTotal(positions, showAccount) : null,
           sortId: "main-positions",
+          force: paint,
         });
       });
       return;
@@ -474,6 +480,7 @@
           empty: emptyBook() || "没有持仓明细",
           total: fills.length ? fillTotal(fills, showAccount) : null,
           sortId: "main-fills",
+          force: paint,
         });
       });
       return;
@@ -500,6 +507,7 @@
           empty: emptyBook() || "没有成交明细",
           total: trades.length ? tradeTotal(trades, showAccount) : null,
           sortId: "main-trades",
+          force: paint,
         });
       });
       return;
@@ -528,6 +536,7 @@
         empty: emptyBook() || "没有报单",
         total: orders.length ? orderTotal(orders, showAccount) : null,
         sortId: ui.mainTab === "orders" ? "main-orders" : "main-local",
+        force: paint,
       });
     });
   }
@@ -868,7 +877,7 @@
     });
     split[1].forEach(function (item) {
       lines.push({
-        name: "其余品种（从未到 30%）",
+        name: C.productLabel(item[0]),
         legendName: "其余品种（从未到 30%）",
         color: C.state.theme === "dark" ? "#6b7785" : "#A0AEC0",
         points: seriesPoints(dates, item[1]),
@@ -881,12 +890,12 @@
     lines.push({
       name: "品种软预警 30%", color: C.state.theme === "dark" ? "#e6b15a" : "#C9A227",
       points: dates.map(function (day) { return { x: day, y: PRODUCT_SOFT }; }),
-      width: 1.2, dash: [5, 3], dot: false,
+      width: 1.2, dash: [5, 3], dot: false, tip: false,
     });
     lines.push({
       name: "品种硬干预 50%", color: C.state.theme === "dark" ? "#f87171" : "#C53030",
       points: dates.map(function (day) { return { x: day, y: PRODUCT_HARD }; }),
-      width: 1.3, dash: [1, 3], dot: false,
+      width: 1.3, dash: [1, 3], dot: false, tip: false,
     });
     return lines;
   }
@@ -909,7 +918,7 @@
     });
     split[1].forEach(function (item) {
       lines.push({
-        name: "其余板块（从未到 50%）",
+        name: item[0],
         legendName: "其余板块（从未到 50%）",
         color: C.state.theme === "dark" ? "#6b7785" : "#A0AEC0",
         points: seriesPoints(dates, item[1]),
@@ -920,12 +929,12 @@
     lines.push({
       name: "板块软预警 50%", color: C.state.theme === "dark" ? "#e6b15a" : "#C9A227",
       points: dates.map(function (day) { return { x: day, y: SECTOR_SOFT }; }),
-      width: 1.2, dash: [5, 3], dot: false,
+      width: 1.2, dash: [5, 3], dot: false, tip: false,
     });
     lines.push({
       name: "板块硬干预 65%", color: C.state.theme === "dark" ? "#f87171" : "#C53030",
       points: dates.map(function (day) { return { x: day, y: SECTOR_HARD }; }),
-      width: 1.3, dash: [1, 3], dot: false,
+      width: 1.3, dash: [1, 3], dot: false, tip: false,
     });
     return lines;
   }
@@ -965,6 +974,8 @@
       Object.keys(sectors).forEach(function (name) { sectors[name].push(0); });
     }
     const index = dates.length - 1;
+    Object.keys(products).forEach(function (code) { products[code][index] = 0; });
+    Object.keys(sectors).forEach(function (name) { sectors[name][index] = 0; });
     Object.keys(snap.product || {}).forEach(function (code) {
       if (!products[code]) products[code] = dates.map(function () { return 0; });
       products[code][index] = snap.product[code];
@@ -998,16 +1009,73 @@
     return { dates: dates, products: products, sectors: sectors };
   }
 
+  const MCR_CHARTS = ["mcr-day-prod", "mcr-day-sector", "mcr-min-prod", "mcr-min-sector"];
+
+  function mcrChartHeight(id) {
+    const canvas = C.$(id);
+    if (!canvas) return 260;
+    if (ui.mcrFull === id) return Math.max(window.innerHeight - 56, 280);
+    return canvas.classList.contains("tall") ? (document.body.classList.contains("fold") ? 280 : 260) : 220;
+  }
+
+  function paintMcrFull() {
+    document.body.classList.toggle("chart-focus", !!ui.mcrFull);
+    MCR_CHARTS.forEach(function (id) {
+      const canvas = C.$(id);
+      if (!canvas) return;
+      const card = canvas.closest(".chart-card");
+      const on = ui.mcrFull === id;
+      if (card) card.classList.toggle("chart-full", on);
+      const button = card && card.querySelector(".chart-full-btn");
+      if (button) button.textContent = on ? "还原" : "全屏";
+      canvas.style.height = "";
+    });
+  }
+
+  function setMcrFull(id) {
+    ui.mcrFull = ui.mcrFull === id ? "" : (id || "");
+    paintMcrFull();
+    if (C.state.view === "mcr") renderMcr();
+  }
+
+  function exitChartFull() {
+    if (!ui.mcrFull) return false;
+    ui.mcrFull = "";
+    paintMcrFull();
+    if (C.state.view === "mcr") renderMcr();
+    return true;
+  }
+
   async function ensureMcr() {
     const group = C.state.group === "rc" || C.state.group === "rx" ? C.state.group : "all";
-    if (ui.mcrHistory && ui.mcrGroup === group) return;
+    const fresh = ui.mcrHistory && ui.mcrGroup === group && Date.now() - (ui.mcrHistoryAt || 0) < 30 * 60 * 1000;
+    if (fresh) return;
+    if (ui.mcrHistoryBusy === group) return;
+    ui.mcrHistoryBusy = group;
     const query = group === "rc" || group === "rx" ? "&book=" + group : "";
-    ui.mcrHistory = await C.siteGet("/ma/api/mom-analysis/var-mcr-timeseries?volDays=20&corrDays=252" + query);
-    ui.mcrGroup = group;
+    try {
+      const payload = await C.siteGet("/ma/api/mom-analysis/var-mcr-timeseries?volDays=20&corrDays=252" + query);
+      if (payload && (payload.dates || payload.productData)) {
+        ui.mcrHistory = payload;
+        ui.mcrGroup = group;
+        ui.mcrHistoryAt = Date.now();
+      } else if (!ui.mcrHistory || ui.mcrGroup !== group) {
+        ui.mcrHistory = payload;
+        ui.mcrGroup = group;
+        ui.mcrHistoryAt = Date.now() - 29 * 60 * 1000;
+      } else {
+        ui.mcrHistoryAt = Date.now() - 29 * 60 * 1000;
+      }
+    } catch (exc) {
+      if (ui.mcrHistory && ui.mcrGroup === group) ui.mcrHistoryAt = Date.now() - 29 * 60 * 1000;
+    } finally {
+      if (ui.mcrHistoryBusy === group) ui.mcrHistoryBusy = "";
+    }
   }
 
   async function renderMcr() {
     await ensureMcr();
+    paintMcrFull();
     const snap = R.mcrSnapshot(C.filterGroup(B.state.positions));
     const daily = withLiveHistory(ui.mcrHistory || {}, snap);
     const minutes = historyFromBars(ui.mcrBars);
@@ -1015,11 +1083,15 @@
     C.$("mcr-summary").textContent = emptyBook()
       || ("今日最大品种风贡 " + (snap ? snap.maxProduct.toFixed(1) : "—") + "%    最大板块 "
         + (snap ? snap.maxSector.toFixed(1) : "—") + "%");
+    MCR_CHARTS.forEach(function (id) { G.bindInspect(C.$(id)); });
     G.lines(C.$("mcr-day-prod"), {
       title: prefix + "全部品种的边际波动贡献占比 · 日频",
       series: productLines(daily.dates, daily.products),
       axisLabels: daily.dates,
       digits: 1,
+      kind: "pct",
+      inspect: true,
+      height: mcrChartHeight("mcr-day-prod"),
       empty: "正在读取日频历史…",
     });
     G.lines(C.$("mcr-min-prod"), {
@@ -1027,6 +1099,9 @@
       series: productLines(minutes.dates, minutes.products),
       axisLabels: minutes.dates,
       digits: 1,
+      kind: "pct",
+      inspect: true,
+      height: mcrChartHeight("mcr-min-prod"),
       empty: "打开后开始记录，每 5 分钟一个点",
     });
     G.lines(C.$("mcr-day-sector"), {
@@ -1034,6 +1109,9 @@
       series: sectorLines(daily.dates, daily.sectors),
       axisLabels: daily.dates,
       digits: 1,
+      kind: "pct",
+      inspect: true,
+      height: mcrChartHeight("mcr-day-sector"),
       empty: "正在读取日频历史…",
     });
     G.lines(C.$("mcr-min-sector"), {
@@ -1041,6 +1119,9 @@
       series: sectorLines(minutes.dates, minutes.sectors),
       axisLabels: minutes.dates,
       digits: 1,
+      kind: "pct",
+      inspect: true,
+      height: mcrChartHeight("mcr-min-sector"),
       empty: "打开后开始记录，每 5 分钟一个点",
     });
     const rows = snap ? Object.keys(snap.product).sort(function (a, b) { return snap.product[b] - snap.product[a]; }) : [];
@@ -1156,11 +1237,99 @@
     return [profit, loss];
   }
 
-  function accountRows(line, loss) {
+  function holdKey(kind, sector, account) {
+    return kind + "|" + sector + "|" + account;
+  }
+
+  function parseHoldKey(key) {
+    const text = String(key || "");
+    const first = text.indexOf("|");
+    const last = text.lastIndexOf("|");
+    if (first < 0 || last <= first) return null;
+    return { kind: text.slice(0, first), sector: text.slice(first + 1, last), account: text.slice(last + 1) };
+  }
+
+  function accountRows(line, loss, kind) {
     const rows = Object.keys(line.accounts || {}).map(function (name) { return line.accounts[name]; })
-      .filter(function (row) { return Math.abs(row.pnl) >= 0.5 || Math.abs(row.long_mv) >= 0.5 || Math.abs(row.short_mv) >= 0.5; });
+      .filter(function (row) {
+        if (kind && ui.openHold[holdKey(kind, line.sector, row.account)]) return true;
+        return Math.abs(row.pnl) >= 0.5 || Math.abs(row.long_mv) >= 0.5 || Math.abs(row.short_mv) >= 0.5;
+      });
     rows.sort(function (a, b) { return loss ? a.pnl - b.pnl : b.pnl - a.pnl; });
     return rows;
+  }
+
+  function pinOpenedLines(kind, lines, groups) {
+    const profit = groups[0].slice();
+    const loss = groups[1].slice();
+    const seen = {};
+    profit.concat(loss).forEach(function (line) { seen[line.sector] = true; });
+    Object.keys(ui.openHold).forEach(function (key) {
+      if (!ui.openHold[key]) return;
+      const parsed = parseHoldKey(key);
+      if (!parsed || parsed.kind !== kind || seen[parsed.sector]) return;
+      const line = lines.filter(function (item) { return item.sector === parsed.sector; })[0];
+      if (!line || !line.accounts || !line.accounts[parsed.account]) return;
+      seen[parsed.sector] = true;
+      if (linePnl(line) < 0) loss.push(line);
+      else profit.push(line);
+    });
+    return [profit, loss];
+  }
+
+  function linePnl(line) {
+    return (line.long_pnl || 0) + (line.short_pnl || 0);
+  }
+
+  function hasChartPnl(line) {
+    const pnl = linePnl(line);
+    return Math.abs(pnl) >= 0.5 || Math.abs(line.long_pnl || 0) >= 0.5 || Math.abs(line.short_pnl || 0) >= 0.5;
+  }
+
+  function byPnlDesc(a, b) {
+    return linePnl(b) - linePnl(a);
+  }
+
+  function significantProductLines(lines) {
+    const scored = lines.filter(hasChartPnl);
+    if (!scored.length) return lines.slice();
+    let peakProfit = 0;
+    let peakLoss = 0;
+    scored.forEach(function (line) {
+      const pnl = linePnl(line);
+      if (pnl > peakProfit) peakProfit = pnl;
+      if (-pnl > peakLoss) peakLoss = -pnl;
+    });
+    const profitFloor = peakProfit * 0.1;
+    const lossFloor = peakLoss * 0.1;
+    const kept = scored.filter(function (line) {
+      const pnl = linePnl(line);
+      if (pnl > 0.5) return pnl >= profitFloor;
+      if (pnl < -0.5) return -pnl >= lossFloor;
+      return Math.abs(line.long_pnl || 0) >= Math.max(profitFloor, lossFloor, 0.5)
+        || Math.abs(line.short_pnl || 0) >= Math.max(profitFloor, lossFloor, 0.5);
+    });
+    return dropSmallestPnl((kept.length ? kept : scored).sort(byPnlDesc), 4);
+  }
+
+  function dropSmallestPnl(lines, count) {
+    if (lines.length <= count) return lines;
+    const ranked = lines.map(function (line, index) {
+      return { index: index, size: Math.abs(linePnl(line)) };
+    }).sort(function (a, b) {
+      return a.size - b.size || b.index - a.index;
+    });
+    const drop = {};
+    ranked.slice(0, count).forEach(function (item) { drop[item.index] = true; });
+    return lines.filter(function (_line, index) { return !drop[index]; });
+  }
+
+  function chartHoldingLines(kind, lines) {
+    if (kind === "product") {
+      if (!lines.some(hasChartPnl)) return [];
+      return significantProductLines(lines);
+    }
+    return lines.filter(hasChartPnl).sort(byPnlDesc);
   }
 
   function paintHoldingCharts(kind, lines, capital) {
@@ -1171,23 +1340,18 @@
         button.className = button.getAttribute("data-mode") === mode ? "active" : "";
       });
     }
+    const pnlLines = chartHoldingLines(kind, lines);
     G.vBars(C.$(kind + "-mv"), {
       title: "期货市值占比（市值/总规模）",
-      categories: lines.map(function (line) { return line.sector; }),
+      categories: pnlLines.map(function (line) { return line.sector; }),
       series: [
-        { name: "多头", color: G.LONG_COLOR, values: lines.map(function (line) { return capital ? line.long_mv / capital * 100 : 0; }) },
-        { name: "空头", color: G.SHORT_COLOR, values: lines.map(function (line) { return capital ? line.short_mv / capital * 100 : 0; }) },
+        { name: "多头", color: G.LONG_COLOR, values: pnlLines.map(function (line) { return capital ? line.long_mv / capital * 100 : 0; }) },
+        { name: "空头", color: G.SHORT_COLOR, values: pnlLines.map(function (line) { return capital ? line.short_mv / capital * 100 : 0; }) },
       ],
       legend: [["多头", G.LONG_COLOR], ["空头", G.SHORT_COLOR]],
       signed: false,
       axis: function (value) { return value.toFixed(0) + "%"; },
       empty: emptyBook() || "这组账户没有期货持仓",
-    });
-    const pnlLines = lines.filter(function (line) {
-      const pnl = (line.long_pnl || 0) + (line.short_pnl || 0);
-      return Math.abs(pnl) >= 0.5 || Math.abs(line.long_pnl) >= 0.5 || Math.abs(line.short_pnl) >= 0.5;
-    }).sort(function (a, b) {
-      return ((b.long_pnl || 0) + (b.short_pnl || 0)) - ((a.long_pnl || 0) + (a.short_pnl || 0));
     });
     if (mode === "ls") {
       G.vBars(C.$(kind + "-pnl"), {
@@ -1204,9 +1368,9 @@
       G.vBars(C.$(kind + "-pnl"), {
         categories: pnlLines.map(function (line) { return line.sector; }),
         series: [{
-          values: pnlLines.map(function (line) { return (line.long_pnl || 0) + (line.short_pnl || 0); }),
+          values: pnlLines.map(function (line) { return linePnl(line); }),
           color: pnlLines.map(function (line) {
-            return ((line.long_pnl || 0) + (line.short_pnl || 0)) >= 0 ? "#d92d20" : "#079455";
+            return linePnl(line) >= 0 ? "#d92d20" : "#079455";
           }),
         }],
         legend: [["盈利", "#d92d20"], ["亏损", "#079455"]],
@@ -1214,7 +1378,16 @@
         empty: emptyBook() || "当日盈亏还是 0",
       });
     }
-    const groups = contributing(lines);
+    paintContribAccounts(kind, lines, false);
+  }
+
+  function currentHoldingLines(kind) {
+    if (kind === "sector") return R.buildSectorView(C.filterGroup(B.state.positions), ui.marketVol);
+    return R.buildProductView(C.filterGroup(B.state.positions));
+  }
+
+  function paintContribAccounts(kind, lines, force) {
+    const groups = pinOpenedLines(kind, lines, contributing(lines));
     const host = C.$(kind + "-accounts");
     const rows = [];
     [["盈利前三", groups[0], false], ["亏损前三", groups[1], true]].forEach(function (group) {
@@ -1225,7 +1398,7 @@
       }
       group[1].forEach(function (line) {
         const pnl = (line.long_pnl || 0) + (line.short_pnl || 0);
-        const accounts = accountRows(line, group[2]);
+        const accounts = accountRows(line, group[2], kind);
         if (!accounts.length) {
           rows.push({
             name: line.sector, account: "—",
@@ -1235,7 +1408,7 @@
           return;
         }
         accounts.forEach(function (row, index) {
-          const key = kind + "|" + line.sector + "|" + row.account;
+          const key = holdKey(kind, line.sector, row.account);
           const opened = !!ui.openHold[key];
           rows.push({
             _key: key,
@@ -1270,11 +1443,11 @@
     ], rows, {
       empty: emptyBook() || "当日还没有盈亏",
       sortable: false,
+      force: !!force,
       onPick: function (row) {
         if (!row._key) return;
         ui.openHold[row._key] = !ui.openHold[row._key];
-        if (kind === "sector") renderSector();
-        else renderProduct();
+        paintContribAccounts(kind, currentHoldingLines(kind), true);
       },
     });
   }
@@ -1714,8 +1887,8 @@
     }), { empty: emptyBook() || "没有期权敞口", sortId: kind === "parent" ? "parent-body" : "child-body" });
   }
 
-  function render(view) {
-    if (view === "main") renderMain();
+  function render(view, force) {
+    if (view === "main") renderMain(force);
     else if (view === "option") renderOption();
     else if (view === "var") renderVar();
     else if (view === "mcr") renderMcr();
@@ -1844,7 +2017,7 @@
     const allBtn = C.$("main-all");
     if (allBtn) allBtn.onclick = function () {
       ui.allAccounts = !ui.allAccounts;
-      renderMain();
+      renderMain(true);
     };
     const accountSearch = C.$("account-search");
     if (accountSearch) {
@@ -1872,6 +2045,16 @@
       };
     });
     bindNavCursor();
+    document.querySelectorAll(".chart-full-btn").forEach(function (button) {
+      button.onclick = function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        setMcrFull(button.getAttribute("data-chart") || "");
+      };
+    });
+    window.addEventListener("resize", function () {
+      if (ui.mcrFull && C.state.view === "mcr") renderMcr();
+    });
   }
 
   root.MomPages = {
@@ -1880,5 +2063,6 @@
     render: render,
     stampVar: stampVar,
     noteBook: noteBook,
+    exitChartFull: exitChartFull,
   };
 })(window);

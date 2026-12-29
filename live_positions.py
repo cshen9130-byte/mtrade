@@ -1408,6 +1408,10 @@ _POS_CB = re.compile(
 _LOG_BOOK: dict[tuple, tuple] = {}
 _LOG_CLOSED: set[tuple] = set()
 _LOG_HEDGES: dict[tuple, set] = {}
+# (account, instrument, side) -> hedge names. 当前持仓 checks this instead of
+# scanning every callback key once per row.
+_LOG_OPEN_SIDES: dict[tuple, set] = {}
+_LOG_CLOSED_SIDES: dict[tuple, set] = {}
 _LOG_STAMP: tuple | None = None
 _LOG_PATHS: list[Path] = []
 _LOG_SCAN = 0.0
@@ -1503,6 +1507,21 @@ def _alias_opens(book: dict, hedges: dict) -> None:
                 book[(account, inst, side, "")] = row
 
 
+def _index_log_sides() -> None:
+    """Remember which hedges are open or closed on each account contract."""
+    global _LOG_OPEN_SIDES, _LOG_CLOSED_SIDES
+    open_sides: dict[tuple, set] = {}
+    closed_sides: dict[tuple, set] = {}
+    for account, inst, side, hedge in _LOG_BOOK:
+        if hedge:
+            open_sides.setdefault((account, inst, side), set()).add(hedge)
+    for account, inst, side, hedge in _LOG_CLOSED:
+        if hedge:
+            closed_sides.setdefault((account, inst, side), set()).add(hedge)
+    _LOG_OPEN_SIDES = open_sides
+    _LOG_CLOSED_SIDES = closed_sides
+
+
 def _consume_log(path: Path, start: int) -> tuple[bytes, int]:
     """Complete lines appended after `start`. A partial last line stays put."""
     try:
@@ -1555,6 +1574,7 @@ def _refresh_logged_opens() -> None:
         _LOG_NEXT = nxt
         _LOG_FILES = names
         _LOG_STAMP = names
+        _index_log_sides()
         return True
 
     if _LOG_STAMP is None:
@@ -1592,6 +1612,7 @@ def _refresh_logged_opens() -> None:
     _LOG_FILES = names
     if changed:
         _alias_opens(_LOG_BOOK, _LOG_HEDGES)
+        _index_log_sides()
 
 
 def _logged_opens(force: bool = False) -> dict[tuple, tuple]:
@@ -1631,13 +1652,10 @@ def _position_closed(pos: dict) -> bool:
         inst = pos.get("instrument") or ""
         side = pos.get("side") or ""
         hedge = pos.get("hedge") or ""
-        closed_keys = tuple(_LOG_CLOSED)
-        book_keys = tuple(_LOG_BOOK)
-    if (account, inst, side, hedge) in closed_keys:
-        return True
-    open_side = [key for key in book_keys if key[0] == account and key[1] == inst and key[2] == side and key[3]]
-    closed_side = [key for key in closed_keys if key[0] == account and key[1] == inst and key[2] == side and key[3]]
-    return bool(closed_side) and not open_side
+        if (account, inst, side, hedge) in _LOG_CLOSED:
+            return True
+        key = (account, inst, side)
+        return bool(_LOG_CLOSED_SIDES.get(key)) and not _LOG_OPEN_SIDES.get(key)
 
 
 def _use_logged_opens(pos: dict) -> None:
@@ -2997,21 +3015,141 @@ def remember_mapped(positions: list[dict]) -> None:
 
 
 def positions_behind(accounts: list[dict], positions: list[dict]) -> bool:
-    """True when an account's 保证金 no longer matches its position rows.
+    """True when an account has 保证金 and no 当前持仓 rows.
 
-    Account money is reread from fixed addresses. New contracts only appear
-    after a locate, so a fill shows up here as margin with no matching row.
+    A locked long and short only charges margin on one side, so the sum of
+    row margins stays above the account. Comparing those two numbers kept a
+    full memory locate running for minutes after every open.
     """
-    held: dict[str, float] = {}
+    held: set[str] = set()
     for pos in positions:
-        name = str(pos.get("account") or "").lower()
-        held[name] = held.get(name, 0.0) + float(pos.get("margin") or 0.0)
+        if float(pos.get("volume") or 0) <= 0:
+            continue
+        held.add(str(pos.get("account") or "").lower())
     for row in accounts:
         name = str(row.get("account") or "").lower()
-        margin = float(row.get("margin") or 0.0)
-        if abs(margin - held.get(name, 0.0)) > 1.0:
+        if float(row.get("margin") or 0.0) > 1.0 and name not in held:
             return True
     return False
+
+
+# MSVC std::map node. The key string starts 16 bytes in. The head node has
+# an empty key, and the root's parent is that head.
+_MAP_HEAD = 0
+_MAP_LAST = 0
+_MAP_MISS = 0
+
+
+class _LiveImage:
+    def __init__(self, handle):
+        self.handle = handle
+
+    def read(self, addr: int, size: int) -> bytes:
+        return read(self.handle, addr, size)
+
+
+def map_tree_ready() -> bool:
+    return bool(_MAP_HEAD)
+
+
+def _node_fields(handle, addr: int):
+    blob = read(handle, addr, 16 + 0x3C)
+    if len(blob) < 16 + 0x10:
+        return None
+    left, parent, right = struct.unpack_from("<III", blob, 0)
+    ptr, size_s, cap = struct.unpack_from("<III", blob, 16)
+    return left, parent, right, ptr, size_s, cap, blob
+
+
+def _remember_map_node(handle, node: int) -> None:
+    """Cache the 当前持仓 map head from any live node."""
+    global _MAP_HEAD
+    if not node:
+        return
+    seen: set[int] = set()
+    cur = node
+    for _ in range(64):
+        if not cur or cur in seen:
+            return
+        seen.add(cur)
+        fields = _node_fields(handle, cur)
+        if fields is None:
+            return
+        parent = fields[1]
+        parent_fields = _node_fields(handle, parent)
+        if parent_fields is None:
+            return
+        if parent_fields[4] == 0 and parent_fields[5] == 0:
+            _MAP_HEAD = parent
+            return
+        cur = parent
+
+
+def _walk_position_map(handle) -> list[dict] | None:
+    """Read 当前持仓 by walking the map. None means the head moved."""
+    global _MAP_HEAD, _MAP_LAST
+    head = _MAP_HEAD
+    if not head:
+        return None
+    head_fields = _node_fields(handle, head)
+    if head_fields is None:
+        return None
+    if head_fields[4] != 0 or head_fields[5] != 0:
+        _MAP_HEAD = 0
+        return None
+    root = head_fields[1]
+    root_fields = _node_fields(handle, root) if root and root != head else None
+    if root_fields is None:
+        return None
+    if root_fields[1] != head:
+        _MAP_HEAD = 0
+        return None
+    image = _LiveImage(handle)
+    found: dict[tuple, tuple[tuple, dict]] = {}
+    stack = [root]
+    seen: set[int] = set()
+    while stack:
+        addr = stack.pop()
+        if not addr or addr == head or addr in seen:
+            continue
+        seen.add(addr)
+        if len(seen) > 20000:
+            _MAP_HEAD = 0
+            return None
+        fields = _node_fields(handle, addr)
+        if fields is None:
+            continue
+        left, _parent, right, ptr, size_s, cap, blob = fields
+        stack.append(left)
+        stack.append(right)
+        if not (0 < size_s <= 48 and size_s <= cap <= 64):
+            continue
+        key_addr = ptr if cap >= 16 else addr + 16
+        text = read(handle, key_addr, size_s + 1)
+        match = VKEY.search(b" " + text)
+        if match is None:
+            continue
+        pos = parse_virtual(
+            image, blob[16:], 0,
+            match.group(1).decode("ascii"),
+            match.group(2).decode("ascii"),
+            match.group(3).decode("ascii"),
+        )
+        if pos is None:
+            continue
+        pos["_map_node"] = addr
+        ident = (pos["account"], pos["instrument"], pos["side"])
+        rank = (pos["margin"], addr)
+        prev = found.get(ident)
+        if prev is None or rank > prev[0]:
+            found[ident] = (rank, pos)
+    rows = [item[1] for item in found.values()]
+    if not rows:
+        return None
+    if _MAP_LAST and len(rows) * 2 < _MAP_LAST:
+        return None
+    _MAP_LAST = len(rows)
+    return rows
 
 
 def _map_nodes(data: bytes, vkeys: dict[int, tuple[str, str, str]]):
@@ -3040,10 +3178,24 @@ def _map_nodes(data: bytes, vkeys: dict[int, tuple[str, str, str]]):
 def locate_virtual(handle, tick=None) -> list[dict] | None:
     """Read the live 当前持仓 map. None means the read did not produce a book.
 
-    A full snapshot copies every region and then walks fills, orders and
-    持仓明细. That walk is what left a new fill off the grid for minutes.
-    The map keys are enough to rebuild the position rows.
+    Once the map head is known, the tree is a few dozen milliseconds. Copying
+    every memory region is only the way to find that head the first time.
     """
+    global _MAP_HEAD, _MAP_LAST, _MAP_MISS
+    walked = _walk_position_map(handle)
+    if walked is None and _MAP_HEAD:
+        walked = _walk_position_map(handle)
+    if walked is not None:
+        _MAP_MISS = 0
+        return walked
+    if _MAP_HEAD:
+        # A missed read used to clear the head and copy every region again.
+        # That copy is what left 当前持仓 behind the account grid.
+        _MAP_MISS += 1
+        if _MAP_MISS < 8:
+            return None
+        _MAP_HEAD = 0
+        _MAP_MISS = 0
     blobs: list[tuple[int, bytes]] = []
     vkeys: dict[int, tuple[str, str, str]] = {}
     next_tick = time.perf_counter()
@@ -3091,6 +3243,10 @@ def locate_virtual(handle, tick=None) -> list[dict] | None:
             pos = parse_virtual(image, data, off, *key)
             if pos is None:
                 continue
+            node = base + off - 16
+            pos["_map_node"] = node
+            if not _MAP_HEAD:
+                _remember_map_node(handle, node)
             ident = (pos["account"], pos["instrument"], pos["side"])
             rank = (pos["margin"], base + off)
             prev = found.get(ident)
@@ -3098,7 +3254,10 @@ def locate_virtual(handle, tick=None) -> list[dict] | None:
                 found[ident] = (rank, pos)
     if not found:
         return None
-    return [item[1] for item in found.values()]
+    rows = [item[1] for item in found.values()]
+    if rows:
+        _MAP_LAST = len(rows)
+    return rows
 
 
 def merge_live_positions(accounts: list[dict], positions: list[dict], virtual: list[dict]) -> list[dict]:
@@ -3128,10 +3287,18 @@ def merge_live_positions(accounts: list[dict], positions: list[dict], virtual: l
         reprice(pos)
         fresh.append(pos)
     _MAP_ACCOUNTS.update(mapped_now)
-    kept = [
-        pos for pos in positions
-        if str(pos.get("account") or "").lower() not in _MAP_ACCOUNTS
-    ]
+    margin_of = {
+        str(row.get("account") or "").lower(): float(row.get("margin") or 0.0)
+        for row in accounts
+    }
+    kept = []
+    for pos in positions:
+        name = str(pos.get("account") or "").lower()
+        if name in mapped_now:
+            continue
+        # A torn map walk must not blank an account that still has 保证金.
+        if name not in _MAP_ACCOUNTS or margin_of.get(name, 0.0) > 1.0:
+            kept.append(pos)
     merged = kept + fresh
     merged.sort(key=lambda row: (-row["margin"], row["account"], row["instrument"]))
     return merged
@@ -3142,7 +3309,7 @@ def sync_live_positions(handle, accounts: list[dict], positions: list[dict], tic
     if not accounts:
         return positions
     started = time.perf_counter()
-    _logged_opens(force=True)
+    _logged_opens(force=not map_tree_ready())
     virtual = locate_virtual(handle, tick=tick)
     if virtual is None:
         return positions
@@ -3154,10 +3321,11 @@ def sync_live_positions(handle, accounts: list[dict], positions: list[dict], tic
         if book_margin > 1.0 and live_margin < book_margin * 0.5:
             return positions
     merged = merge_live_positions(accounts, positions, virtual)
-    if len(merged) != len(positions):
+    elapsed = time.perf_counter() - started
+    if len(merged) != len(positions) or elapsed >= 1.0:
         logging.info(
             "live positions %s in %.3fs",
-            len(merged), time.perf_counter() - started,
+            len(merged), elapsed,
         )
     return merged
 

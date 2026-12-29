@@ -116,20 +116,25 @@ def scan_once() -> None:
         ticker.start()
 
         def sync_positions(accounts: list, positions: list, force: bool = False) -> list:
-            # New 当前持仓 rows used to wait for the next full snapshot. Read
-            # the live map instead, including while that snapshot is walking.
+            # New 当前持仓 rows used to wait for the next full snapshot. The
+            # map tree is a few dozen milliseconds. Walk it on the same clock
+            # as the account grid, including while a snapshot is still copying.
             nonlocal last_sync, syncing
             if syncing or not accounts:
                 return positions
+            now = time.perf_counter()
+            ready = lp.map_tree_ready()
             behind = lp.positions_behind(accounts, positions)
-            # A full map locate copies every memory region and took about 12s
-            # on this server. A timer made that the hot path and froze 最新价.
-            # Run it when a fill has moved 保证金 away from the rows we have.
+            # A full map locate copies every memory region. Run that only until
+            # the tree head is known, or when an account has margin and no rows.
             if not force and not behind:
-                return positions
+                if not ready or now - last_sync < 0.2:
+                    return positions
             syncing = True
             try:
-                fresh = lp.sync_live_positions(handle, accounts, positions, tick=tick_accounts)
+                fresh = lp.sync_live_positions(
+                    handle, accounts, positions, tick=None if ready else tick_accounts,
+                )
                 last_sync = time.perf_counter()
                 return fresh
             finally:
@@ -142,8 +147,8 @@ def scan_once() -> None:
                 return
             last_tick = now
             current_accounts = accounts
-            # Price ticks run on their own thread. This only looks for a new
-            # 当前持仓 row when 保证金 no longer matches the book.
+            # Price ticks run on their own thread. This walks the 当前持仓 map
+            # so a new fill shows up on the same clock as the account grid.
             fresh = sync_positions(accounts, current_positions)
             with book_lock:
                 current_positions = fresh

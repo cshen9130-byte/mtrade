@@ -169,6 +169,7 @@
   let paintedAsOf = 0;
   let paintedOk = false;
   let paintedError = "";
+  let paintPending = false;
 
   function onBook() {
     paintLink();
@@ -180,8 +181,13 @@
     paintedAsOf = B.state.asOf;
     paintedOk = B.state.ok;
     paintedError = B.state.error || "";
-    if (same) return;
-    P.noteBook();
+    if (same && !paintPending) return;
+    if (!same) P.noteBook();
+    if (C.pageHeld && C.pageHeld()) {
+      paintPending = true;
+      return;
+    }
+    paintPending = false;
     if (C.state.view === "settings") paintSettings();
     else if (C.state.view === "radar" && window.MomRadar) MomRadar.render();
     else if (C.state.view !== "quant") P.render(C.state.view);
@@ -301,6 +307,7 @@
   function boot() {
     C.applyFold();
     C.applyTheme(C.storeLoad("theme") || "light");
+    if (C.bindPageHold) C.bindPageHold();
     bind();
     const token = C.storeLoad("token");
     const user = C.storeLoad("user");

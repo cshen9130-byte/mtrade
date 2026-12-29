@@ -453,6 +453,34 @@
     return document.scrollingElement || document.documentElement;
   }
 
+  let pageTouch = 0;
+  let pageScrolledAt = 0;
+  let pageHoldBound = false;
+
+  function markPageScroll() {
+    pageScrolledAt = Date.now();
+  }
+
+  function bindPageHold() {
+    if (pageHoldBound) return;
+    pageHoldBound = true;
+    const hold = function () { pageTouch += 1; };
+    const release = function () {
+      pageTouch = Math.max(0, pageTouch - 1);
+      markPageScroll();
+    };
+    document.addEventListener("touchstart", hold, { passive: true, capture: true });
+    document.addEventListener("touchend", release, { passive: true, capture: true });
+    document.addEventListener("touchcancel", release, { passive: true, capture: true });
+    document.addEventListener("scroll", markPageScroll, { passive: true, capture: true });
+    window.addEventListener("scroll", markPageScroll, { passive: true });
+  }
+
+  function pageHeld() {
+    if (pageTouch > 0) return true;
+    return Date.now() - pageScrolledAt < 800;
+  }
+
   function bindWrap(wrap) {
     if (!wrap || wrap.dataset.bound === "1") return;
     wrap.dataset.bound = "1";
@@ -493,22 +521,12 @@
     let forwardParent = 0;
     let forwarding = false;
     let parentMoved = false;
-    let velocity = 0;
-    let flingId = 0;
-
-    function stopFling() {
-      if (flingId) {
-        cancelAnimationFrame(flingId);
-        flingId = 0;
-      }
-    }
 
     function atTop() { return wrap.scrollTop <= 1; }
     function atBottom() { return wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 1; }
 
     wrap.addEventListener("touchstart", function (event) {
       if (!event.touches || !event.touches[0]) return;
-      stopFling();
       const touch = event.touches[0];
       startX = touch.clientX;
       startY = lastY = touch.clientY;
@@ -518,7 +536,6 @@
       parentOrigin = parent ? parent.scrollTop : 0;
       forwarding = false;
       parentMoved = false;
-      velocity = 0;
       syncWrapScroll(wrap);
     }, { passive: true });
 
@@ -530,11 +547,8 @@
       if (!axis && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
         axis = Math.abs(dy) >= Math.abs(dx) ? "y" : "x";
       }
-      const now = Date.now();
-      const dt = Math.max(1, now - lastT);
-      velocity = (lastY - touch.clientY) / dt;
       lastY = touch.clientY;
-      lastT = now;
+      lastT = Date.now();
       if (axis !== "y") return;
       if (!forwarding && Math.abs(parent.scrollTop - parentOrigin) > 1) parentMoved = true;
       const canY = wrap.classList.contains("can-scroll-y");
@@ -556,28 +570,8 @@
       wrap.dataset.scrolled = String(Date.now());
     }, { passive: true });
 
-    function endForward() {
-      if (!forwarding || parentMoved || !parent) {
-        forwarding = false;
-        return;
-      }
-      forwarding = false;
-      let speed = velocity * 16;
-      if (Math.abs(speed) < 0.4) return;
-      const step = function () {
-        speed *= 0.95;
-        parent.scrollTop += speed;
-        if (Math.abs(speed) < 0.4) {
-          flingId = 0;
-          return;
-        }
-        flingId = requestAnimationFrame(step);
-      };
-      flingId = requestAnimationFrame(step);
-    }
-
-    wrap.addEventListener("touchend", endForward, { passive: true });
-    wrap.addEventListener("touchcancel", function () { forwarding = false; stopFling(); }, { passive: true });
+    wrap.addEventListener("touchend", function () { forwarding = false; }, { passive: true });
+    wrap.addEventListener("touchcancel", function () { forwarding = false; }, { passive: true });
   }
 
   function tableHeld(host) {
@@ -873,6 +867,8 @@
     applyTheme: applyTheme,
     table: table,
     tableHeld: tableHeld,
+    bindPageHold: bindPageHold,
+    pageHeld: pageHeld,
     lineChart: lineChart,
     barChart: barChart,
   };

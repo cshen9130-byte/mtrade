@@ -19,8 +19,10 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -105,6 +107,13 @@ public class MainActivity extends Activity {
             registerReceiver(installReceiver, filter);
         }
 
+        setupWebView();
+        askNotifyPermission();
+        maybeOpenRadar(getIntent());
+    }
+
+    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
+    private void setupWebView() {
         webView = new WebView(this);
         webView.setBackgroundColor(0xFFE8EDF3);
         WebSettings settings = webView.getSettings();
@@ -124,12 +133,38 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return url == null || !url.startsWith("file:///android_asset/");
             }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                recoverWebView(view);
+                return true;
+            }
         });
         webView.addJavascriptInterface(new Bridge(), "MomNative");
         setContentView(webView);
         webView.loadUrl("file:///android_asset/index.html");
-        askNotifyPermission();
-        maybeOpenRadar(getIntent());
+    }
+
+    private void recoverWebView(WebView crashed) {
+        try {
+            if (crashed != null) {
+                ViewGroup parent = (ViewGroup) crashed.getParent();
+                if (parent != null) {
+                    parent.removeView(crashed);
+                }
+                crashed.destroy();
+            }
+        } catch (Exception ignored) {
+        }
+        if (webView == crashed) {
+            webView = null;
+        }
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                setupWebView();
+            }
+        });
     }
 
     @Override

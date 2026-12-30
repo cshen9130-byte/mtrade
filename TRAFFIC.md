@@ -32,7 +32,7 @@ A 100 ms poll is 10 replies a second. Payload size is what decides the bill.
 
 | Host | Role | Traffic that belongs here |
 |---|---|---|
-| Shanghai `47.102.251.152` | Trading server. Ronghang memory, `live_book_service.py`, HTTPS book. | Live tick, contracts, full book. Phone and desktop 服务器 source read this host directly. |
+| Shanghai `47.102.251.152` | Trading server. Ronghang memory, `live_book_service.py`, HTTPS book. | Live tick, contracts, full book, follow record. Phone and desktop 服务器 source read this host directly. |
 | Hangzhou `8.154.33.143` | Website, login, 量化交易 gate, app update, settlement and research APIs. | Login, quant control, 净值 history, option open dates, APK update. Hangzhou already sends about 0.7–1.0 Mbit/s in the background. |
 
 The live book used to be pushed from Shanghai to Hangzhou, and the desk then downloaded that copy from Hangzhou. That billed **both** servers for the same book, and it kept sending while no phone or desk was open. The current path is pull-only: a client downloads the book only when it asks, and it asks Shanghai.
@@ -122,7 +122,7 @@ Keep the 100 ms live clock. Save money by sending less on each reply.
 
 1. **Ask only while someone is looking.** A screen that is hidden, or an app that is in the background, stops its poll. The server does not push the book to Hangzhou or to a client that did not ask.
 2. **Read the live book from Shanghai.** Login and research pages stay on Hangzhou. Do not copy the live tick through Hangzhou, and do not make the phone download the same book from both hosts.
-3. **Send a static map once.** Contract names, settlement history, VaR sandbox, and other slow tables are fetched on open, then reused. They do not ride on the 100 ms tick.
+3. **Send a static map once.** Contract names, settlement history, VaR sandbox, and other slow tables are fetched on open, then reused. They do not ride on the 100 ms tick. 跟随报单 is the same kind of slow table: the desk reads `/api/follow` every 5 seconds, and that reply carries only the copier links and the lots each follower book still holds.
 4. **Keep the live payload to rows that move.** Accounts, positions, and 最新价 belong on `/api/tick`. A new live field should be a small patch on the same delta, keyed the same way as the current rows.
 5. **Use `as_of` and `delta=1`.** If nothing changed, return `unchanged`. If a few prices changed, return those patches. Fall back to a full snapshot only when the client has no book, or when history cannot rebuild the delta.
 6. **Freeze when the market is shut.** After the close, download the recorded book once, then stop the tick poll. A 60 s health check is enough to catch a later settlement stamp or the next session. Do not keep a live-rate download of a book that is no longer moving.

@@ -69,10 +69,17 @@ public class RadarService extends Service {
 
     private void startWatch() {
         Notification notification = watchNotification();
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(WATCH_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(WATCH_ID, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(WATCH_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(WATCH_ID, notification);
+            }
+        } catch (Throwable ignored) {
+            try {
+                startForeground(WATCH_ID, notification);
+            } catch (Throwable ignoredAgain) {
+            }
         }
     }
 

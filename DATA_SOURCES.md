@@ -14,6 +14,7 @@ These screens follow 设置 → 数据源. They show accounts, positions, fills,
 | 主界面, 成交明细 | Fills the risk client already has |
 | 主界面, 所有报单 and 全部报单 / 已成交 | Orders the risk client already has |
 | 主界面, 本地报单 | Local orders from the same client |
+| 主界面, 跟随报单 | Which source account an rx222 or rc20 row copied. The trading server publishes that record at `https://47.102.251.152/api/follow` with the same login token as the live book. The server Ronghang order grid usually has no rx222 rows, so this column cannot be rebuilt from 所有报单 on that book. |
 | 观测 → 期权 | Option rows from the same client. 成交日期 is the open date on the position-detail row in that memory. The client only keeps that detail for the account it last refreshed, so the other rows take 实际成交日期 from `https://8.154.33.143/ma/api/mom-analysis/option-positions`, the same statement the risk report shows. Any computer that can open the site can read it. The local database is only the fallback when that request fails. A contract the statement does not list was opened after that statement, and the date is the current trading day. |
 | 组合VaR, 风贡时序, 板块持仓, 品种持仓, 期权敞口 | The live book from the same source |
 | 子层观测 → 净值曲线, last point | 当日盈亏, 保证金, 动态权益 from that live account row |
@@ -26,7 +27,7 @@ The client path is the one saved under 设置 → 融航路径. The reader is `l
 
 ### 服务器
 
-The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ronghang`. `live_book_service.py` on that server reads that client’s memory. The phone and the desktop 服务器 source read the live rows at `https://47.102.251.152/api/tick` with the same login token as 量化交易. The first reply is the full tick. Later polls send `as_of` and `delta=1`, and the server returns only the rows that changed. Contract names come once from `https://47.102.251.152/api/contracts`. The full book stays at `/api/book`. A desk does not SSH to the trading server. Aliyun traffic rates, the 100 ms poll, and the rules for new features are in `TRAFFIC.md`.
+The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ronghang`. `live_book_service.py` on that server reads that client’s memory. The phone and the desktop 服务器 source read the live rows at `https://47.102.251.152/api/tick` with the same login token as 量化交易. The first reply is the full tick. Later polls send `as_of` and `delta=1`, and the server returns only the rows that changed. Contract names come once from `https://47.102.251.152/api/contracts`. The full book stays at `/api/book`. 跟随报单 comes from `/api/follow`. A desk does not SSH to the trading server. Aliyun traffic rates, the 100 ms poll, and the rules for new features are in `TRAFFIC.md`.
 
 This mode does not need a local Ronghang client, and it does not need administrator. Contract names come from the server’s `config.dat`.
 

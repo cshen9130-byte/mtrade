@@ -3,9 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#b42318">
   <title>事件视界</title>
-  <link rel="stylesheet" href="app.css?v=36">
+  <link rel="stylesheet" href="app.css?v=42">
 </head>
 <body>
   <div id="login" class="screen">
@@ -314,7 +313,20 @@
             <div class="row">
               <label>跟单倍数</label>
               <button id="multiple-on" class="switch">开</button>
-              <input id="multiple" type="number" min="1" max="10" value="1">
+              <select id="multiple">
+                <option value="1/3">1/3</option>
+                <option value="1/2">1/2</option>
+                <option value="1" selected>1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+                <option value="7">7</option>
+                <option value="8">8</option>
+                <option value="9">9</option>
+                <option value="10">10</option>
+              </select>
               <button id="apply-multiple" class="primary">应用倍数</button>
             </div>
             <p id="multiple-hint" class="teal"></p>
@@ -346,6 +358,11 @@
               <button id="apply-sp-delay" class="primary">应用延迟</button>
             </div>
             <p id="sp-delay-hint" class="teal"></p>
+            <div class="row">
+              <label>补录</label>
+              <button id="backfill" class="primary">补录</button>
+            </div>
+            <p id="backfill-hint" class="teal">点一次会先弹出确认。确认后才补这一次，会直接开仓。</p>
           </section>
 
           <section class="panel">
@@ -381,7 +398,7 @@
         </section>
         <section class="panel">
           <div class="panel-head"><span>更新</span></div>
-          <p>当前版本 <b id="update-current">2.1.5</b></p>
+          <p>当前版本 <b id="update-current">2.3.14</b></p>
           <p>服务器版本 <b id="update-remote">尚未检查</b></p>
           <div class="row">
             <label>自动更新</label>
@@ -414,14 +431,14 @@
   </div>
 
   <script src="signal.js?v=21"></script>
-  <script src="core.js?v=27"></script>
+  <script src="core.js?v=31"></script>
   <script src="book.js?v=22"></script>
   <script src="risk.js?v=22"></script>
   <script src="charts.js?v=24"></script>
-  <script src="pages.js?v=27"></script>
+  <script src="pages.js?v=28"></script>
   <script src="radar.js?v=4"></script>
-  <script src="quant.js?v=21"></script>
+  <script src="quant.js?v=23"></script>
   <script src="update.js?v=21"></script>
-  <script src="app.js?v=29"></script>
+  <script src="app.js?v=32"></script>
 </body>
 </html>

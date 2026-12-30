@@ -16,11 +16,26 @@ from tkinter import messagebox
 
 import app_paths
 import desk_auth
+import desk_source
 
 # Orders are placed by quant_service on the ECS, never by a copy on this PC.
 # The desk calls the website API. That host checks the login and forwards
 # to the service. This computer does not SSH to the trading server.
 TRADING_HOST = "izu599vtldpfiiz"
+RATIO_CHOICES = ("1/3", "1/2", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10")
+
+
+def parse_ratio(value) -> str:
+    text = str(value or "").strip()
+    if text in RATIO_CHOICES:
+        return text
+    return ""
+
+
+def ratio_of(run: dict | None) -> str:
+    if not run:
+        return "1"
+    return parse_ratio(run.get("ratio") or run.get("multiple_set") or run.get("multiple") or 1) or "1"
 
 try:
     import signal_rules
@@ -76,7 +91,8 @@ def _save_catalog(rows: list[dict]) -> None:
 _emergency_lock = threading.RLock()
 _EMERGENCY_PATH: Path | None = None
 EMERGENCY_ACCOUNTS = ("rx000", "rx222", "rc20")
-# rx222 copies other accounts. It does not copy itself, rx000, or rc20.
+# rx222 and rc20 copy other accounts. They do not copy themselves, rx000, or each other.
+_COPY_ACCOUNTS = frozenset({"rx222", "rc20"})
 _NOT_FOLLOWED = frozenset({"rx000", "rx222", "rc20"})
 _ACCOUNT_NAME = re.compile(r"^[a-z][a-z0-9]{1,15}$")
 
@@ -173,6 +189,9 @@ class QuantPage(tk.Frame):
         self._runs: list[dict] = []
         self._online = False
         self._want = False
+        self._orders_at = 0.0
+        self._follow_at = 0.0
+        self._positions_at = 0.0
         self._dirty = False
         self._placeholder_on = False
         self._parsed = None
@@ -208,6 +227,9 @@ class QuantPage(tk.Frame):
         self._buttons: list[tk.Button] = []
         self._strips: list[tuple[tk.Widget, str]] = []
         self._outlines: list[tk.Widget] = []
+        self._heads: list[tk.Widget] = []
+        self._lines: list[tk.Widget] = []
+        self._param_hints: list[tk.Label] = []
         self._build()
         self.bind_all("<B1-Motion>", self._drag_motion, add="+")
         self.bind_all("<ButtonRelease-1>", self._drag_release, add="+")
@@ -216,6 +238,7 @@ class QuantPage(tk.Frame):
 
     def notify_shown(self) -> None:
         self._want = True
+        self._pull_desk_positions()
         self.after(50, self._show_layout)
 
     def apply_theme(self, palette: dict) -> None:
@@ -239,6 +262,18 @@ class QuantPage(tk.Frame):
                 highlightcolor=colors["TEAL"],
             )
         for button in self._buttons:
+            if getattr(button, "_switch", False):
+                self._paint_switch(button, button.cget("text") == "开")
+                continue
+            if getattr(button, "_select", False):
+                button.configure(
+                    bg=colors["HEAD"],
+                    fg=colors["INK"],
+                    activebackground=colors["PICK"],
+                    activeforeground=colors["INK"],
+                    highlightbackground=colors["LINE"],
+                )
+                continue
             primary = getattr(button, "_primary", False)
             button.configure(
                 bg=colors["TEAL"] if primary else colors["FIELD"],
@@ -251,7 +286,17 @@ class QuantPage(tk.Frame):
             widget.configure(bg=colors[key])
         for widget in self._outlines:
             widget.configure(highlightbackground=colors["LINE"])
+        for widget in self._heads:
+            widget.configure(bg=colors["HEAD"])
+        for widget in self._lines:
+            widget.configure(bg=colors["LINE"])
         self.box.configure(fg=colors["MUTED"] if self._placeholder_on else colors["INK"])
+        if hasattr(self, "param_canvas"):
+            self.param_canvas.configure(bg=colors["PANEL"])
+        if hasattr(self, "log"):
+            self.log.configure(bg=colors["HEAD"], fg=colors["MUTED"], highlightbackground=colors["LINE"])
+        if hasattr(self, "order_tree"):
+            self._paint_tree_style()
         if self._online:
             self.link.configure(fg=colors["TEAL"])
         else:
@@ -345,74 +390,62 @@ class QuantPage(tk.Frame):
         self._panels.append(self.run_body)
         self._outlines.append(self.run_body)
 
-        param = tk.Frame(right, bg=colors["PANEL"], highlightthickness=1, highlightbackground=colors["LINE"])
+        param = tk.Frame(right, bg=colors["BG"])
         param.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
         self._panels.append(param)
-        self._outlines.append(param)
-        self.param_title = self._head(param, "参数", "")
-        body = tk.Frame(param, bg=colors["PANEL"])
-        body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        split = self.account in _COPY_ACCOUNTS
+        # An unused uniform column still keeps the other column's requested width,
+        # which left a blank strip beside 参数 on accounts that do not copy.
+        if split:
+            param.columnconfigure(0, weight=1, uniform="param")
+            param.columnconfigure(1, weight=1, uniform="param")
+        else:
+            param.columnconfigure(0, weight=1)
+        param.rowconfigure(0, weight=1)
+        param_left = tk.Frame(param, bg=colors["PANEL"], highlightthickness=1, highlightbackground=colors["LINE"])
+        param_left.grid(row=0, column=0, sticky="nsew", padx=(0, 4 if split else 0))
+        self._panels.append(param_left)
+        self._outlines.append(param_left)
+        self.param_title = self._head(param_left, "参数", "")
+        hold = tk.Frame(param_left, bg=colors["PANEL"])
+        hold.pack(fill="both", expand=True)
+        self._panels.append(hold)
+        self.param_canvas = tk.Canvas(hold, bg=colors["PANEL"], highlightthickness=0, bd=0)
+        param_scroll = ttk.Scrollbar(hold, command=self.param_canvas.yview)
+        self.param_canvas.configure(yscrollcommand=param_scroll.set)
+        self.param_canvas.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=(2, 4))
+        param_scroll.pack(side="right", fill="y")
+        body = tk.Frame(self.param_canvas, bg=colors["PANEL"])
+        self._param_window = self.param_canvas.create_window((12, 10), window=body, anchor="nw")
+        body.pack_propagate(True)
         self._panels.append(body)
+        body.bind("<Configure>", self._param_body_configured)
+        self.param_canvas.bind("<Configure>", self._param_canvas_configured)
+        self.param_canvas.bind("<MouseWheel>", self._param_wheel)
+        body.bind("<MouseWheel>", self._param_wheel)
+        if split:
+            self._build_order_panel(param)
         self.signal_form = tk.Frame(body, bg=colors["PANEL"])
         self._panels.append(self.signal_form)
-        scale_row = tk.Frame(self.signal_form, bg=colors["PANEL"])
-        scale_row.pack(fill="x", pady=(8, 0))
-        self._panels.append(scale_row)
-        scale_label = tk.Label(scale_row, text="倍数", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        scale_label.pack(side="left")
-        self._inks.append(scale_label)
+        self.rules = self._rules_note(
+            self.signal_form,
+            "每日一组，一多一空，上期所有色：CU 铜、AL 铝、ZN 锌、PB 铅、NI 镍、SN 锡。"
+            "交易日期是日盘那天。开仓是前一晚 21:00 到 21:01，对着盘口打，3 秒不成交就撤掉再追，到 21:01 没建满就撤单平仓。"
+            "当天 14:55 平今。所以 12-11 的信号在 12-10 晚上这个窗口开仓。周六日盘从周五 21:00 开始。"
+            "休市日和节后没有夜盘的交易日不会下单。",
+        )
+        scale_card = self._param_card(self.signal_form, "仓位")
+        scale_controls, self.signal_scale_hint = self._setting_row(scale_card, "倍数", last=True)
         self.signal_scale_var = tk.StringVar(value="4" if self.account == "rx000" else "1")
         self.signal_scale_var.trace_add("write", self._mark_signal_scale)
-        self.signal_scale_box = tk.Spinbox(
-            scale_row,
-            from_=1,
-            to=10,
-            textvariable=self.signal_scale_var,
-            width=6,
-            font=UI,
-            bg=colors["FIELD"],
-            fg=colors["INK"],
-            buttonbackground=colors["BAR"],
-            relief="flat",
-            justify="center",
-            highlightthickness=1,
-            highlightbackground=colors["LINE"],
-        )
-        self.signal_scale_box.pack(side="left", padx=(0, 8))
-        self._fields.append(self.signal_scale_box)
-        self.b_signal_scale = self._button(scale_row, "应用倍数", self._apply_signal_scale, primary=True)
-        self.signal_scale_hint = tk.Label(
-            scale_row,
-            text="信号 1 手，本账户下 %s 手" % self.signal_scale_var.get(),
-            bg=colors["PANEL"],
-            fg=colors["TEAL"],
-            font=UI,
-            anchor="w",
-        )
-        self.signal_scale_hint.pack(side="left", padx=(4, 0))
-        self._panels.append(self.signal_scale_hint)
-        self.rules = tk.Label(
-            self.signal_form,
-            text=(
-                "每日一组，一多一空，上期所有色：CU 铜、AL 铝、ZN 锌、PB 铅、NI 镍、SN 锡。"
-                "交易日期是日盘那天。开仓是前一晚 21:00 到 21:01，对着盘口打，3 秒不成交就撤掉再追，到 21:01 没建满就撤单平仓。"
-                "当天 14:55 平今。所以 12-11 的信号在 12-10 晚上这个窗口开仓。周六日盘从周五 21:00 开始。"
-                "休市日和节后没有夜盘的交易日不会下单。"
-            ),
-            bg=colors["PANEL"],
-            fg=colors["MUTED"],
-            font=UI_S,
-            justify="left",
-            anchor="w",
-            wraplength=640,
-        )
-        self.rules.pack(fill="x", pady=(8, 6))
-        self._panels.append(self.rules)
-        self._mutes.append(self.rules)
-        body.bind("<Configure>", lambda event: self.rules.configure(wraplength=max(280, event.width - 8)))
+        self.signal_scale_box = self._spin(scale_controls, self.signal_scale_var, 1, 10)
+        self.b_signal_scale = self._button(scale_controls, "应用倍数", self._apply_signal_scale, primary=True)
+        self.signal_scale_hint.configure(text="信号 1 手，本账户下 %s 手" % self.signal_scale_var.get(), fg=colors["MUTED"])
+        self._mutes.remove(self.signal_scale_hint)
 
+        signal_card = self._param_card(self.signal_form, "信号")
         self.box = tk.Text(
-            self.signal_form,
+            signal_card,
             height=5,
             font=UI,
             bg=colors["FIELD"],
@@ -424,10 +457,10 @@ class QuantPage(tk.Frame):
             highlightcolor=colors["TEAL"],
             wrap="word",
             undo=True,
-            padx=8,
-            pady=6,
+            padx=10,
+            pady=8,
         )
-        self.box.pack(fill="x")
+        self.box.pack(fill="x", pady=(4, 0))
         self._fields.append(self.box)
         self.box.bind("<Key>", self._mark_dirty)
         self.box.bind("<<Paste>>", self._mark_dirty)
@@ -435,8 +468,8 @@ class QuantPage(tk.Frame):
         self.box.bind("<FocusOut>", self._focus_out)
         self._show_placeholder()
 
-        row = tk.Frame(self.signal_form, bg=colors["PANEL"])
-        row.pack(fill="x", pady=8)
+        row = tk.Frame(signal_card, bg=colors["PANEL"])
+        row.pack(fill="x", pady=(10, 2))
         self._panels.append(row)
         self.b_parse = self._button(row, "解析信号", self._parse)
         self.b_send = self._button(row, "发送执行", self._send, primary=True)
@@ -452,235 +485,233 @@ class QuantPage(tk.Frame):
 
         self.mirror_form = tk.Frame(body, bg=colors["PANEL"])
         self._panels.append(self.mirror_form)
-        self.mirror_rules = tk.Label(
+        self.mirror_rules = self._rules_note(
             self.mirror_form,
-            text=(
-                "在服务器上跟 rx000，不在这台电脑上下单。启动时已经在簿上的单不跟。"
-                "单独一笔开仓比 rx000 被动下面设置的跳数。"
-                "15 秒内一多一空，哪怕不同合约，先不挂单，等任一腿比 rx000 有利同样的跳数，再两腿按当时市价一起下。"
-                "同一合约、同样手数、3 秒内的反向开仓按市价立即下。"
-                "平仓只平这台跟单自己开过的那一侧。"
-                "倍数 1 是同样手数。已经跟出的单不因改倍数或改跳数而改量改价。"
-                "暂停后，还没开始跟的新单不再跟；已经在等的价差单仍会按上面的规则下出。"
-            ),
-            bg=colors["PANEL"],
-            fg=colors["MUTED"],
-            font=UI_S,
-            justify="left",
-            anchor="w",
-            wraplength=640,
+            "在服务器上跟 rx000，不在这台电脑上下单。启动时已经在簿上的单不跟。"
+            "单独一笔开仓比 rx000 被动下面设置的跳数。"
+            "15 秒内一多一空，哪怕不同合约，先不挂单，等任一腿比 rx000 有利同样的跳数，再两腿按当时市价一起下。"
+            "同一合约、同样手数、3 秒内的反向开仓按市价立即下。"
+            "平仓只平这台跟单自己开过的那一侧。"
+            "倍数 1 是同样手数。已经跟出的单不因改倍数或改跳数而改量改价。"
+            "暂停后，还没开始跟的新单不再跟；已经在等的价差单仍会按上面的规则下出。",
         )
-        self.mirror_rules.pack(fill="x", pady=(8, 6))
-        self._panels.append(self.mirror_rules)
-        self._mutes.append(self.mirror_rules)
-        account_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
-        account_row.pack(fill="x", pady=(4, 0))
-        self._panels.append(account_row)
-        account_label = tk.Label(account_row, text="跟单账户", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        account_label.pack(side="left")
-        self._inks.append(account_label)
+        account_card = self._param_card(self.mirror_form, "跟单")
+        account_controls, _account_hint = self._setting_row(account_card, "跟单账户", last=True, hint=False)
         self.source_var = tk.StringVar()
         self._source_pop = None
         self._source_click = None
         self._source_shown: list[str] = []
-        self.source_button = self._button(account_row, "选择账户  ▾", self._open_source_menu)
-        self.source_button.configure(width=14, anchor="w")
-        multiple_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
-        multiple_row.pack(fill="x", pady=(8, 0))
-        self._panels.append(multiple_row)
-        multiple_label = tk.Label(multiple_row, text="跟单倍数", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        multiple_label.pack(side="left")
-        self._inks.append(multiple_label)
-        self.b_multiple_on = self._button(multiple_row, "开", self._toggle_multiple)
+        self.source_button = self._button(account_controls, "选择账户  ▾", self._open_source_menu)
+        self.source_button._select = True
+        self.source_button.configure(
+            width=16,
+            anchor="w",
+            padx=12,
+            pady=4,
+            bg=colors["HEAD"],
+            highlightthickness=1,
+            highlightbackground=colors["LINE"],
+        )
+
+        size_card = self._param_card(self.mirror_form, "仓位")
+        multiple_controls, self.mirror_hint = self._setting_row(size_card, "跟单倍数")
+        self.b_multiple_on = self._switch(multiple_controls, "开", self._toggle_multiple)
         self.multiple_var = tk.StringVar(value="1")
         self.multiple_var.trace_add("write", self._mark_multiple)
-        self.multiple_box = tk.Spinbox(
-            multiple_row,
-            from_=1,
-            to=10,
+        self.multiple_box = ttk.Combobox(
+            multiple_controls,
             textvariable=self.multiple_var,
+            values=RATIO_CHOICES,
             width=6,
             font=UI,
-            bg=colors["FIELD"],
-            fg=colors["INK"],
-            buttonbackground=colors["BAR"],
-            relief="flat",
             justify="center",
-            highlightthickness=1,
-            highlightbackground=colors["LINE"],
+            state="readonly",
+            style="Desk.TCombobox",
         )
-        self.multiple_box.pack(side="left", padx=(10, 8))
-        self._fields.append(self.multiple_box)
-        self.b_multiple = self._button(multiple_row, "应用倍数", self._apply_multiple, primary=True)
-        ticks_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
-        ticks_row.pack(fill="x", pady=(8, 0))
-        self._panels.append(ticks_row)
-        ticks_label = tk.Label(ticks_row, text="跳数偏好", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        ticks_label.pack(side="left")
-        self._inks.append(ticks_label)
-        self.b_ticks_on = self._button(ticks_row, "开", self._toggle_ticks)
+        self.multiple_box.pack(side="left", padx=(8, 8), ipady=1)
+        self.b_multiple = self._button(multiple_controls, "应用倍数", self._apply_multiple, primary=True)
+        self.mirror_hint.configure(text="rx000 下 1 手，本账户下 1 手")
+
+        ticks_controls, self.ticks_hint = self._setting_row(size_card, "跳数偏好", last=True)
+        self.b_ticks_on = self._switch(ticks_controls, "开", self._toggle_ticks)
         self.ticks_var = tk.StringVar(value="3")
         self.ticks_var.trace_add("write", self._mark_ticks)
-        self.ticks_box = tk.Spinbox(
-            ticks_row,
-            from_=0,
-            to=10,
-            textvariable=self.ticks_var,
-            width=6,
-            font=UI,
-            bg=colors["FIELD"],
-            fg=colors["INK"],
-            buttonbackground=colors["BAR"],
-            relief="flat",
-            justify="center",
-            highlightthickness=1,
-            highlightbackground=colors["LINE"],
-        )
-        self.ticks_box.pack(side="left", padx=(10, 8))
-        self._fields.append(self.ticks_box)
-        self.b_ticks = self._button(ticks_row, "应用跳数", self._apply_ticks, primary=True)
-        self.ticks_hint = tk.Label(
-            self.mirror_form,
-            text="单腿被动 3 跳；价差有利 3 跳才一起下",
-            bg=colors["PANEL"],
-            fg=colors["TEAL"],
-            font=UI,
-            anchor="w",
-        )
-        self.ticks_hint.pack(fill="x", pady=(8, 0))
-        self._panels.append(self.ticks_hint)
+        self.ticks_box = self._spin(ticks_controls, self.ticks_var, 0, 10)
+        self.b_ticks = self._button(ticks_controls, "应用跳数", self._apply_ticks, primary=True)
+        self.ticks_hint.configure(text="单腿被动 3 跳；价差有利 3 跳才一起下")
 
-        delay_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
-        delay_row.pack(fill="x", pady=(8, 0))
-        self._panels.append(delay_row)
-        delay_label = tk.Label(delay_row, text="延迟下单", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        delay_label.pack(side="left")
-        self._inks.append(delay_label)
-        self.b_delay_on = self._button(delay_row, "开", self._toggle_delay)
+        exec_card = self._param_card(self.mirror_form, "执行")
+        delay_controls, self.delay_hint = self._setting_row(exec_card, "延迟下单", last=True)
+        self.b_delay_on = self._switch(delay_controls, "开", self._toggle_delay)
         self.delay_var = tk.StringVar(value="1")
         self.delay_var.trace_add("write", self._mark_delay)
-        self.delay_box = tk.Spinbox(
-            delay_row,
-            from_=0,
-            to=30,
-            textvariable=self.delay_var,
-            width=6,
-            font=UI,
-            bg=colors["FIELD"],
-            fg=colors["INK"],
-            buttonbackground=colors["BAR"],
-            relief="flat",
-            justify="center",
-            highlightthickness=1,
-            highlightbackground=colors["LINE"],
-        )
-        self.delay_box.pack(side="left", padx=(10, 4))
-        self._fields.append(self.delay_box)
-        delay_unit = tk.Label(delay_row, text="秒", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        delay_unit.pack(side="left", padx=(0, 8))
-        self._inks.append(delay_unit)
-        self.b_delay = self._button(delay_row, "应用延迟", self._apply_delay, primary=True)
-        self.delay_hint = tk.Label(
-            self.mirror_form,
-            text="成交看到后等 1 秒再下",
-            bg=colors["PANEL"],
-            fg=colors["TEAL"],
-            font=UI,
-            anchor="w",
-        )
-        self.delay_hint.pack(fill="x", pady=(8, 0))
-        self._panels.append(self.delay_hint)
-        sp_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
-        sp_row.pack(fill="x", pady=(8, 0))
-        self._panels.append(sp_row)
-        sp_label = tk.Label(sp_row, text="跟SP单", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        sp_label.pack(side="left")
-        self._inks.append(sp_label)
-        self.b_sp_on = self._button(sp_row, "开", self._toggle_sp)
-        self.sp_hint = tk.Label(
-            self.mirror_form,
-            text="套利单一并跟",
-            bg=colors["PANEL"],
-            fg=colors["TEAL"],
-            font=UI,
-            anchor="w",
-        )
-        self.sp_hint.pack(fill="x", pady=(8, 0))
-        self._panels.append(self.sp_hint)
-        sp_delay_row = tk.Frame(self.mirror_form, bg=colors["PANEL"])
-        sp_delay_row.pack(fill="x", pady=(8, 0))
-        self._panels.append(sp_delay_row)
-        sp_delay_label = tk.Label(sp_delay_row, text="SP延迟", width=8, anchor="w", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        sp_delay_label.pack(side="left")
-        self._inks.append(sp_delay_label)
-        self.b_sp_delay_on = self._button(sp_delay_row, "关", self._toggle_sp_delay)
+        self.delay_box = self._spin(delay_controls, self.delay_var, 0, 30)
+        delay_unit = tk.Label(delay_controls, text="秒", bg=colors["PANEL"], fg=colors["MUTED"], font=UI)
+        delay_unit.pack(side="left", padx=(6, 8))
+        self._mutes.append(delay_unit)
+        self.b_delay = self._button(delay_controls, "应用延迟", self._apply_delay, primary=True)
+        self.delay_hint.configure(text="成交看到后等 1 秒再下")
+
+        sp_card = self._param_card(self.mirror_form, "套利")
+        sp_controls, self.sp_hint = self._setting_row(sp_card, "跟SP单")
+        self.b_sp_on = self._switch(sp_controls, "开", self._toggle_sp)
+        self.sp_hint.configure(text="套利单一并跟")
+        sp_delay_controls, self.sp_delay_hint = self._setting_row(sp_card, "SP延迟", last=True)
+        self.b_sp_delay_on = self._switch(sp_delay_controls, "关", self._toggle_sp_delay)
         self.sp_delay_var = tk.StringVar(value="1")
         self.sp_delay_var.trace_add("write", self._mark_sp_delay)
-        self.sp_delay_box = tk.Spinbox(
-            sp_delay_row,
-            from_=0,
-            to=30,
-            textvariable=self.sp_delay_var,
-            width=6,
-            font=UI,
-            bg=colors["FIELD"],
-            fg=colors["INK"],
-            buttonbackground=colors["BAR"],
-            relief="flat",
-            justify="center",
-            highlightthickness=1,
-            highlightbackground=colors["LINE"],
-        )
-        self.sp_delay_box.pack(side="left", padx=(10, 4))
-        self._fields.append(self.sp_delay_box)
-        sp_delay_unit = tk.Label(sp_delay_row, text="秒", bg=colors["PANEL"], fg=colors["INK"], font=UI)
-        sp_delay_unit.pack(side="left", padx=(0, 8))
-        self._inks.append(sp_delay_unit)
-        self.b_sp_delay = self._button(sp_delay_row, "应用延迟", self._apply_sp_delay, primary=True)
-        self.sp_delay_hint = tk.Label(
-            self.mirror_form,
-            text="SP延迟关着：套利单看到成交马上跟",
-            bg=colors["PANEL"],
-            fg=colors["TEAL"],
-            font=UI,
-            anchor="w",
-        )
-        self.sp_delay_hint.pack(fill="x", pady=(8, 0))
-        self._panels.append(self.sp_delay_hint)
-        self.mirror_hint = tk.Label(
-            self.mirror_form,
-            text="rx000 下 1 手，本账户下 1 手",
-            bg=colors["PANEL"],
-            fg=colors["TEAL"],
-            font=UI,
-            anchor="w",
-        )
-        self.mirror_hint.pack(fill="x", pady=(8, 0))
-        self._panels.append(self.mirror_hint)
+        self.sp_delay_box = self._spin(sp_delay_controls, self.sp_delay_var, 0, 30)
+        sp_delay_unit = tk.Label(sp_delay_controls, text="秒", bg=colors["PANEL"], fg=colors["MUTED"], font=UI)
+        sp_delay_unit.pack(side="left", padx=(6, 8))
+        self._mutes.append(sp_delay_unit)
+        self.b_sp_delay = self._button(sp_delay_controls, "应用延迟", self._apply_sp_delay, primary=True)
+        self.sp_delay_hint.configure(text="SP延迟关着：套利单看到成交马上跟")
+
+        backfill_card = self._param_card(self.mirror_form, "补录")
+        backfill_controls, self.backfill_hint = self._setting_row(backfill_card, "补录", last=True)
+        self.b_backfill = self._button(backfill_controls, "补录", self._apply_backfill, primary=True)
+        self.backfill_hint.configure(text="点一次会先弹出确认。确认后才补这一次，会直接开仓。")
         self.mirror_notice = tk.Label(self.mirror_form, text="", bg=colors["PANEL"], fg=colors["MUTED"], font=UI_S, anchor="w")
-        self.mirror_notice.pack(fill="x", pady=(6, 0))
+        self.mirror_notice.pack(fill="x", pady=(2, 4))
         self._panels.append(self.mirror_notice)
         self._mutes.append(self.mirror_notice)
+
+        self.log_hold = tk.Frame(body, bg=colors["PANEL"])
+        self.log_hold.pack(fill="x", pady=(4, 10))
+        self._panels.append(self.log_hold)
+        log_caption = tk.Label(self.log_hold, text="运行记录", bg=colors["PANEL"], fg=colors["MUTED"], font=UI_S, anchor="w")
+        log_caption.pack(fill="x", pady=(0, 6))
+        self._panels.append(log_caption)
+        self._mutes.append(log_caption)
         self.log = tk.Text(
-            body,
+            self.log_hold,
             height=6,
             font=UI_S,
-            bg=colors["FIELD"],
+            bg=colors["HEAD"],
             fg=colors["MUTED"],
             relief="flat",
             highlightthickness=1,
             highlightbackground=colors["LINE"],
             highlightcolor=colors["TEAL"],
             wrap="word",
-            padx=8,
-            pady=4,
+            padx=10,
+            pady=8,
         )
-        self.log.pack(fill="both", expand=True, pady=(8, 0))
+        self.log.pack(fill="x")
         self.log.configure(state="disabled")
         self._fields.append(self.log)
+        self._heads.append(self.log)
+        self._bind_param_wheel(body)
         self._render()
         if _IMPORT_ERROR:
             self._show_preview(None)
+
+    def _rules_note(self, parent, text: str) -> tk.Label:
+        colors = self.palette
+        note = tk.Frame(parent, bg=colors["HEAD"], highlightthickness=1, highlightbackground=colors["LINE"])
+        note.pack(fill="x", pady=(0, 10))
+        self._heads.append(note)
+        self._outlines.append(note)
+        caption = tk.Label(note, text="规则说明", bg=colors["HEAD"], fg=colors["MUTED"], font=UI_S, anchor="w")
+        caption.pack(fill="x", padx=12, pady=(8, 0))
+        self._heads.append(caption)
+        self._mutes.append(caption)
+        label = tk.Label(
+            note,
+            text=text,
+            bg=colors["HEAD"],
+            fg=colors["MUTED"],
+            font=UI_S,
+            justify="left",
+            anchor="w",
+            wraplength=320,
+        )
+        label.pack(fill="x", padx=12, pady=(4, 10))
+        self._heads.append(label)
+        self._mutes.append(label)
+        return label
+
+    def _param_card(self, parent, title: str) -> tk.Frame:
+        colors = self.palette
+        card = tk.Frame(parent, bg=colors["PANEL"], highlightthickness=1, highlightbackground=colors["LINE"])
+        card.pack(fill="x", pady=(0, 10))
+        self._panels.append(card)
+        self._outlines.append(card)
+        caption = tk.Label(card, text=title, bg=colors["HEAD"], fg=colors["MUTED"], font=UI_S, anchor="w")
+        caption.pack(fill="x")
+        caption.configure(padx=12, pady=6)
+        self._heads.append(caption)
+        self._mutes.append(caption)
+        body = tk.Frame(card, bg=colors["PANEL"])
+        body.pack(fill="x", padx=12, pady=(2, 4))
+        self._panels.append(body)
+        return body
+
+    def _setting_row(self, parent, title: str, last: bool = False, hint: bool = True):
+        colors = self.palette
+        block = tk.Frame(parent, bg=colors["PANEL"])
+        block.pack(fill="x")
+        self._panels.append(block)
+        top = tk.Frame(block, bg=colors["PANEL"])
+        top.pack(fill="x", pady=(8, 0 if hint else 8))
+        self._panels.append(top)
+        label = tk.Label(top, text=title, bg=colors["PANEL"], fg=colors["INK"], font=UI_B, anchor="w")
+        label.pack(side="left")
+        self._inks.append(label)
+        controls = tk.Frame(top, bg=colors["PANEL"])
+        controls.pack(side="right")
+        self._panels.append(controls)
+        hint_label = None
+        if hint:
+            hint_label = tk.Label(
+                block,
+                text="",
+                bg=colors["PANEL"],
+                fg=colors["MUTED"],
+                font=UI_S,
+                anchor="w",
+                justify="left",
+                wraplength=320,
+            )
+            hint_label.pack(fill="x", pady=(3, 8))
+            self._panels.append(hint_label)
+            self._mutes.append(hint_label)
+            self._param_hints.append(hint_label)
+        if not last:
+            line = tk.Frame(block, bg=colors["LINE"], height=1)
+            line.pack(fill="x")
+            self._lines.append(line)
+        return controls, hint_label
+
+    def _spin(self, parent, var, lo: int, hi: int) -> tk.Spinbox:
+        colors = self.palette
+        box = tk.Spinbox(
+            parent,
+            from_=lo,
+            to=hi,
+            textvariable=var,
+            width=5,
+            font=UI,
+            bg=colors["FIELD"],
+            fg=colors["INK"],
+            buttonbackground=colors["BAR"],
+            relief="flat",
+            justify="center",
+            highlightthickness=1,
+            highlightbackground=colors["LINE"],
+            highlightcolor=colors["TEAL"],
+            bd=0,
+        )
+        box.pack(side="left", padx=(8, 0), ipady=2)
+        self._fields.append(box)
+        return box
+
+    def _switch(self, parent, text: str, command) -> tk.Button:
+        button = self._button(parent, text, command)
+        button._switch = True
+        button.configure(width=3, padx=8, pady=2)
+        self._paint_switch(button, text == "开")
+        return button
 
     def _head(self, parent, title: str, meta: str) -> tk.Label:
         colors = self.palette
@@ -703,6 +734,457 @@ class QuantPage(tk.Frame):
         if title.startswith("参数"):
             self._param_label = label
         return label
+
+    def _build_order_panel(self, parent) -> None:
+        colors = self.palette
+        panel = tk.Frame(parent, bg=colors["PANEL"], highlightthickness=1, highlightbackground=colors["LINE"])
+        panel.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        self._panels.append(panel)
+        self._outlines.append(panel)
+        self.book_title = self._head(panel, "跟单报单", "")
+        head = panel.winfo_children()[0]
+        self.b_book_switch = self._button(head, "当前持仓", self._toggle_book)
+        self.b_book_switch.pack(side="right", padx=(0, 8), pady=3)
+        self.b_source_switch = self._button(head, "跟随持仓", self._show_source_book)
+        self.b_source_switch.pack(side="right", padx=(0, 6), pady=3)
+        self.order_meta = tk.Label(panel, text="全部跟随账户", bg=colors["BAR"], fg=colors["MUTED"], font=UI_S)
+        self.order_meta.place(in_=head, relx=1.0, x=-168, rely=0.5, anchor="e")
+        self._bars.append(self.order_meta)
+        self._mutes.append(self.order_meta)
+        hold = tk.Frame(panel, bg=colors["PANEL"])
+        hold.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self._panels.append(hold)
+        columns = (
+            "when", "source", "instrument", "side", "offset", "source_lots",
+            "copied_lots", "copy_status", "origin", "status", "source_order", "order_id",
+        )
+        self.order_tree = ttk.Treeview(hold, columns=columns, show="headings", style="Desk.Treeview")
+        headings = {
+            "when": "时间",
+            "source": "跟随账户",
+            "instrument": "合约",
+            "side": "买卖",
+            "offset": "开平",
+            "source_lots": "源手",
+            "copied_lots": "已跟",
+            "copy_status": "跟单",
+            "origin": "来源",
+            "status": "源状态",
+            "source_order": "源报单",
+            "order_id": "本账户报单",
+        }
+        widths = {
+            "when": 86, "source": 58, "instrument": 62, "side": 32, "offset": 36,
+            "source_lots": 36, "copied_lots": 36, "copy_status": 64, "origin": 36,
+            "status": 78, "source_order": 72, "order_id": 72,
+        }
+        for key in columns:
+            self.order_tree.heading(key, text=headings[key])
+            self.order_tree.column(key, width=widths[key], minwidth=30, stretch=key in ("copy_status", "status"), anchor="center")
+        yscroll = ttk.Scrollbar(hold, command=self.order_tree.yview)
+        xscroll = ttk.Scrollbar(hold, orient="horizontal", command=self.order_tree.xview)
+        self.order_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.order_tree.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        hold.rowconfigure(0, weight=1)
+        hold.columnconfigure(0, weight=1)
+        self.order_empty = tk.Label(hold, text="还没有跟单报单", bg=colors["PANEL"], fg=colors["MUTED"], font=UI_S)
+        self._panels.append(self.order_empty)
+        self._mutes.append(self.order_empty)
+        pos_columns = ("account", "instrument", "side", "hedge", "day_pnl", "today", "yesterday", "volume", "followed")
+        self.pos_tree = ttk.Treeview(hold, columns=pos_columns, show="headings", style="Desk.Treeview")
+        pos_headings = {
+            "account": "账号",
+            "instrument": "合约",
+            "side": "买卖",
+            "hedge": "投保",
+            "day_pnl": "逐日浮盈",
+            "today": "今仓",
+            "yesterday": "昨仓",
+            "volume": "持仓量",
+            "followed": "跟随报单",
+        }
+        pos_widths = {
+            "account": 58, "instrument": 72, "side": 36, "hedge": 40, "day_pnl": 72,
+            "today": 40, "yesterday": 40, "volume": 48, "followed": 72,
+        }
+        for key in pos_columns:
+            self.pos_tree.heading(key, text=pos_headings[key])
+            self.pos_tree.column(key, width=pos_widths[key], minwidth=32, stretch=key in ("day_pnl", "followed"), anchor="center")
+        self.pos_tree.grid(row=0, column=0, sticky="nsew")
+        self.pos_tree.grid_remove()
+        self.pos_empty = tk.Label(hold, text="无持仓", bg=colors["PANEL"], fg=colors["MUTED"], font=UI_S)
+        self._panels.append(self.pos_empty)
+        self._mutes.append(self.pos_empty)
+        src_columns = ("account", "instrument", "side", "hedge", "volume", "today", "yesterday", "follow_status")
+        self.src_tree = ttk.Treeview(hold, columns=src_columns, show="headings", style="Desk.Treeview")
+        src_headings = {
+            "account": "账号",
+            "instrument": "合约",
+            "side": "买卖",
+            "hedge": "投保",
+            "volume": "持仓量",
+            "today": "今仓",
+            "yesterday": "昨仓",
+            "follow_status": "跟单状态",
+        }
+        src_widths = {
+            "account": 58, "instrument": 78, "side": 36, "hedge": 40,
+            "volume": 48, "today": 40, "yesterday": 40, "follow_status": 88,
+        }
+        for key in src_columns:
+            self.src_tree.heading(key, text=src_headings[key])
+            self.src_tree.column(key, width=src_widths[key], minwidth=32, stretch=key in ("instrument", "follow_status"), anchor="center")
+        self.src_tree.grid(row=0, column=0, sticky="nsew")
+        self.src_tree.grid_remove()
+        self.src_empty = tk.Label(hold, text="跟随账户没有持仓", bg=colors["PANEL"], fg=colors["MUTED"], font=UI_S)
+        self._panels.append(self.src_empty)
+        self._mutes.append(self.src_empty)
+        self._book_mode = "orders"
+        self._source_positions: list[dict] = []
+        self._src_sig = None
+        self._source_positions_at = 0.0
+        self._order_sig = None
+        self._orders: list[dict] = []
+        self._pos_sig = None
+        self._positions: list[dict] = []
+        self._opens: list[dict] = []
+        self._follow_at = 0.0
+        self._paint_tree_style()
+
+    def _paint_tree_style(self) -> None:
+        colors = self.palette
+        style = ttk.Style(self)
+        style.configure(
+            "Desk.Treeview",
+            background=colors["FIELD"],
+            fieldbackground=colors["FIELD"],
+            foreground=colors["INK"],
+            rowheight=22,
+            font=UI_S,
+            bordercolor=colors["LINE"],
+        )
+        style.configure(
+            "Desk.Treeview.Heading",
+            background=colors["BAR"],
+            foreground=colors["INK"],
+            font=UI_S,
+            relief="flat",
+        )
+        style.map("Desk.Treeview", background=[("selected", colors["PICK"])], foreground=[("selected", colors["INK"])])
+
+    def _bind_param_wheel(self, widget) -> None:
+        widget.bind("<MouseWheel>", self._param_wheel, add="+")
+        for child in widget.winfo_children():
+            self._bind_param_wheel(child)
+
+    def _param_body_configured(self, _event=None) -> None:
+        self.param_canvas.configure(scrollregion=self.param_canvas.bbox("all"))
+        if not hasattr(self, "rules"):
+            return
+        width = max(220, self.param_canvas.winfo_width() - 56)
+        self.rules.configure(wraplength=width)
+        self.mirror_rules.configure(wraplength=width)
+        hint_width = max(200, self.param_canvas.winfo_width() - 64)
+        for hint in self._param_hints:
+            hint.configure(wraplength=hint_width)
+
+    def _param_canvas_configured(self, event) -> None:
+        self.param_canvas.itemconfigure(self._param_window, width=max(1, event.width - 24))
+        self._param_body_configured()
+
+    def _param_wheel(self, event) -> None:
+        self.param_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def _toggle_book(self) -> None:
+        self._book_mode = "orders" if self._book_mode == "positions" else "positions"
+        self._paint_book_mode()
+
+    def _show_source_book(self) -> None:
+        self._book_mode = "orders" if self._book_mode == "sources" else "sources"
+        self._paint_book_mode()
+
+    def _tracked_sources(self) -> list[str]:
+        names = []
+        for run in self._runs:
+            if run.get("strategy") != "mirror":
+                continue
+            source = str(run.get("source") or "").strip().lower()
+            if source and source not in names:
+                names.append(source)
+        return names
+
+    def _paint_book_mode(self) -> None:
+        mode = self._book_mode
+        titles = {"orders": "跟单报单", "positions": "当前持仓", "sources": "跟随持仓"}
+        self.book_title.configure(text=titles.get(mode, "跟单报单"))
+        self.b_book_switch.configure(text="当前持仓" if mode != "positions" else "跟单报单")
+        self.b_source_switch.configure(text="跟随持仓" if mode != "sources" else "跟单报单")
+        self.order_tree.grid_remove()
+        self.pos_tree.grid_remove()
+        self.src_tree.grid_remove()
+        self.order_empty.place_forget()
+        self.pos_empty.place_forget()
+        self.src_empty.place_forget()
+        if mode == "positions":
+            self.pos_tree.grid()
+            self._pos_sig = None
+            self._pull_desk_positions()
+            self._show_positions()
+        elif mode == "sources":
+            self.src_tree.grid()
+            self._src_sig = None
+            self._pull_source_positions()
+            self._show_source_positions()
+        else:
+            self.order_tree.grid()
+            self._order_sig = None
+            self._show_orders(self._orders)
+
+    def _desk(self):
+        widget = self.master
+        while widget is not None:
+            if hasattr(widget, "positions") and hasattr(widget, "_quant_pages"):
+                return widget
+            widget = getattr(widget, "master", None)
+        return None
+
+    def _pull_desk_positions(self) -> None:
+        desk = self._desk()
+        if desk is None:
+            return
+        rows = [
+            row for row in (getattr(desk, "positions", None) or [])
+            if isinstance(row, dict) and str(row.get("account") or "").strip().lower() == self.account
+        ]
+        if rows:
+            self.set_positions(rows)
+
+    def set_positions(self, rows: list[dict]) -> None:
+        self._positions = [dict(row) for row in rows if isinstance(row, dict)]
+        if getattr(self, "_book_mode", "orders") == "positions":
+            self._show_positions()
+
+    def _leg_held(self, instrument: str, side: str, hedge: str) -> bool:
+        for pos in self._positions:
+            if pos.get("instrument") != instrument or pos.get("side") != side:
+                continue
+            pos_hedge = pos.get("hedge") or ""
+            if hedge and pos_hedge and hedge != pos_hedge:
+                continue
+            try:
+                volume = int(pos.get("volume") or 0)
+            except (TypeError, ValueError):
+                volume = 0
+            if volume > 0:
+                return True
+        return False
+
+    def _position_follow(self, row: dict) -> str:
+        import win_desk
+
+        found = win_desk.opens_for_position(row, self._opens, self._leg_held)
+        return "、".join(found)
+
+    def _show_positions(self) -> None:
+        if not hasattr(self, "pos_tree"):
+            return
+        rows = []
+        for row in self._positions:
+            volume = row.get("volume")
+            today = row.get("today") if row.get("today_known") else None
+            yesterday = None
+            try:
+                if today is not None and volume is not None:
+                    yesterday = int(volume) - int(today)
+            except (TypeError, ValueError):
+                yesterday = None
+            pnl = row.get("day_pnl")
+            rows.append({
+                "account": row.get("account") or self.account,
+                "instrument": row.get("instrument") or "",
+                "side": row.get("side") or "",
+                "hedge": row.get("hedge") or "",
+                "day_pnl": "" if pnl is None else ("%.2f" % float(pnl)),
+                "today": "" if today is None else today,
+                "yesterday": "" if yesterday is None else yesterday,
+                "volume": "" if volume is None else volume,
+                "followed": self._position_follow(row),
+            })
+        sig = tuple(tuple(item.values()) for item in rows)
+        if sig == self._pos_sig:
+            return
+        self._pos_sig = sig
+        self.pos_tree.delete(*self.pos_tree.get_children())
+        for item in rows:
+            self.pos_tree.insert("", "end", values=(
+                item["account"], item["instrument"], item["side"], item["hedge"],
+                item["day_pnl"], item["today"], item["yesterday"], item["volume"], item["followed"],
+            ))
+        if rows:
+            self.pos_empty.place_forget()
+            names = sorted({item["followed"] for item in rows if item["followed"]})
+            self.order_meta.configure(text="%s 笔  ·  %s" % (len(rows), "、".join(names) if names else "跟随报单"))
+        else:
+            self.pos_empty.place(relx=0.5, rely=0.45, anchor="center")
+            self.order_meta.configure(text="当前持仓")
+
+    def _accept_follow(self, payload: dict) -> None:
+        import win_desk
+
+        _found, opens = win_desk.parse_follow_payload(payload if isinstance(payload, dict) else {})
+        if opens is None:
+            return
+        self._opens = opens
+        if self._book_mode == "positions":
+            self._show_positions()
+        elif self._book_mode == "sources":
+            self._show_source_positions()
+
+    def _pull_source_positions(self) -> None:
+        desk = self._desk()
+        names = set(self._tracked_sources())
+        if desk is None or not names:
+            return
+        rows = [
+            row for row in (getattr(desk, "positions", None) or [])
+            if isinstance(row, dict) and str(row.get("account") or "").strip().lower() in names
+        ]
+        if rows:
+            self._source_positions = [dict(row) for row in rows]
+
+    def _source_copied(self, row: dict) -> int:
+        import win_desk
+
+        account = str(row.get("account") or "").strip().lower()
+        instrument = str(row.get("instrument") or "")
+        side = str(row.get("side") or "")
+        hedge = str(row.get("hedge") or "")
+        copied = 0
+        for item in self._opens:
+            if str(item.get("account") or "").strip().lower() != account:
+                continue
+            if str(item.get("dest") or self.account) != self.account:
+                continue
+            item_hedge = str(item.get("hedge") or "")
+            if hedge and item_hedge and hedge != item_hedge:
+                continue
+            held = str(item.get("instrument") or "")
+            try:
+                qty = int(item.get("qty") or 0)
+            except (TypeError, ValueError):
+                qty = 0
+            if qty <= 0:
+                continue
+            if held == instrument and str(item.get("side") or "") == side:
+                copied = max(copied, qty)
+                continue
+            legs = win_desk.combo_legs(held)
+            if instrument not in legs:
+                continue
+            direct = win_desk._leg_side(str(item.get("side") or ""), legs.index(instrument))
+            if side == direct:
+                copied = max(copied, qty)
+        return copied
+
+    def _source_status(self, row: dict) -> str:
+        if self._source_copied(row) <= 0:
+            return "未跟"
+        source = str(row.get("account") or "").strip().lower()
+        run = self._run_by_source(source) or {}
+        if run.get("multiple_on", source == "rx000"):
+            ratio = ratio_of(run)
+        else:
+            ratio = "1"
+        return "已跟 · %s倍" % ratio
+
+    def _show_source_positions(self) -> None:
+        if not hasattr(self, "src_tree"):
+            return
+        rows = []
+        ordered = sorted(
+            self._source_positions,
+            key=lambda row: (str(row.get("account") or ""), str(row.get("instrument") or ""), str(row.get("side") or "")),
+        )
+        for row in ordered:
+            volume = row.get("volume")
+            today = row.get("today") if row.get("today_known") else None
+            yesterday = None
+            try:
+                if today is not None and volume is not None:
+                    yesterday = int(volume) - int(today)
+            except (TypeError, ValueError):
+                yesterday = None
+            rows.append({
+                "account": row.get("account") or "",
+                "instrument": row.get("instrument") or "",
+                "side": row.get("side") or "",
+                "hedge": row.get("hedge") or "",
+                "volume": "" if volume is None else volume,
+                "today": "" if today is None else today,
+                "yesterday": "" if yesterday is None else yesterday,
+                "follow_status": self._source_status(row),
+            })
+        sig = tuple(tuple(item.values()) for item in rows)
+        if sig == self._src_sig:
+            return
+        self._src_sig = sig
+        self.src_tree.delete(*self.src_tree.get_children())
+        for item in rows:
+            self.src_tree.insert("", "end", values=(
+                item["account"], item["instrument"], item["side"], item["hedge"],
+                item["volume"], item["today"], item["yesterday"], item["follow_status"],
+            ))
+        if rows:
+            self.src_empty.place_forget()
+            followed = sum(1 for item in rows if str(item["follow_status"]).startswith("已跟"))
+            self.order_meta.configure(text="%s 笔  ·  已跟 %s" % (len(rows), followed))
+        else:
+            self.src_empty.place(relx=0.5, rely=0.45, anchor="center")
+            self.order_meta.configure(text="跟随账户持仓")
+
+    def _show_orders(self, rows: list[dict]) -> None:
+        if not hasattr(self, "order_tree"):
+            return
+        self._orders = list(rows)
+        if getattr(self, "_book_mode", "orders") != "orders":
+            return
+        sig = tuple(
+            (
+                row.get("when"), row.get("source"), row.get("source_order"), row.get("instrument"),
+                row.get("side"), row.get("offset"), row.get("source_lots"), row.get("copied_lots"),
+                row.get("status"), row.get("copy_status"), row.get("origin"), row.get("order_id"),
+            )
+            for row in rows
+        )
+        if sig == self._order_sig:
+            return
+        self._order_sig = sig
+        self._orders = list(rows)
+        self.order_tree.delete(*self.order_tree.get_children())
+        for row in rows:
+            self.order_tree.insert("", "end", values=(
+                row.get("when") or "",
+                row.get("source") or "",
+                row.get("instrument") or "",
+                row.get("side") or "",
+                row.get("offset") or "",
+                row.get("source_lots") if row.get("source_lots") is not None else "",
+                row.get("copied_lots") if row.get("copied_lots") is not None else "",
+                row.get("copy_status") or "",
+                row.get("origin") or "",
+                row.get("status") or "",
+                row.get("source_order") or "",
+                row.get("order_id") or "",
+            ))
+        sources = sorted({str(row.get("source") or "") for row in rows if row.get("source")})
+        if rows:
+            self.order_empty.place_forget()
+            self.order_meta.configure(text="%s 笔  ·  %s" % (len(rows), "、".join(sources)))
+        else:
+            self.order_empty.place(relx=0.5, rely=0.45, anchor="center")
+            self.order_meta.configure(text="全部跟随账户")
 
     def _button(self, parent, text: str, command, primary: bool = False) -> tk.Button:
         colors = self.palette
@@ -756,14 +1238,14 @@ class QuantPage(tk.Frame):
         return None
 
     def _current_source(self) -> str:
-        if self.account == "rx222" and str(self._selected).startswith("src:"):
+        if self.account in _COPY_ACCOUNTS and str(self._selected).startswith("src:"):
             return self._selected.split(":", 1)[1]
         return ""
 
     def _run_id(self, source: str) -> str:
-        if source == "rx000":
+        if self.account == "rx222" and source == "rx000":
             return "rx222-mirror"
-        return "rx222-follow-%s" % source
+        return "%s-follow-%s" % (self.account, source)
 
     def _source_hint(self, source: str, run: dict | None) -> str:
         run = run or {}
@@ -854,7 +1336,7 @@ class QuantPage(tk.Frame):
 
     def _list_items(self) -> list[dict]:
         items = []
-        if self.account == "rx222":
+        if self.account in _COPY_ACCOUNTS:
             items.append({
                 "id": "account",
                 "name": "跟账户",
@@ -884,9 +1366,9 @@ class QuantPage(tk.Frame):
             if self._run_by_source(name):
                 self._pending_sources.discard(name)
         self._settle_blanks()
-        blank = None if self.account != "rx222" else self._open_blank()
+        blank = None if self.account not in _COPY_ACCOUNTS else self._open_blank()
         selected_key = "account" if blank else self._list_key(self._selected)
-        if self.account != "rx222":
+        if self.account not in _COPY_ACCOUNTS:
             selected_key = "follow"
         elif blank:
             pass
@@ -921,8 +1403,8 @@ class QuantPage(tk.Frame):
         if strat_sig != self._strategy_sig:
             self._strategy_sig = strat_sig
             self._fill_strategies(items, kind)
-        runs = [run for run in self._runs if (self.account == "rx222" or run.get("strategy") != "mirror") and not (run.get("strategy") == "mirror" and (run.get("source") or "rx000") == "rx000")]
-        if self.account == "rx222":
+        runs = [run for run in self._runs if (self.account in _COPY_ACCOUNTS or run.get("strategy") != "mirror") and not (run.get("strategy") == "mirror" and (run.get("source") or "rx000") == "rx000")]
+        if self.account in _COPY_ACCOUNTS:
             runs.extend(self._blank_runs())
         if str(kind).startswith("draft:"):
             selected = {"draft": True, "id": kind, "strategy": "mirror", "status": "standby"}
@@ -950,12 +1432,12 @@ class QuantPage(tk.Frame):
             if self.signal_form.winfo_manager():
                 self.signal_form.pack_forget()
             if not self.mirror_form.winfo_manager():
-                self.mirror_form.pack(fill="x", before=self.log)
+                self.mirror_form.pack(fill="x", before=self.log_hold)
             return
         if self.mirror_form.winfo_manager():
             self.mirror_form.pack_forget()
         if not self.signal_form.winfo_manager():
-            self.signal_form.pack(fill="x", before=self.log)
+            self.signal_form.pack(fill="x", before=self.log_hold)
 
     def _choose(self, kind: str) -> None:
         self._user_picked = True
@@ -965,9 +1447,9 @@ class QuantPage(tk.Frame):
                 return
             if row.get("source"):
                 kind = "src:" + row["source"]
-        elif self.account == "rx222" and kind in ("account", "mirror", "src:rx000"):
+        elif self.account in _COPY_ACCOUNTS and kind in ("account", "mirror", "src:rx000"):
             kind = self._ensure_source()
-        elif self.account == "rx222" and str(kind).startswith("src:"):
+        elif self.account in _COPY_ACCOUNTS and str(kind).startswith("src:"):
             name = account_name(str(kind).split(":", 1)[1])
             kind = ("src:" + name) if name and name not in _NOT_FOLLOWED else "follow"
         else:
@@ -1021,10 +1503,15 @@ class QuantPage(tk.Frame):
 
     def _paint_switch(self, button: tk.Button, on: bool) -> None:
         colors = self.palette
+        button._switch = True
         button.configure(
             text="开" if on else "关",
-            bg=colors["TEAL"] if on else colors["FIELD"],
+            bg=colors["TEAL"] if on else colors["HEAD"],
             fg=colors["BG"] if on else colors["MUTED"],
+            activebackground=colors["TEAL"] if on else colors["PICK"],
+            activeforeground=colors["BG"] if on else colors["INK"],
+            highlightbackground=colors["TEAL"] if on else colors["LINE"],
+            highlightthickness=1,
         )
 
     def set_accounts(self, names: list[str]) -> None:
@@ -1047,7 +1534,7 @@ class QuantPage(tk.Frame):
 
     def _follow_sources(self) -> list[str]:
         found = []
-        if self.account != "rx222":
+        if self.account not in _COPY_ACCOUNTS:
             return found
         for run in self._runs:
             if run.get("strategy") != "mirror":
@@ -1248,7 +1735,7 @@ class QuantPage(tk.Frame):
         return "break"
 
     def _commit_source(self, _event=None):
-        if self.account != "rx222":
+        if self.account not in _COPY_ACCOUNTS:
             return "break"
         typed = self.source_var.get().strip().lower()
         choices = self._account_choices()
@@ -1259,7 +1746,7 @@ class QuantPage(tk.Frame):
                 name = matches[0]
         if not name or name in _NOT_FOLLOWED:
             if name in _NOT_FOLLOWED:
-                self._set_notice("rx222 不跟 %s" % name)
+                self._set_notice("%s 不跟 %s" % (self.account, name))
             else:
                 self._set_notice("从下拉里选一个账户")
             self._cancel_source_edit()
@@ -1277,7 +1764,7 @@ class QuantPage(tk.Frame):
         if not known:
             agreed = messagebox.askokcancel(
                 "跟单账户",
-                "rx222 会跟 %s。\n只跟这之后的新成交，已经在簿上的单不跟。\n市价，1 手对 1 手。\n\n确认交给交易服务器？" % name,
+                "%s 会跟 %s。\n只跟这之后的新成交，已经在簿上的单不跟。\n市价，1 手对 1 手。\n\n确认交给交易服务器？" % (self.account, name),
                 parent=self.winfo_toplevel(),
             )
             if not agreed:
@@ -1307,52 +1794,53 @@ class QuantPage(tk.Frame):
     def _paint_rules(self, source: str) -> None:
         if not source:
             self.mirror_rules.configure(
-                text="这一张还没选账户。上面选出要跟的账户后，rx222 才开始跟它的新成交。左边的跟账户可以再拖，每拖一次多一张。"
+                text="这一张还没选账户。上面选出要跟的账户后，%s 才开始跟它的新成交。左边的跟账户可以再拖，每拖一次多一张。" % self.account
             )
             return
         if source == "rx000":
             text = (
                 "在服务器上跟 rx000，不在这台电脑上下单。启动时已经在簿上的单不跟。"
-                "倍数开着才按倍数放大。跳数开着，单腿开仓才被动让这些跳，价差单才等同样的跳数有利再一起下。"
+                "倍数开着才按倍数。倍数可选 1/3、1/2，或 1 到 10。分数倍开仓向下取整，平仓按少开多平。"
+                "跳数开着，单腿开仓才被动让这些跳，价差单才等同样的跳数有利再一起下。"
                 "开关关着时按 1 手对 1 手，并且不让跳。上面选择要看哪一个账户。"
+                "启动时已经在簿上的单不跟。要补这些单，点补录，只补这一次。"
                 "已经跟出的单不因改开关而改量改价。rx000 的开关马上作用在正在跑的跟单上。"
                 "跟SP单和SP延迟会记下。rx000 这一路仍按价差规则，不看这两个开关。"
             )
         else:
             text = (
-                "在服务器上跟 %s，不在这台电脑上下单。这一路按市价、1 手对 1 手复制新单。"
-                "启动前已经在簿上的单不跟。跳数开关和暂停写在服务器上，重新启动跟单之后才改。"
-                "倍数会记下，这一路仍按 1 手对 1 手，避免平仓手数和开仓对不上。"
-                "延迟下单开着时，成交看到后再等这几秒才下。改秒数要重新启动跟单才换。"
+                "在服务器上跟 %s，不在这台电脑上下单。这一路按市价复制新单。"
+                "启动前已经在簿上的单不跟。要补这些单，点补录，只补这一次。"
+                "跳数开关和暂停写在服务器上，重新启动跟单之后才改。"
+                "倍数可选 1/3、1/2，或 1 到 10。分数倍开仓向下取整，平仓按少开多平向上取整，且不超过已开手数。"
+                "倍数会记下。延迟下单开着时，成交看到后再等这几秒才下。改秒数要重新启动跟单才换。"
                 "跟SP单开着才复制套利单。SP延迟关着时，套利单看到成交马上跟。这两个开关重新启动跟单之后才改。"
                 % source
             )
         self.mirror_rules.configure(text=text)
 
     def _refresh_hints(self, source: str) -> None:
+        if not hasattr(self, "b_delay_on") or not hasattr(self, "backfill_hint"):
+            return
         if not source:
             self.mirror_hint.configure(text="先选账户，再设倍数")
             self.ticks_hint.configure(text="先选账户，再设跳数")
             self.delay_hint.configure(text="先选账户，再设延迟")
             self.sp_hint.configure(text="先选账户，再设是否跟SP")
             self.sp_delay_hint.configure(text="先选账户，再设SP延迟")
+            self.backfill_hint.configure(text="先选账户，再补录")
             return
         mult_on = self.b_multiple_on.cget("text") == "开"
         tick_on = self.b_ticks_on.cget("text") == "开"
-        try:
-            multiple = int(float(self.multiple_var.get()))
-        except (TypeError, ValueError):
-            multiple = 1
+        multiple = parse_ratio(self.multiple_var.get()) or "1"
         try:
             ticks = int(float(self.ticks_var.get()))
         except (TypeError, ValueError):
             ticks = 3
-        if multiple < 1:
-            multiple = 1
         if ticks < 0:
             ticks = 0
         if mult_on:
-            self.mirror_hint.configure(text="%s 下 1 手，本账户下 %s 手" % (source, multiple))
+            self.mirror_hint.configure(text=self._ratio_hint(source, multiple))
         else:
             self.mirror_hint.configure(text="倍数关着：%s 下 1 手，本账户下 1 手" % source)
         if tick_on:
@@ -1388,6 +1876,27 @@ class QuantPage(tk.Frame):
             self.sp_delay_hint.configure(text="套利单成交看到后等 %s 秒再下" % sp_delay)
         else:
             self.sp_delay_hint.configure(text="SP延迟关着：套利单看到成交马上跟")
+        seq = 0
+        run = self._run_by_source(source) if source and hasattr(self, "_run_by_source") else None
+        if isinstance(run, dict):
+            try:
+                seq = int(run.get("backfill_seq") or 0)
+            except (TypeError, ValueError):
+                seq = 0
+        if seq:
+            self.backfill_hint.configure(text="已记下 %s 次补录。再点一次会先确认，确认后只再补一次。" % seq)
+        else:
+            self.backfill_hint.configure(text="点一次会先弹出确认。确认后才补这一次，会直接开仓。")
+
+    def _ratio_hint(self, source: str, ratio: str) -> str:
+        if ratio in ("1/2", "1/3"):
+            opened = 1 if ratio == "1/2" else 1
+            return (
+                "%s 按 %s 跟。开仓向下取整，平仓按少开多平向上取整，且不超过已开手数。"
+                "例如跟踪账户开 3 手，本账户开 %s 手；平仓时最多平已开的手数。"
+                % (source, ratio, opened)
+            )
+        return "%s 下 1 手，本账户下 %s 手" % (source, ratio)
 
     def _sync_blank(self) -> None:
         if not hasattr(self, "b_multiple_on"):
@@ -1421,8 +1930,7 @@ class QuantPage(tk.Frame):
         self._paint_switch(self.b_sp_on, bool(run.get("sp_on", True)))
         self._paint_switch(self.b_sp_delay_on, bool(run.get("sp_delay_on", False)))
         if not self._multiple_dirty:
-            number = int(run.get("multiple_set") or run.get("multiple") or 1)
-            self._set_var(self.multiple_var, str(number))
+            self._set_var(self.multiple_var, ratio_of(run))
         if not self._ticks_dirty:
             number = run.get("ticks_set", run.get("ticks"))
             number = 3 if number is None else int(number)
@@ -1448,15 +1956,134 @@ class QuantPage(tk.Frame):
         if not source:
             self._set_notice("先选要跟的账户")
             return
-        try:
-            number = int(float(self.multiple_var.get()))
-        except (TypeError, ValueError):
-            self._set_notice("倍数要是 1 到 10 的整数")
-            return
-        if number < 1 or number > 10:
-            self._set_notice("倍数要是 1 到 10 的整数")
+        number = parse_ratio(self.multiple_var.get())
+        if not number:
+            self._set_notice("倍数可选 1/3、1/2，或 1 到 10 的整数")
             return
         self._jobs.put(("multiple", source, number))
+
+    def _apply_backfill(self) -> None:
+        source = self._current_source()
+        if not source:
+            self._set_notice("先选要跟的账户")
+            return
+        if not self._confirm_backfill(source):
+            return
+        self._jobs.put(("backfill", source))
+
+    def _confirm_backfill(self, source: str) -> bool:
+        if getattr(self, "_backfill_dialog", None) is not None:
+            try:
+                self._backfill_dialog.lift()
+                self._backfill_dialog.focus_force()
+            except tk.TclError:
+                self._backfill_dialog = None
+            else:
+                return False
+        colors = self.palette
+        parent = self.winfo_toplevel()
+        dialog = tk.Toplevel(parent)
+        self._backfill_dialog = dialog
+        dialog.title("确认补录")
+        dialog.configure(bg=colors["PANEL"])
+        dialog.resizable(False, False)
+        dialog.transient(parent)
+        result = {"ok": False}
+
+        head = tk.Frame(dialog, bg=colors["BAR"])
+        head.pack(fill="x")
+        stripe = tk.Frame(head, bg=colors["UP"], width=3)
+        stripe.pack(side="left", fill="y")
+        tk.Label(head, text="确认补录", bg=colors["BAR"], fg=colors["INK"], font=UI_B).pack(side="left", padx=12, pady=10)
+
+        body = tk.Frame(dialog, bg=colors["PANEL"])
+        body.pack(fill="both", expand=True, padx=18, pady=(14, 8))
+        tk.Label(
+            body,
+            text="%s 将按 %s 当前持仓补一次。" % (self.account, source),
+            bg=colors["PANEL"],
+            fg=colors["INK"],
+            font=UI_B,
+            anchor="w",
+            justify="left",
+            wraplength=360,
+        ).pack(fill="x")
+        tk.Label(
+            body,
+            text="确认后会直接开仓，把启动前已经在簿上、还没跟上的仓位补上。\n只补这一次。点取消不会下单。",
+            bg=colors["PANEL"],
+            fg=colors["UP"],
+            font=UI,
+            anchor="w",
+            justify="left",
+            wraplength=360,
+        ).pack(fill="x", pady=(8, 0))
+
+        buttons = tk.Frame(dialog, bg=colors["PANEL"])
+        buttons.pack(fill="x", padx=18, pady=(8, 16))
+
+        def close(ok: bool) -> None:
+            result["ok"] = ok
+            self._backfill_dialog = None
+            try:
+                dialog.grab_release()
+            except tk.TclError:
+                pass
+            dialog.destroy()
+
+        cancel = tk.Button(
+            buttons,
+            text="取消",
+            command=lambda: close(False),
+            bg=colors["FIELD"],
+            fg=colors["INK"],
+            activebackground=colors["PICK"],
+            activeforeground=colors["INK"],
+            relief="flat",
+            bd=0,
+            padx=14,
+            pady=4,
+            font=UI,
+            cursor="hand2",
+            highlightthickness=1,
+            highlightbackground=colors["LINE"],
+        )
+        cancel.pack(side="right")
+        confirm = tk.Button(
+            buttons,
+            text="确认补录",
+            command=lambda: close(True),
+            bg=colors["UP"],
+            fg="#ffffff",
+            activebackground=colors["UP"],
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=14,
+            pady=4,
+            font=UI,
+            cursor="hand2",
+            highlightthickness=1,
+            highlightbackground=colors["UP"],
+        )
+        confirm.pack(side="right", padx=(0, 8))
+
+        dialog.protocol("WM_DELETE_WINDOW", lambda: close(False))
+        for widget in (dialog, cancel, confirm):
+            widget.bind("<Escape>", lambda _event: close(False))
+            widget.bind("<Return>", lambda _event: close(False))
+        dialog.update_idletasks()
+        width = max(dialog.winfo_reqwidth(), 400)
+        height = dialog.winfo_reqheight()
+        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 3)
+        dialog.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        dialog.grab_set()
+        dialog.lift()
+        cancel.focus_set()
+        parent.wait_window(dialog)
+        self._backfill_dialog = None
+        return bool(result["ok"])
 
     def _saved_signal_scale(self, run=None) -> int:
         if run is None:
@@ -1496,7 +2123,7 @@ class QuantPage(tk.Frame):
             color = self.palette["GOLD"]
         else:
             text = "信号 1 手，本账户下 %s 手。已经收下的这组不改手数。" % saved
-            color = self.palette["TEAL"]
+            color = self.palette["MUTED"]
         self.signal_scale_hint.configure(text=text, fg=color)
 
     def _sync_signal_scale(self, run) -> None:
@@ -1742,7 +2369,7 @@ class QuantPage(tk.Frame):
             elif mirror:
                 mult_on = bool(run.get("multiple_on", source == "rx000"))
                 tick_on = bool(run.get("ticks_on", source == "rx000"))
-                multiple = int(run.get("multiple_set") or run.get("multiple") or 1)
+                multiple = ratio_of(run)
                 ticks = run.get("ticks_set", run.get("ticks"))
                 ticks = 3 if ticks is None else int(ticks)
                 if tick_on:
@@ -2262,8 +2889,8 @@ class QuantPage(tk.Frame):
         self._jobs.put(("create",))
 
     def _add_follow_copy(self) -> None:
-        if self.account != "rx222":
-            self._set_notice("只有 rx222 能跟别的账户")
+        if self.account not in _COPY_ACCOUNTS:
+            self._set_notice("只有 rx222 和 rc20 能跟别的账户")
             return
         self._blank_seq += 1
         copy_id = "draft:%s" % self._blank_seq
@@ -2318,7 +2945,7 @@ class QuantPage(tk.Frame):
             if not messagebox.askokcancel("移除", "从运行区拿掉这张还没选账户的跟账户？", parent=self.winfo_toplevel()):
                 return
             self._blank_follows = [row for row in self._blank_follows if row["id"] != self._selected]
-            self._selected = self._ensure_source() if self.account == "rx222" else "follow"
+            self._selected = self._ensure_source() if self.account in _COPY_ACCOUNTS else "follow"
             self._user_picked = True
             self._strategy_sig = None
             self._run_sig = None
@@ -2333,7 +2960,7 @@ class QuantPage(tk.Frame):
             run = self._run_by_source(source)
             if run is None:
                 return
-            question = "移除后 rx222 不再跟 %s 的新成交。已经跟上的仓不会自动平。确认移除？" % source
+            question = "移除后 %s 不再跟 %s 的新成交。已经跟上的仓不会自动平。确认移除？" % (self.account, source)
             if not messagebox.askokcancel("移除", question, parent=self.winfo_toplevel()):
                 return
             self._act("remove")
@@ -2432,12 +3059,19 @@ class QuantPage(tk.Frame):
                 self._inbox.put(("signal-scale-saved", {"value": saved.get("signal_scale", job[1]), "run": saved}))
             else:
                 self._inbox.put(("notice", payload.get("error") or "倍数没有改成"))
+        elif kind == "backfill":
+            source = job[1]
+            payload = self._post("/api/runs/%s/backfill" % self._run_id(source), {})
+            if payload.get("ok"):
+                self._inbox.put(("notice", payload.get("message") or "已记下这次补录"))
+            else:
+                self._inbox.put(("notice", payload.get("error") or "补录没有记下"))
         elif kind == "multiple":
             source, number = job[1], job[2]
             payload = self._post("/api/runs/%s/multiple" % self._run_id(source), {"multiple": number})
             if payload.get("ok"):
                 run = payload.get("run") or {}
-                self._inbox.put(("multiple-saved", {"source": source, "value": run.get("multiple_set", number), "run": run}))
+                self._inbox.put(("multiple-saved", {"source": source, "value": run.get("ratio") or number, "run": run}))
             else:
                 self._inbox.put(("notice", payload.get("error") or "倍数没有改成"))
         elif kind == "ticks":
@@ -2473,7 +3107,7 @@ class QuantPage(tk.Frame):
                 self._inbox.put(("notice", payload.get("error") or "开关没有改成"))
         elif kind == "add-source":
             source = job[1]
-            payload = self._post("/api/runs", {"account": "rx222", "strategy": "mirror", "source": source})
+            payload = self._post("/api/runs", {"account": self.account, "strategy": "mirror", "source": source})
             if payload.get("ok"):
                 self._inbox.put(("notice", "已开始跟 %s。选用前已经在簿上的单不跟。" % source))
             else:
@@ -2506,6 +3140,21 @@ class QuantPage(tk.Frame):
                 runs = payload.get("runs") or []
             self._hold_others()
         self._inbox.put(("state", {"online": online, "runs": runs}))
+        if self.account in _COPY_ACCOUNTS and time.time() - self._orders_at >= 5:
+            self._orders_at = time.time()
+            if online:
+                payload = self._get("/api/follow-orders?account=%s" % self.account)
+                if payload.get("ok"):
+                    self._inbox.put(("orders", payload.get("orders") or []))
+        if self.account in _COPY_ACCOUNTS and time.time() - self._follow_at >= 5:
+            self._follow_at = time.time()
+            self._inbox.put(("follow", desk_source.fetch_follow()))
+        if self.account in _COPY_ACCOUNTS and not self._positions and time.time() - self._positions_at >= 5:
+            self._positions_at = time.time()
+            self._inbox.put(("positions", desk_source.fetch_account_positions(self.account)))
+        if self.account in _COPY_ACCOUNTS and self._book_mode == "sources" and not self._source_positions and time.time() - self._source_positions_at >= 5:
+            self._source_positions_at = time.time()
+            self._inbox.put(("source-positions", desk_source.fetch_accounts_positions(self._tracked_sources())))
 
     def _ensure_server(self) -> bool:
         """The website API is the connection. This PC does not open an SSH tunnel."""
@@ -2627,10 +3276,33 @@ class QuantPage(tk.Frame):
         self._set_notice("%s %s已%s" % (source, label, "开" if payload.get("on") else "关"))
 
     def _drain(self) -> None:
+        if self._want and self.account in _COPY_ACCOUNTS:
+            self._pull_desk_positions()
+            if self._book_mode == "sources":
+                self._pull_source_positions()
+                self._show_source_positions()
         try:
             while True:
                 kind, payload = self._inbox.get_nowait()
-                if kind == "state":
+                if kind == "orders":
+                    self._show_orders(list(payload or []))
+                elif kind == "follow":
+                    self._accept_follow(payload if isinstance(payload, dict) else {})
+                elif kind == "positions":
+                    rows = list(payload or [])
+                    if rows:
+                        self.set_positions(rows)
+                    else:
+                        self._pull_desk_positions()
+                elif kind == "source-positions":
+                    rows = list(payload or [])
+                    if rows:
+                        self._source_positions = [dict(row) for row in rows if isinstance(row, dict)]
+                    else:
+                        self._pull_source_positions()
+                    if self._book_mode == "sources":
+                        self._show_source_positions()
+                elif kind == "state":
                     self._online = bool(payload.get("online"))
                     self._runs = list(payload.get("runs") or [])
                     if self._online:

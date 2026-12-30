@@ -64,31 +64,38 @@
 
   function paintNav() {
     const drawer = $("drawer-list");
-    drawer.innerHTML = "";
-    let last = "";
-    VIEWS.forEach(function (item) {
-      if (item.group !== last) {
-        const head = document.createElement("div");
-        head.className = "nav-group";
-        head.textContent = item.group;
-        drawer.appendChild(head);
-        last = item.group;
-      }
-      const button = document.createElement("button");
-      button.textContent = item.title;
-      button.setAttribute("data-view", item.id);
-      if (C.state.view === item.id) button.className = "active";
-      button.onclick = function () { chooseView(item.id); closeDrawer(); };
-      drawer.appendChild(button);
+    if (!drawer.childElementCount) {
+      let last = "";
+      VIEWS.forEach(function (item) {
+        if (item.group !== last) {
+          const head = document.createElement("div");
+          head.className = "nav-group";
+          head.textContent = item.group;
+          drawer.appendChild(head);
+          last = item.group;
+        }
+        const button = document.createElement("button");
+        button.textContent = item.title;
+        button.setAttribute("data-view", item.id);
+        button.onclick = function () { chooseView(item.id); closeDrawer(); };
+        drawer.appendChild(button);
+      });
+    }
+    drawer.querySelectorAll("button[data-view]").forEach(function (button) {
+      button.classList.toggle("active", button.getAttribute("data-view") === C.state.view);
     });
     const bottom = $("bottom-nav");
-    bottom.innerHTML = "";
-    VIEWS.filter(function (item) { return item.bottom; }).forEach(function (item) {
-      const button = document.createElement("button");
-      button.textContent = item.title;
-      if (C.state.view === item.id) button.className = "active";
-      button.onclick = function () { chooseView(item.id); };
-      bottom.appendChild(button);
+    if (!bottom.childElementCount) {
+      VIEWS.filter(function (item) { return item.bottom; }).forEach(function (item) {
+        const button = document.createElement("button");
+        button.textContent = item.title;
+        button.setAttribute("data-view", item.id);
+        button.onclick = function () { chooseView(item.id); };
+        bottom.appendChild(button);
+      });
+    }
+    bottom.querySelectorAll("button[data-view]").forEach(function (button) {
+      button.classList.toggle("active", button.getAttribute("data-view") === C.state.view);
     });
   }
 
@@ -147,12 +154,12 @@
 
   function paintLink() {
     const link = $("link");
-    if (!B.state.ok) {
-      link.textContent = B.state.error || "正在读取服务器融航";
-      return;
+    let text = B.state.error || "正在读取服务器融航";
+    if (B.state.ok) {
+      const age = Math.max(0, Date.now() / 1000 - (B.state.asOf || 0));
+      text = "服务器融航 " + (age < 3 ? "已连接" : age.toFixed(0) + " 秒前");
     }
-    const age = Math.max(0, Date.now() / 1000 - (B.state.asOf || 0));
-    link.textContent = "服务器融航 " + (age < 3 ? "已连接" : age.toFixed(0) + " 秒前");
+    if (link.textContent !== text) link.textContent = text;
   }
 
   function paintSettings() {
@@ -170,6 +177,7 @@
   let paintedOk = false;
   let paintedError = "";
   let paintPending = false;
+  let lastUiPaint = 0;
 
   function onBook() {
     paintLink();
@@ -183,24 +191,52 @@
     paintedError = B.state.error || "";
     if (same && !paintPending) return;
     if (!same) P.noteBook();
-    if (C.pageHeld && C.pageHeld()) {
+    if ((C.pageHeld && C.pageHeld()) || Date.now() - lastUiPaint < 400) {
       paintPending = true;
+      schedulePaintFlush();
       return;
     }
     paintPending = false;
+    lastUiPaint = Date.now();
     if (C.state.view === "settings") paintSettings();
     else if (C.state.view === "radar" && window.MomRadar) MomRadar.render();
     else if (C.state.view !== "quant") P.render(C.state.view);
   }
 
-  function onResize() {
-    C.applyFold();
-    if (!$("app").classList.contains("hidden")) {
-      paintNav();
-      if (C.state.view === "quant") Q.render();
-      else if (C.state.view === "radar" && window.MomRadar) MomRadar.render();
-      else if (C.state.view !== "settings") P.render(C.state.view, true);
-    }
+  let lastWidth = window.innerWidth;
+  let lastHeight = window.innerHeight;
+  let lastFold = null;
+  let resizeWait = 0;
+  let paintFlushTimer = 0;
+
+  function schedulePaintFlush() {
+    if (paintFlushTimer) return;
+    paintFlushTimer = setTimeout(function () {
+      paintFlushTimer = 0;
+      if (paintPending) onBook();
+    }, 850);
+  }
+
+  function onResize(force) {
+    const forced = force === true;
+    clearTimeout(resizeWait);
+    resizeWait = setTimeout(function () {
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+      const fold = C.foldOpen();
+      const widthJump = Math.abs(width - lastWidth) >= 24;
+      const heightJump = Math.abs(height - lastHeight) >= 24;
+      lastWidth = width;
+      lastHeight = height;
+      if (!forced && !widthJump && !heightJump && lastFold === fold) return;
+      lastFold = fold;
+      C.applyFold();
+      if (!$("app").classList.contains("hidden")) {
+        if (C.state.view === "quant") Q.render();
+        else if (C.state.view === "radar" && window.MomRadar) MomRadar.render();
+        else if (C.state.view !== "settings") P.render(C.state.view, true);
+      }
+    }, forced ? 80 : 160);
   }
 
   window.__onNativeResize = onResize;
@@ -306,7 +342,11 @@
 
   function boot() {
     C.applyFold();
+    lastFold = C.foldOpen();
+    lastWidth = window.innerWidth;
+    lastHeight = window.innerHeight;
     C.applyTheme(C.storeLoad("theme") || "light");
+    if (C.lockSafeArea) C.lockSafeArea();
     if (C.bindPageHold) C.bindPageHold();
     bind();
     const token = C.storeLoad("token");

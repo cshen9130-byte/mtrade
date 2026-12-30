@@ -382,6 +382,44 @@ def _delta_locked(want: float) -> dict | None:
     return body
 
 
+def follow_payload() -> dict:
+    """Copier links and the lots each follower book still holds.
+
+    跟随报单 on rx222 and rc20 comes from these files. The live Ronghang
+    order grid on this server usually has no rx222 rows, so a desk cannot
+    rebuild the column from 所有报单 alone.
+    """
+    links: list[dict] = []
+    path = STORE_DIR / "follow_links.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raw = {}
+    rows = raw.get("rows") if isinstance(raw, dict) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sys_id = str(row.get("sys") or "").strip()
+            account = str(row.get("account") or "").strip()
+            if not sys_id or sys_id in ("-1", "0") or not account:
+                continue
+            dest = str(row.get("dest") or "rx222").strip() or "rx222"
+            links.append({"sys": sys_id, "account": account, "dest": dest})
+    books: dict[str, dict] = {}
+    if STORE_DIR.is_dir():
+        for state_path in sorted(STORE_DIR.glob("follow_*_state.json")):
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(state, dict):
+                continue
+            net = state.get("net")
+            books[state_path.stem] = {"net": net if isinstance(net, dict) else {}}
+    return {"ok": True, "links": {"rows": links}, "books": books}
+
+
 def _unchanged_payload() -> dict:
     with _lock:
         _refresh_closed_locked()
@@ -1147,6 +1185,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/radar/wait", "/radar/wait"):
             self._send(200, radar.wait_notify(_request_after(self), RADAR_WAIT))
             return
+        if path in ("/api/follow", "/follow"):
+            self._send(200, follow_payload())
+            return
         self._send(404, {"ok": False, "error": "没有这个接口"})
 
 
@@ -1157,6 +1198,7 @@ class PublicHandler(Handler):
             "/api/health", "/health",
             "/api/book", "/book", "/api/tick", "/tick", "/api/contracts", "/contracts",
             "/api/radar", "/radar", "/api/radar/wait", "/radar/wait",
+            "/api/follow", "/follow",
         )
         if path not in allowed:
             self._send(404, {"ok": False, "error": "没有这个接口"})
@@ -1175,6 +1217,9 @@ class PublicHandler(Handler):
             return
         if path in ("/api/radar/wait", "/radar/wait"):
             self._send(200, radar.wait_notify(_request_after(self), RADAR_WAIT))
+            return
+        if path in ("/api/follow", "/follow"):
+            self._send(200, follow_payload())
             return
         if path in ("/api/tick", "/tick"):
             self._send_book(tick=True)

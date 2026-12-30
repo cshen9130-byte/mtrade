@@ -21,6 +21,7 @@ import android.provider.Settings;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebSettings;
@@ -59,6 +60,7 @@ public class MainActivity extends Activity {
     private final AtomicBoolean updating = new AtomicBoolean(false);
     private WebView webView;
     private SharedPreferences prefs;
+    private boolean barsReady = false;
     private String pendingUpdateId = "";
     private final BroadcastReceiver installReceiver = new BroadcastReceiver() {
         @Override
@@ -101,13 +103,21 @@ public class MainActivity extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         IntentFilter filter = new IntentFilter(ACTION_INSTALL);
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(installReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(installReceiver, filter);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(installReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(installReceiver, filter);
+            }
+        } catch (Throwable ignored) {
+            try {
+                registerReceiver(installReceiver, filter);
+            } catch (Throwable ignoredAgain) {
+            }
         }
 
         setupWebView();
+        applySystemBars(prefs != null && "dark".equals(prefs.getString("theme", "light")));
         askNotifyPermission();
         maybeOpenRadar(getIntent());
     }
@@ -115,7 +125,7 @@ public class MainActivity extends Activity {
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     private void setupWebView() {
         webView = new WebView(this);
-        webView.setBackgroundColor(0xFFE8EDF3);
+        webView.setBackgroundColor(0xFFF3F5F8);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -128,6 +138,8 @@ public class MainActivity extends Activity {
         settings.setLoadWithOverviewMode(true);
         settings.setMediaPlaybackRequiresUserGesture(true);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
@@ -139,6 +151,7 @@ public class MainActivity extends Activity {
                 recoverWebView(view);
                 return true;
             }
+
         });
         webView.addJavascriptInterface(new Bridge(), "MomNative");
         setContentView(webView);
@@ -199,7 +212,7 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         if (webView != null) {
             webView.evaluateJavascript(
-                "window.__onNativeResize && window.__onNativeResize()",
+                "window.__onNativeResize && window.__onNativeResize(true)",
                 null
             );
         }
@@ -235,15 +248,69 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private void applySystemBars(boolean dark) {
+        if (barsReady) {
+            applyNavBar(dark);
+            return;
+        }
+        try {
+            Window window = getWindow();
+            if (window == null) {
+                return;
+            }
+            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            if (Build.VERSION.SDK_INT >= 21) {
+                window.setStatusBarColor(0xFFB42318);
+                window.setNavigationBarColor(dark ? 0xFF171E27 : 0xFFF7F8FA);
+            }
+            View decor = window.getDecorView();
+            int flags = decor.getSystemUiVisibility();
+            flags &= ~View.SYSTEM_UI_FLAG_FULLSCREEN;
+            flags &= ~View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+            flags &= ~View.SYSTEM_UI_FLAG_IMMERSIVE;
+            flags &= ~View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            flags &= ~View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+            flags &= ~View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= 26) {
+                if (dark) {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                } else {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+            }
+            decor.setSystemUiVisibility(flags);
+            barsReady = true;
+        } catch (Throwable ignored) {
+            barsReady = true;
+        }
+    }
+
+    private void applyNavBar(boolean dark) {
+        try {
+            Window window = getWindow();
+            if (window == null || Build.VERSION.SDK_INT < 21) {
+                return;
+            }
+            window.setNavigationBarColor(dark ? 0xFF171E27 : 0xFFF7F8FA);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void askNotifyPermission() {
-        if (Build.VERSION.SDK_INT < 33) {
-            return;
+        try {
+            if (Build.VERSION.SDK_INT < 33) {
+                return;
+            }
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY);
+        } catch (Throwable ignored) {
         }
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-            == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            return;
-        }
-        requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY);
     }
 
     private void maybeOpenRadar(Intent intent) {
@@ -277,6 +344,15 @@ public class MainActivity extends Activity {
                 return;
             }
             prefs.edit().putString(key, value == null ? "" : value).apply();
+            if ("theme".equals(key)) {
+                final boolean dark = "dark".equals(value);
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        applyNavBar(dark);
+                    }
+                });
+            }
         }
 
         @JavascriptInterface
@@ -319,10 +395,17 @@ public class MainActivity extends Activity {
         public void startRadar() {
             askNotifyPermission();
             Intent intent = new Intent(MainActivity.this, RadarService.class);
-            if (Build.VERSION.SDK_INT >= 26) {
-                startForegroundService(intent);
-            } else {
-                startService(intent);
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(intent);
+                } else {
+                    startService(intent);
+                }
+            } catch (Throwable ignored) {
+                try {
+                    startService(intent);
+                } catch (Throwable ignoredAgain) {
+                }
             }
         }
 

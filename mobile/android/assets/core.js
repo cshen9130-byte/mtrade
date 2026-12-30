@@ -376,20 +376,22 @@
   }
 
   function foldOpen() {
-    return window.innerWidth >= 680;
+    const width = window.innerWidth || 0;
+    const height = window.innerHeight || 0;
+    return width >= 600 && height >= 560;
   }
 
   function applyFold() {
-    document.body.classList.toggle("fold", foldOpen());
-    document.body.classList.toggle("phone", !foldOpen());
+    const open = foldOpen();
+    document.body.classList.toggle("fold", open);
+    document.body.classList.toggle("phone", !open);
+    document.documentElement.classList.toggle("fold", open);
   }
 
   function applyTheme(name) {
     state.theme = name === "dark" ? "dark" : "light";
     document.body.classList.toggle("dark", state.theme === "dark");
     storeSave("theme", state.theme);
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", state.theme === "dark" ? "#0f141b" : "#b42318");
   }
 
   const tableSorts = {};
@@ -441,32 +443,54 @@
     wrap.classList.toggle("can-scroll-y", wrap.scrollHeight - wrap.clientHeight > 2);
   }
 
-  function pageScroller(from) {
-    let node = from && from.parentElement;
-    while (node && node !== document.body && node !== document.documentElement) {
-      const overflowY = window.getComputedStyle(node).overflowY;
-      if ((overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") && node.scrollHeight - node.clientHeight > 2) {
-        return node;
-      }
-      node = node.parentElement;
+  function applyNativeInsets(top, bottom) {
+    if (window.MomNative) {
+      document.documentElement.style.setProperty("--safe-top", "0px");
+      document.documentElement.style.setProperty("--safe-bottom", "0px");
+      return;
     }
-    return document.scrollingElement || document.documentElement;
+    document.documentElement.style.setProperty("--safe-top", Math.max(0, Number(top) || 0) + "px");
+    document.documentElement.style.setProperty("--safe-bottom", Math.max(0, Number(bottom) || 0) + "px");
+  }
+
+  window.__onNativeInsets = applyNativeInsets;
+
+  function lockSafeArea() {
+    if (window.MomNative) return;
+    applyNativeInsets(0, 0);
   }
 
   let pageTouch = 0;
   let pageScrolledAt = 0;
   let pageHoldBound = false;
+  let pageTouchTimer = 0;
 
   function markPageScroll() {
     pageScrolledAt = Date.now();
   }
 
+  function armPageTouchWatch() {
+    if (pageTouchTimer) clearTimeout(pageTouchTimer);
+    pageTouchTimer = setTimeout(function () {
+      pageTouchTimer = 0;
+      pageTouch = 0;
+      markPageScroll();
+    }, 2500);
+  }
+
   function bindPageHold() {
     if (pageHoldBound) return;
     pageHoldBound = true;
-    const hold = function () { pageTouch += 1; };
+    const hold = function () {
+      pageTouch += 1;
+      armPageTouchWatch();
+    };
     const release = function () {
       pageTouch = Math.max(0, pageTouch - 1);
+      if (pageTouch === 0 && pageTouchTimer) {
+        clearTimeout(pageTouchTimer);
+        pageTouchTimer = 0;
+      }
       markPageScroll();
     };
     document.addEventListener("touchstart", hold, { passive: true, capture: true });
@@ -474,6 +498,10 @@
     document.addEventListener("touchcancel", release, { passive: true, capture: true });
     document.addEventListener("scroll", markPageScroll, { passive: true, capture: true });
     window.addEventListener("scroll", markPageScroll, { passive: true });
+    document.addEventListener("visibilitychange", function () {
+      pageTouch = 0;
+      markPageScroll();
+    });
   }
 
   function pageHeld() {
@@ -510,68 +538,9 @@
   }
 
   function bindPageScroll(wrap) {
-    let startX = 0;
-    let startY = 0;
-    let lastY = 0;
-    let lastT = 0;
-    let axis = "";
-    let parent = null;
-    let parentOrigin = 0;
-    let forwardY = 0;
-    let forwardParent = 0;
-    let forwarding = false;
-    let parentMoved = false;
-
-    function atTop() { return wrap.scrollTop <= 1; }
-    function atBottom() { return wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 1; }
-
-    wrap.addEventListener("touchstart", function (event) {
-      if (!event.touches || !event.touches[0]) return;
-      const touch = event.touches[0];
-      startX = touch.clientX;
-      startY = lastY = touch.clientY;
-      lastT = Date.now();
-      axis = "";
-      parent = pageScroller(wrap);
-      parentOrigin = parent ? parent.scrollTop : 0;
-      forwarding = false;
-      parentMoved = false;
+    wrap.addEventListener("touchstart", function () {
       syncWrapScroll(wrap);
     }, { passive: true });
-
-    wrap.addEventListener("touchmove", function (event) {
-      if (!event.touches || !event.touches[0] || !parent) return;
-      const touch = event.touches[0];
-      const dx = touch.clientX - startX;
-      const dy = touch.clientY - startY;
-      if (!axis && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
-        axis = Math.abs(dy) >= Math.abs(dx) ? "y" : "x";
-      }
-      lastY = touch.clientY;
-      lastT = Date.now();
-      if (axis !== "y") return;
-      if (!forwarding && Math.abs(parent.scrollTop - parentOrigin) > 1) parentMoved = true;
-      const canY = wrap.classList.contains("can-scroll-y");
-      const towardTop = dy > 0;
-      const towardBottom = dy < 0;
-      const trapped = !canY || (towardTop && atTop()) || (towardBottom && atBottom());
-      if (!trapped) {
-        forwarding = false;
-        parentOrigin = parent.scrollTop;
-        return;
-      }
-      if (parentMoved) return;
-      if (!forwarding) {
-        forwarding = true;
-        forwardY = touch.clientY;
-        forwardParent = parent.scrollTop;
-      }
-      parent.scrollTop = forwardParent - (touch.clientY - forwardY);
-      wrap.dataset.scrolled = String(Date.now());
-    }, { passive: true });
-
-    wrap.addEventListener("touchend", function () { forwarding = false; }, { passive: true });
-    wrap.addEventListener("touchcancel", function () { forwarding = false; }, { passive: true });
   }
 
   function tableHeld(host) {
@@ -695,6 +664,8 @@
       tableEl.className = options.onPick ? "grid pickable" : "grid";
     }
     bindWrap(wrap);
+    const keepTop = wrap.scrollTop;
+    const keepLeft = wrap.scrollLeft;
     const headRow = tableEl.querySelector("thead tr");
     paintHead(headRow, columns, sortState, sortable, function (key) {
       if (sortState.key === key) sortState.dir = -sortState.dir;
@@ -708,6 +679,8 @@
     });
     paintBody(tableEl.querySelector("tbody"), columns, rows, options);
     paintFoot(tableEl, columns, rows, options);
+    wrap.scrollTop = keepTop;
+    wrap.scrollLeft = keepLeft;
     syncWrapScroll(wrap);
     host._tableRows = sourceRows;
     host._tableOptions = options;
@@ -865,6 +838,7 @@
     foldOpen: foldOpen,
     applyFold: applyFold,
     applyTheme: applyTheme,
+    lockSafeArea: lockSafeArea,
     table: table,
     tableHeld: tableHeld,
     bindPageHold: bindPageHold,

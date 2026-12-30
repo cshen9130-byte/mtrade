@@ -239,7 +239,7 @@
     const left = wrap ? wrap.scrollLeft : 0;
     paint();
     const next = host.querySelector(".table-wrap");
-    if (next && next !== wrap) {
+    if (next) {
       next.scrollTop = top;
       next.scrollLeft = left;
     }

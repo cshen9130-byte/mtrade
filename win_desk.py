@@ -2068,9 +2068,10 @@ LOCAL_COLS = [
     ("order_id", "报单编号", 110, "e"),
 ]
 
-# rx222 copies other accounts. rx000 and rc20 trade the day signal themselves.
+# rx222 and rc20 copy other accounts. rx000 trades the day signal itself.
 FOLLOW_ACCOUNT = "rx222"
-_NOT_FOLLOWED = frozenset({FOLLOW_ACCOUNT, "rx000", "rc20"})
+FOLLOW_ACCOUNTS = frozenset({"rx222", "rc20"})
+_NOT_FOLLOWED = frozenset({"rx000", "rx222", "rc20"})
 QUANT_VIEWS = ("rx000", "rx222", "rc20")
 # A copy goes out after the source fill is seen, plus a delay of at most 30s.
 FOLLOW_LAG = 45
@@ -2079,7 +2080,7 @@ FOLLOW_COL = ("followed", "跟随报单", 96, "w")
 
 
 def follow_columns(columns: list[tuple], after: str, show: bool) -> list[tuple]:
-    """Insert 跟随报单 after `after` when this book is showing rx222."""
+    """Insert 跟随报单 after `after` when this book is showing a copier account."""
     base = [col for col in columns if col[0] != "followed"]
     if not show:
         return base
@@ -2246,6 +2247,7 @@ _RECORDED: dict[str, str] = {}
 _OPEN: list[dict] = []
 _RECORDED_LOCK = threading.Lock()
 _RECORD_STARTED = False
+_FOLLOW_HOOK = None
 _SIDE_FROM_CODE = {"0": "买", "1": "卖", "买": "买", "卖": "卖"}
 _HEDGE_FROM_CODE = {"1": "投机", "2": "套利", "3": "套保", "投机": "投机", "套利": "套利", "套保": "套保"}
 
@@ -2262,24 +2264,35 @@ def copy_accounts(payload) -> dict[str, str]:
         account = str(row.get("account") or "").strip()
         if not account:
             continue
+        dest = str(row.get("dest") or FOLLOW_ACCOUNT).strip() or FOLLOW_ACCOUNT
         # Order refs are reused each login. The exchange 报单编号 is the key.
         text = str(row.get("sys") or "").strip()
         if text and text not in ("-1", "0"):
-            found[text] = account
+            found[dest + "|" + text] = account
+            if dest == FOLLOW_ACCOUNT:
+                found[text] = account
     return found
 
 
-def _book_account(stem: str) -> str:
-    """``follow_rx388_state`` is the rx388 book."""
+def _book_ids(stem: str) -> tuple[str, str]:
+    """``follow_rx388_state`` is rx222 copying rx388. ``follow_rc20_rx388_state`` is rc20."""
     name = str(stem or "").strip()
     if name.startswith("follow_"):
         name = name[len("follow_") :]
     if name.endswith("_state"):
         name = name[: -len("_state")]
-    return name.strip().lower()
+    name = name.strip().lower()
+    if name.startswith("rc20_"):
+        return "rc20", name[5:]
+    return FOLLOW_ACCOUNT, name
 
 
-def open_rows(account: str, state: dict) -> list[dict]:
+def _book_account(stem: str) -> str:
+    """``follow_rx388_state`` is the rx388 book."""
+    return _book_ids(stem)[1]
+
+
+def open_rows(account: str, state: dict, dest: str = FOLLOW_ACCOUNT) -> list[dict]:
     """Copies this book still holds. The key is ``合约|买卖|投保`` from the follower net."""
     net = state.get("net") if isinstance(state, dict) else None
     if not isinstance(net, dict) or not account:
@@ -2298,6 +2311,7 @@ def open_rows(account: str, state: dict) -> list[dict]:
             continue
         rows.append({
             "account": account,
+            "dest": dest,
             "instrument": instrument,
             "side": side,
             "hedge": _HEDGE_FROM_CODE.get(hedge_code, ""),
@@ -2329,7 +2343,7 @@ def parse_follow_snapshot(text: str) -> tuple[dict[str, str] | None, list[dict] 
         if not part:
             continue
         stem, _sep, body = part.partition("---")
-        account = _book_account(stem)
+        dest, account = _book_ids(stem)
         start = body.find("{")
         end = body.rfind("}")
         if not account or start < 0 or end < start:
@@ -2338,7 +2352,27 @@ def parse_follow_snapshot(text: str) -> tuple[dict[str, str] | None, list[dict] 
             state = json.loads(body[start : end + 1])
         except json.JSONDecodeError:
             continue
-        opens.extend(open_rows(account, state))
+        opens.extend(open_rows(account, state, dest))
+    return links, opens
+
+
+def parse_follow_payload(payload: dict) -> tuple[dict[str, str] | None, list[dict] | None]:
+    """Same maps as parse_follow_snapshot, from the HTTPS follow record."""
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return None, None
+    links = None
+    raw_links = payload.get("links")
+    if isinstance(raw_links, dict):
+        links = copy_accounts(raw_links)
+    opens: list[dict] | None = None
+    books = payload.get("books")
+    if isinstance(books, dict):
+        opens = []
+        for stem, state in books.items():
+            dest, account = _book_ids(str(stem))
+            if not account or not isinstance(state, dict):
+                continue
+            opens.extend(open_rows(account, state, dest))
     return links, opens
 
 
@@ -2350,8 +2384,11 @@ def opens_for_position(row: dict, opens: list[dict], held) -> list[str]:
     also on the book.
     """
     found: list[str] = []
+    dest = _account_name(row)
     for item in opens:
         account = str(item.get("account") or "")
+        if str(item.get("dest") or FOLLOW_ACCOUNT) != dest:
+            continue
         if not account or account in found or not _same_hedge(item, row):
             continue
         legs = combo_legs(str(item.get("instrument") or ""))
@@ -2402,7 +2439,40 @@ def _follow_record_loop() -> None:
         time.sleep(5)
 
 
-def _refresh_follow_record() -> None:
+def set_follow_hook(hook) -> None:
+    """Desk registers here so 跟随报单 redraws when the server record arrives."""
+    global _FOLLOW_HOOK
+    _FOLLOW_HOOK = hook
+    _ensure_follow_record()
+
+
+def _store_follow_record(found: dict[str, str] | None, opens: list[dict] | None) -> None:
+    global _RECORDED, _OPEN
+    changed = False
+    with _RECORDED_LOCK:
+        if found is not None and found != _RECORDED:
+            _RECORDED = found
+            changed = True
+        if opens is not None and opens != _OPEN:
+            _OPEN = opens
+            changed = True
+    hook = _FOLLOW_HOOK
+    if changed and hook is not None:
+        hook()
+
+
+def _refresh_follow_https() -> bool:
+    import desk_source
+
+    payload = desk_source.fetch_follow()
+    found, opens = parse_follow_payload(payload)
+    if found is None and opens is None:
+        return False
+    _store_follow_record(found, opens)
+    return True
+
+
+def _refresh_follow_ssh() -> None:
     import desk_link
 
     if desk_link.trading_key_missing():
@@ -2412,7 +2482,7 @@ def _refresh_follow_record() -> None:
     command = desk_link.trading_ssh_command(
         r'cmd /c "type C:\mom_trading\runtime\follow_links.json'
         r' & echo. & echo ---FOLLOW---'
-        r' & for %F in (C:\mom_trading\runtime\follow_rx*_state.json) do @('
+        r' & for %F in (C:\mom_trading\runtime\follow_*_state.json) do @('
         r'echo ---BOOK %~nF--- & type "%F" & echo.)"'
     )
     try:
@@ -2432,12 +2502,15 @@ def _refresh_follow_record() -> None:
     if "{" not in text:
         return
     found, opens = parse_follow_snapshot(text)
-    global _RECORDED, _OPEN
-    with _RECORDED_LOCK:
-        if found is not None:
-            _RECORDED = found
-        if opens is not None:
-            _OPEN = opens
+    _store_follow_record(found, opens)
+
+
+def _refresh_follow_record() -> None:
+    # Any logged-in desk can read this. SSH stays only as a fallback on the
+    # computer that already has the trading key.
+    if _refresh_follow_https():
+        return
+    _refresh_follow_ssh()
 
 
 def link_copies(orders: list[dict], trades: list[dict] | None = None) -> dict[str, str]:
@@ -2455,7 +2528,7 @@ def link_copies(orders: list[dict], trades: list[dict] | None = None) -> dict[st
         order_id = str(order.get("order_id") or "")
         if not order_id or order_id in ("-1", "0"):
             continue
-        if account == FOLLOW_ACCOUNT:
+        if account in FOLLOW_ACCOUNTS:
             if _clock_seconds(order.get("when")) is None:
                 continue
             if _positive_lots(order, "original", "traded") > 0:
@@ -3068,6 +3141,7 @@ class Desk(tk.Tk):
         self._source = desk_source.load()
         self._client = self._ensure_client()
         self._queue: queue.Queue = queue.Queue()
+        set_follow_hook(lambda: self._queue.put(("follow", None)))
         self._stop = threading.Event()
         self.accounts: list[dict] = []
         self.positions: list[dict] = []
@@ -4289,10 +4363,10 @@ class Desk(tk.Tk):
         self._feed_quant_accounts([row["raw"] for row in accounts if isinstance(row.get("raw"), dict)])
 
     def _show_follow(self) -> bool:
-        """跟随报单 is an rx222 column. Other single accounts keep their grid."""
+        """跟随报单 is a copier column. Other single accounts keep their grid."""
         if not self.all_var.get():
-            return _account_name({"account": self.picked}) == FOLLOW_ACCOUNT
-        return self.group_var.get() in ("all", "rx")
+            return _account_name({"account": self.picked}) in FOLLOW_ACCOUNTS
+        return self.group_var.get() in ("all", "rx", "rc")
 
     def _follow_links(self) -> dict[str, str]:
         orders = self.orders
@@ -4304,17 +4378,23 @@ class Desk(tk.Tk):
         return self._follow_map
 
     def _follow_of(self, order: dict) -> str:
-        if _account_name(order) != FOLLOW_ACCOUNT:
+        dest = _account_name(order)
+        if dest not in FOLLOW_ACCOUNTS:
             return ""
         order_id = str(order.get("order_id") or "")
-        recorded = recorded_copy_accounts().get(order_id)
+        recorded = recorded_copy_accounts().get(dest + "|" + order_id) or (
+            recorded_copy_accounts().get(order_id) if dest == FOLLOW_ACCOUNT else ""
+        )
         if recorded:
             return recorded
         return self._follow_links().get(order_id, "")
 
-    def _leg_held(self, instrument: str, side: str, hedge: str) -> bool:
+    def _leg_held(self, instrument: str, side: str, hedge: str, dest: str = "") -> bool:
+        dest = dest or _account_name({"account": self.picked})
         for pos in self.positions:
-            if _account_name(pos) != FOLLOW_ACCOUNT:
+            if dest and _account_name(pos) != dest:
+                continue
+            if _account_name(pos) not in FOLLOW_ACCOUNTS:
                 continue
             if pos.get("instrument") != instrument or pos.get("side") != side:
                 continue
@@ -4326,7 +4406,7 @@ class Desk(tk.Tk):
         return False
 
     def _position_follow(self, row: dict) -> str:
-        if _account_name(row) != FOLLOW_ACCOUNT:
+        if _account_name(row) not in FOLLOW_ACCOUNTS:
             return ""
         found: list[str] = []
 
@@ -4336,7 +4416,7 @@ class Desk(tk.Tk):
                 found.append(text)
 
         for order in self.orders:
-            if _account_name(order) != FOLLOW_ACCOUNT or not _same_hedge(order, row):
+            if _account_name(order) != _account_name(row) or not _same_hedge(order, row):
                 continue
             legs = combo_legs(str(order.get("instrument") or ""))
             if not legs:
@@ -4354,10 +4434,15 @@ class Desk(tk.Tk):
             # The filled legs can sit on the other side of the spread order.
             # Use that only when this book does not also hold the direct side.
             if row.get("side") == _flip_side(direct) and not self._leg_held(
-                row.get("instrument") or "", direct, row.get("hedge") or ""
+                row.get("instrument") or "", direct, row.get("hedge") or "", _account_name(row)
             ):
                 take(order)
-        for account in opens_for_position(row, recorded_open_copies(), self._leg_held):
+        dest = _account_name(row)
+
+        def held(instrument, side, hedge):
+            return self._leg_held(instrument, side, hedge, dest)
+
+        for account in opens_for_position(row, recorded_open_copies(), held):
             if account not in found:
                 found.append(account)
         return "、".join(found)
@@ -4426,6 +4511,7 @@ class Desk(tk.Tk):
             shown = getattr(page, "notify_shown", None)
             if shown is not None:
                 shown()
+            self._feed_quant_positions()
             return
         self._desk_outer.pack(fill="both", expand=True, padx=8, pady=(8, 0))
         self.after(150, lambda: self._place_sashes(self._desk_outer, self._middle))
@@ -6218,6 +6304,7 @@ class Desk(tk.Tk):
                 self._draw_local()
         else:
             self._draw_accounts()
+        self._feed_quant_positions()
         self._mark_scan(elapsed, len(accounts))
         self._publish_views()
 
@@ -6225,6 +6312,17 @@ class Desk(tk.Tk):
         names = [str(row.get("account") or "") for row in var_scope(accounts, self._group())]
         for page in (getattr(self, "_quant_pages", None) or {}).values():
             page.set_accounts(names)
+
+    def _feed_quant_positions(self) -> None:
+        pages = getattr(self, "_quant_pages", None) or {}
+        for account, page in pages.items():
+            rows = [
+                row for row in self.positions
+                if str(row.get("account") or "").strip().lower() == account
+            ]
+            setter = getattr(page, "set_positions", None)
+            if setter is not None:
+                setter(rows)
 
     def _same_book(self, accounts: list[dict], positions: list[dict]) -> bool:
         if len(self.accounts) != len(accounts) or len(self.positions) != len(positions):
@@ -6391,6 +6489,10 @@ class Desk(tk.Tk):
                     latest = payload
                 elif kind == "contracts":
                     self._take_contracts(payload)
+                elif kind == "follow":
+                    if self.positions:
+                        self._draw_positions()
+                        self._feed_quant_positions()
                 else:
                     self.scan_label.configure(text=payload)
                     logging.error(payload)

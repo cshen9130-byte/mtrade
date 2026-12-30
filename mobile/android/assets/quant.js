@@ -5,8 +5,26 @@
   const EMERGENCY_ACCOUNTS = ["rx000", "rx222", "rc20"];
   const SUGGESTED = ["rx313", "rx388", "rx391"];
   const NOT_FOLLOWED = { rx000: true, rx222: true, rc20: true };
+  const COPY_ACCOUNTS = { rx222: true, rc20: true };
   const STATUS_TEXT = { standby: "待命", running: "运行中", paused: "已暂停", done: "已结束", error: "异常" };
   const ACCOUNT_RE = /^[a-z][a-z0-9]{1,15}$/;
+  const RATIO_CHOICES = ["1/3", "1/2", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+
+  function parseRatio(value) {
+    const text = String(value || "").trim();
+    return RATIO_CHOICES.indexOf(text) >= 0 ? text : "";
+  }
+
+  function ratioOf(run) {
+    return parseRatio(run && (run.ratio || run.multiple_set || run.multiple)) || "1";
+  }
+
+  function ratioHint(source, ratio) {
+    if (ratio === "1/2" || ratio === "1/3") {
+      return (source || "该账户") + " 按 " + ratio + " 跟。开仓向下取整，平仓按少开多平向上取整，且不超过已开手数。例如跟踪账户开 3 手，本账户开 1 手。";
+    }
+    return (source || "该账户") + " 下 1 手，本账户下 " + ratio + " 手";
+  }
 
   const state = {
     active: false,
@@ -75,13 +93,18 @@
     }) || null;
   }
 
+  function copiesAccount() {
+    return !!COPY_ACCOUNTS[state.account];
+  }
+
   function runId(source) {
-    return source === "rx000" ? "rx222-mirror" : "rx222-follow-" + source;
+    if (state.account === "rx222" && source === "rx000") return "rx222-mirror";
+    return state.account + "-follow-" + source;
   }
 
   function followSources() {
     const found = [];
-    if (state.account !== "rx222") return found;
+    if (!copiesAccount()) return found;
     state.runs.forEach(function (run) {
       if (run.strategy !== "mirror") return;
       const name = accountName(run.source || "");
@@ -187,7 +210,7 @@
   }
 
   function currentSource() {
-    if (state.account === "rx222" && String(state.selected).indexOf("src:") === 0) {
+    if (copiesAccount() && String(state.selected).indexOf("src:") === 0) {
       return state.selected.slice(4);
     }
     return "";
@@ -205,10 +228,10 @@
 
   function visibleRuns() {
     const rows = state.runs.filter(function (run) {
-      if (state.account !== "rx222" && run.strategy === "mirror") return false;
+      if (!copiesAccount() && run.strategy === "mirror") return false;
       return true;
     });
-    if (state.account === "rx222") {
+    if (copiesAccount()) {
       state.drafts.forEach(function (draft) {
         rows.push({
           id: draft.id,
@@ -242,7 +265,7 @@
       if (account === state.account) button.className = "active";
       button.onclick = function () {
         state.account = account;
-        state.selected = account === "rx222" ? "src:rx000" : "follow";
+        state.selected = "follow";
         state.scaleDirty = false;
         state.multipleDirty = false;
         state.ticksDirty = false;
@@ -262,12 +285,12 @@
     const box = $("strategy-actions");
     box.innerHTML = "";
     const items = [{ id: "follow", name: "跟日间信号" }];
-    if (state.account === "rx222") {
-      items.push({ id: "src:rx000", name: "跟 rx000" });
+    if (copiesAccount()) {
+      if (state.account === "rx222") items.push({ id: "src:rx000", name: "跟 rx000" });
       followSources().forEach(function (source) {
         if (source !== "rx000") items.push({ id: "src:" + source, name: "跟 " + source });
       });
-      items.push({ id: "account", name: "跟其他账户" });
+      items.push({ id: "account", name: "跟账户" });
     }
     items.forEach(function (item) {
       const button = document.createElement("button");
@@ -328,14 +351,14 @@
       const source = run.source || "rx000";
       const multOn = run.multiple_on == null ? source === "rx000" : !!run.multiple_on;
       const tickOn = run.ticks_on == null ? source === "rx000" : !!run.ticks_on;
-      const multiple = parseInt(run.multiple_set || run.multiple || 1, 10);
+      const multiple = ratioOf(run);
       let ticks = run.ticks_set != null ? run.ticks_set : run.ticks;
       ticks = ticks == null ? 3 : parseInt(ticks, 10);
       const summary = tickOn
         ? "跟 " + source + "。价差单等 " + ticks + " 跳有利再一起下"
         : "跟 " + source + "。跳数关，不按跳数让价";
       let when = multOn
-        ? "倍数开 " + multiple + "：" + source + " 下 1 手，本账户下 " + multiple + " 手"
+        ? "倍数开 " + multiple + "：" + ratioHint(source, multiple)
         : "倍数关：" + source + " 下 1 手，本账户下 1 手";
       const delayOn = run.delay_on == null ? true : !!run.delay_on;
       let delay = run.delay_set != null ? run.delay_set : run.delay;
@@ -409,8 +432,8 @@
       buttons[button.getAttribute("data-act")] = button;
     });
     const latched = emergencyState(state.account).off;
-    buttons.create.disabled = state.account === "rx222" ? false : !!followRun();
-    buttons.create.textContent = state.account === "rx222" && state.selected !== "follow" ? "加入跟单" : "加入运行";
+    buttons.create.disabled = copiesAccount() ? false : !!followRun();
+    buttons.create.textContent = copiesAccount() && state.selected !== "follow" ? "加入跟单" : "加入运行";
     if (run && run.draft) {
       buttons.start.disabled = true;
       buttons.pause.disabled = true;
@@ -466,11 +489,11 @@
     const run = source ? runBySource(source) : null;
     $("mirror-title").textContent = source ? "参数 · 跟账户 · " + source : "参数 · 跟账户";
     if (!source) {
-      $("mirror-rules").textContent = "这一张还没选账户。选出要跟的账户后，rx222 才开始跟它的新成交。";
+      $("mirror-rules").textContent = "这一张还没选账户。选出要跟的账户后，" + state.account + " 才开始跟它的新成交。";
     } else if (source === "rx000") {
-      $("mirror-rules").textContent = "在服务器上跟 rx000，不在这台手机上下单。启动时已经在簿上的单不跟。倍数开着才按倍数放大。跳数开着，单腿开仓才被动让这些跳。";
+      $("mirror-rules").textContent = "在服务器上跟 rx000，不在这台手机上下单。启动时已经在簿上的单不跟。要补这些单，点补录，只补这一次。倍数可选 1/3、1/2，或 1 到 10。分数倍开仓向下取整，平仓按少开多平。跳数开着，单腿开仓才被动让这些跳。";
     } else {
-      $("mirror-rules").textContent = "在服务器上跟 " + source + "，不在这台手机上下单。这一路按市价、1 手对 1 手复制新单。启动前已经在簿上的单不跟。";
+      $("mirror-rules").textContent = "在服务器上跟 " + source + "，不在这台手机上下单。这一路按市价复制新单。启动前已经在簿上的单不跟。要补这些单，点补录，只补这一次。倍数可选 1/3、1/2，或 1 到 10。分数倍按少开多平。";
     }
     rememberSourceCard();
     if (!sourceEditing()) $("source-input").value = state.sourceText;
@@ -481,7 +504,7 @@
       paintSwitch($("delay-on"), run.delay_on == null ? true : !!run.delay_on);
       paintSwitch($("sp-on"), run.sp_on == null ? true : !!run.sp_on);
       paintSwitch($("sp-delay-on"), !!run.sp_delay_on);
-      if (!state.multipleDirty) $("multiple").value = String(parseInt(run.multiple_set || run.multiple || 1, 10));
+      if (!state.multipleDirty) $("multiple").value = ratioOf(run);
       if (!state.ticksDirty) {
         const ticks = run.ticks_set != null ? run.ticks_set : run.ticks;
         $("ticks").value = String(ticks == null ? 3 : parseInt(ticks, 10));
@@ -495,11 +518,15 @@
         $("sp-delay").value = String(spDelay == null ? 1 : parseInt(spDelay, 10));
       }
     }
-    const multiple = parseInt($("multiple").value, 10) || 1;
+    const multiple = parseRatio($("multiple").value) || "1";
     const ticks = parseInt($("ticks").value, 10);
     $("multiple-hint").textContent = switchOn($("multiple-on"))
-      ? (source || "该账户") + " 下 1 手，本账户下 " + multiple + " 手"
+      ? ratioHint(source, multiple)
       : "倍数关着：1 手对 1 手";
+    const seq = run ? parseInt(run.backfill_seq || 0, 10) : 0;
+    $("backfill-hint").textContent = seq
+      ? "已记下 " + seq + " 次补录。再点一次会先确认，确认后只再补一次。"
+      : "点一次会先弹出确认。确认后才补这一次，会直接开仓。";
     $("ticks-hint").textContent = switchOn($("ticks-on"))
       ? "单腿被动 " + ticks + " 跳；价差有利 " + ticks + " 跳才一起下"
       : "跳数关着：不按跳数让价";
@@ -565,7 +592,7 @@
 
   function render() {
     setLink();
-    const mirrorMode = state.account === "rx222" && state.selected !== "follow";
+    const mirrorMode = copiesAccount() && state.selected !== "follow";
     $("follow-panel").classList.toggle("hidden", mirrorMode);
     $("mirror-panel").classList.toggle("hidden", !mirrorMode);
     renderStrategies();
@@ -608,9 +635,9 @@
     Object.keys(state.pendingSources).forEach(function (name) {
       if (runBySource(name)) delete state.pendingSources[name];
     });
-    if (state.account !== "rx222") state.selected = "follow";
+    if (!copiesAccount()) state.selected = "follow";
     else if (!(state.selected === "follow" || String(state.selected).indexOf("draft:") === 0 || String(state.selected).indexOf("src:") === 0)) {
-      state.selected = "src:rx000";
+      state.selected = "follow";
     } else if (String(state.selected).indexOf("src:") === 0 && state.selected !== "src:rx000" && !runBySource(state.selected.slice(4))) {
       const left = followSources();
       state.selected = left.length ? "src:" + left[0] : "follow";
@@ -798,11 +825,12 @@
       if (!pick || pick.contains(event.target)) return;
       closeSourceMenu();
     });
-    $("multiple").oninput = function () { state.multipleDirty = true; paintMirror(); };
+    $("multiple").onchange = function () { state.multipleDirty = true; paintMirror(); };
     $("ticks").oninput = function () { state.ticksDirty = true; paintMirror(); };
     $("delay").oninput = function () { state.delayDirty = true; paintMirror(); };
     $("sp-delay").oninput = function () { state.spDelayDirty = true; paintMirror(); };
-    $("apply-multiple").onclick = function () { applyMirrorNumber("multiple", 1, 10, "倍数要是 1 到 10 的整数"); };
+    $("apply-multiple").onclick = function () { applyMirrorRatio(); };
+    $("backfill").onclick = function () { applyBackfill(); };
     $("apply-ticks").onclick = function () { applyMirrorNumber("ticks", 0, 10, "跳数要是 0 到 10 的整数"); };
     $("apply-delay").onclick = function () { applyMirrorNumber("delay", 0, 30, "延迟要是 0 到 30 的整数秒"); };
     $("apply-sp-delay").onclick = function () { applyMirrorDelaySp(); };
@@ -815,7 +843,7 @@
 
   function onAction(action) {
     if (action === "create") {
-      if (state.account === "rx222" && state.selected !== "follow") {
+      if (copiesAccount() && state.selected !== "follow") {
         const id = "draft:" + Date.now();
         state.drafts.push({ id: id, source: "" });
         state.selected = id;
@@ -823,7 +851,7 @@
         render();
         return;
       }
-      if (state.account === "rx222" && !followRun()) {
+      if (copiesAccount() && !followRun()) {
         withServer(async function () {
           const payload = await C.apiPost("/api/runs", { account: state.account, strategy: "follow" });
           C.showNotice(payload.ok ? (payload.already ? "这个账户已经挂着跟单策略" : "已放进运行区") : (payload.error || "没放进去"));
@@ -856,7 +884,7 @@
       }
       const held = (run.open_state === "sent" || run.open_state === "already") && run.close_state === "pending";
       const question = source
-        ? "移除后 rx222 不再跟 " + source + " 的新成交。已经跟上的仓不会自动平。确认移除？"
+        ? "移除后 " + state.account + " 不再跟 " + source + " 的新成交。已经跟上的仓不会自动平。确认移除？"
         : (held ? "已有开仓时，移除后不会自动平仓。确认从本账户移除？" : "从本账户移除这个策略？");
       C.confirmDialog("移除", question)
         .then(function (ok) {
@@ -951,14 +979,14 @@
   }
 
   async function bindSource() {
-    if (state.account !== "rx222") return;
+    if (!copiesAccount()) return;
     const name = accountName($("source-input").value);
     if (!name) {
       C.showNotice("从下拉里选一个账户，或输入账户名");
       return;
     }
-    if (name === "rx222" || name === "rc20") {
-      C.showNotice("rx222 不跟 " + name);
+    if (NOT_FOLLOWED[name] || name === state.account) {
+      C.showNotice(state.account + " 不跟 " + name);
       return;
     }
     const known = !!runBySource(name) || !!state.pendingSources[name];
@@ -968,11 +996,11 @@
       return;
     }
     const ok = await C.confirmDialog("跟单账户",
-      "rx222 会跟 " + name + "。\n只跟这之后的新成交，已经在簿上的单不跟。\n市价，1 手对 1 手。\n\n确认交给交易服务器？");
+      state.account + " 会跟 " + name + "。\n只跟这之后的新成交，已经在簿上的单不跟。\n市价，1 手对 1 手。\n\n确认交给交易服务器？");
     if (!ok) return;
     withServer(async function () {
       state.pendingSources[name] = true;
-      const payload = await C.apiPost("/api/runs", { account: "rx222", strategy: "mirror", source: name });
+      const payload = await C.apiPost("/api/runs", { account: state.account, strategy: "mirror", source: name });
       if (payload.ok) {
         state.drafts.forEach(function (draft) {
           if (draft.id === state.selected) draft.source = name;
@@ -984,6 +1012,44 @@
         C.showNotice(payload.error || "这个账户没有加上");
       }
     });
+  }
+
+  function applyMirrorRatio() {
+    const source = currentSource();
+    if (!source) {
+      C.showNotice("先选要跟的账户");
+      return;
+    }
+    const ratio = parseRatio($("multiple").value);
+    if (!ratio) {
+      C.showNotice("倍数可选 1/3、1/2，或 1 到 10 的整数");
+      return;
+    }
+    withServer(async function () {
+      const payload = await C.apiPost("/api/runs/" + runId(source) + "/multiple", { multiple: ratio });
+      if (!payload.ok) C.showNotice(payload.error || "没有改成");
+      else {
+        state.multipleDirty = false;
+        C.showNotice((payload.run && payload.run.message) || "已写在服务器上");
+      }
+    });
+  }
+
+  function applyBackfill() {
+    const source = currentSource();
+    if (!source) {
+      C.showNotice("先选要跟的账户");
+      return;
+    }
+    C.confirmDialog("确认补录", "将按 " + source + " 当前持仓补一次。确认后会直接开仓，把启动前已经在簿上、还没跟上的仓位补上。只补这一次。点取消不会下单。")
+      .then(function (ok) {
+        if (!ok) return;
+        withServer(async function () {
+          const payload = await C.apiPost("/api/runs/" + runId(source) + "/backfill", {});
+          if (!payload.ok) C.showNotice(payload.error || "补录没有记下");
+          else C.showNotice(payload.message || "已记下这次补录");
+        });
+      });
   }
 
   function applyMirrorNumber(field, min, max, error) {

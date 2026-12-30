@@ -17,8 +17,10 @@ import desk_auth
 
 SOURCE_FILE = app_paths.data_dir() / "desk_source.json"
 BOOK_API = "https://47.102.251.152/api/tick"
+BOOK_FULL_API = "https://47.102.251.152/api/book"
 HEALTH_API = "https://47.102.251.152/api/health"
 CONTRACT_API = "https://47.102.251.152/api/contracts"
+FOLLOW_API = "https://47.102.251.152/api/follow"
 LOCAL = "local"
 SERVER = "server"
 SOURCES = (LOCAL, SERVER)
@@ -161,6 +163,35 @@ def fetch_health(timeout: float = 10) -> dict:
     if not token:
         return {"ok": False, "error": "请重新登录"}
     return _get(HEALTH_API, token, timeout)
+
+
+def fetch_account_positions(account: str, timeout: float = 15) -> list[dict]:
+    """Positions for one account from the trading-server book. Does not move the tick cursor."""
+    return fetch_accounts_positions([account], timeout)
+
+
+def fetch_accounts_positions(accounts: list[str], timeout: float = 15) -> list[dict]:
+    """Positions for the named accounts from one trading-server book read."""
+    token = desk_auth.desk_token()
+    names = {str(account or "").strip().lower() for account in accounts if str(account or "").strip()}
+    if not token or not names:
+        return []
+    payload = _get(BOOK_FULL_API, token, timeout)
+    rows = payload.get("positions") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [
+        row for row in rows
+        if isinstance(row, dict) and str(row.get("account") or "").strip().lower() in names
+    ]
+
+
+def fetch_follow(timeout: float = 10) -> dict:
+    """Copier links and open follower lots. Same login token as the live book."""
+    token = desk_auth.desk_token()
+    if not token:
+        return {"ok": False, "error": "请重新登录"}
+    return _get(FOLLOW_API, token, timeout)
 
 
 def fetch_book(timeout: float = 20, retry: bool = True) -> dict:

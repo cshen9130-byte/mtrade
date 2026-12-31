@@ -229,9 +229,10 @@ def scan_once() -> None:
                 lp.retick(handle, accounts, positions)
                 lp.accounts_to_refresh(accounts, baseline=True)
             deadline = time.perf_counter() + 60
-            # Ronghang keeps 成交明细 only for the account it last queried.
-            # Keep rereading that book through the pause. One look used to
-            # leave the grid on 无成交 until the next full scan.
+            # Ronghang memory keeps 成交明细 only for the account it last queried.
+            # deal_book adds the other accounts from today's query log. Keep
+            # rereading through the pause. One look used to leave the grid on
+            # 无成交 until the next full scan.
             deals_at = time.perf_counter()
             moved = False
             while time.perf_counter() < deadline:

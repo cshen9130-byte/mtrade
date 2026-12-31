@@ -1980,9 +1980,10 @@ def parse_order(data: bytes, tm: int) -> dict | None:
 def deal_book(handle, pump=None, live_accounts: list | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     """成交明细, 所有报单, and 本地报单, without the position-detail walk.
 
-    The client only keeps the fills for the account it last queried. A full
-    snapshot spends a long time on 持仓明细 after this book is already known,
-    so the desk can publish these rows on their own.
+    Memory only keeps the fills for the account last queried. pack_deals adds
+    the other accounts from today's QryTrade log. A full snapshot spends a
+    long time on 持仓明细 after this book is already known, so the desk can
+    publish these rows on their own.
     """
     trades: dict[tuple, dict] = {}
     orders: dict[tuple, dict] = {}
@@ -2320,7 +2321,15 @@ class _OrderLog:
         rows = self.trade_batches.pop(req, None)
         if account is None or rows is None:
             return
-        self.fills_by_account[account] = rows
+        # A later 成交明细 query can return a short page. Keep fills already
+        # seen today so 关注 does not lose the other watched accounts.
+        if not rows:
+            self.fills_by_account.setdefault(account, [])
+            return
+        merged = {row["trade_id"]: row for row in self.fills_by_account.get(account) or []}
+        for row in rows:
+            merged[row["trade_id"]] = row
+        self.fills_by_account[account] = list(merged.values())
 
     def _trade(self, line: str) -> None:
         req = _TRD_REQ.search(line)
@@ -2569,10 +2578,29 @@ def _blend_logged_orders(orders: dict, trades: dict | None = None) -> None:
     _deal_prices(orders, fills)
 
 
+def _published_trades(trades: dict) -> dict:
+    """成交明细 for every account Ronghang has already queried today.
+
+    Memory only keeps the account last shown in 成交明细. The query log still
+    has the other watched accounts, including the rx222 copies of rx388.
+    """
+    published: dict[tuple, dict] = {}
+    for trade in trades.values():
+        ident = (trade["account"], str(trade.get("trade_id") or "").strip())
+        published[ident] = trade
+    _ORDER_LOG.poll()
+    for rows in _ORDER_LOG.fills_by_account.values():
+        for row in rows:
+            ident = (row["account"], str(row.get("trade_id") or "").strip())
+            published.setdefault(ident, row)
+    return published
+
+
 def pack_deals(trades: dict, orders: dict, local_orders: dict) -> tuple[list[dict], list[dict], list[dict]]:
     _blend_logged_orders(orders, trades)
-    _order_averages(orders, trades)
-    trade_rows = list(trades.values())
+    published = _published_trades(trades)
+    _order_averages(orders, published)
+    trade_rows = list(published.values())
     trade_rows.sort(key=lambda row: (row["account"], row["instrument"], row["trade_id"]))
     order_rows = list(orders.values())
     order_rows.sort(key=lambda row: (row["account"], row["instrument"], row["when"], row["order_id"]))

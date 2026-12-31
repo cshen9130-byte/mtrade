@@ -31,7 +31,7 @@ The trading server **47.102.251.152** also runs Ronghang, in `C:\mom_trading\ron
 
 This mode does not need a local Ronghang client, and it does not need administrator. Contract names come from the server’s `config.dat`.
 
-账户 and 当前持仓 cover the whole server book, and 最新价 keeps moving. 成交明细 and 报单 are thinner. The server Ronghang runs as a Windows service with no window, so the live-book reader cannot press 刷新 for every account. Those grids then only contain the accounts already sitting in that client’s memory. Today that is mainly rx000 and rx388. The other accounts still show money and positions. A local desk with a Ronghang window can query every account; the server cannot do that without giving that client a GUI.
+账户 and 当前持仓 cover the whole server book, and 最新价 keeps moving. 成交明细 and 报单 are thinner. The server Ronghang runs as a Windows service with no window, so the live-book reader cannot press 刷新 for every account. The copier queries rx000, the source accounts, rx222, and rc20, and the live book keeps every 报单 and 成交 those queries wrote today. An account nobody queried still shows money and positions only. A local desk with a Ronghang window can query every account.
 
 Do not invent a second copy of the book from the server’s order service. The live book is Ronghang memory, not `quant_service.py`.
 
@@ -44,13 +44,13 @@ Do not invent a second copy of the book from the server’s order service. The l
 | 交易 → 量化交易 → rx000 | Arm, pause, withdraw, and show the follow strategy for rx000 |
 | 交易 → 量化交易 → rx222 | Show and control the mirror that copies rx000 onto rx222 |
 
-The service is `quant_service.py` on that server, bound to `127.0.0.1:8771`, kept up by the scheduled task `MomQuantService`. It does not listen on the public IP. A desk does not SSH there. After the 投研系统 login it calls `https://8.154.33.143/api/desk/quant`. That host checks the account. The trading server keeps an outbound call to the same host and carries the request to the service on localhost. Status, the signal text, open state, close state, and the fill line all come from that service’s `C:\mom_trading\runtime\state.json`.
+The service is `quant_service.py` on that server, bound to `127.0.0.1:8771`, kept up by the scheduled task `MomQuantService`. It does not listen on the public IP. A desk does not SSH there. After the 投研系统 login, Hangzhou still issues the quant token at `https://8.154.33.143/api/desk/quant/session`. Status and control then go to Shanghai: `https://47.102.251.152/api/quant`. `live_book_service.py` checks the same login token and forwards the call to the localhost quant service. Status, the signal text, open state, close state, and the fill line all come from that service’s `C:\mom_trading\runtime\state.json`. Older apps may still use the Hangzhou relay at `/api/desk/quant`; new apps do not.
 
 Sending a signal, pausing, resuming, or withdrawing writes to that server. Closing the desk does not cancel an order the server has already accepted. The server still opens at the stored time and still closes at the stored time.
 
 `signal_execute.py` on the server is what logs into Ronghang and sends the pair. `follow_rx000.py` on the server is the rx222 mirror. Both already run there. Do not start a second `quant_service.py` or a second `follow_rx000.py` on this PC. A local copy will trade the same signal again.
 
-This PC may still have a logon task `MomQuantService` that runs `quant_service_watch.ps1` and listens on local port 8771. That process is not the book of record. The quant pages must keep talking to the trading server through `https://8.154.33.143/api/desk/quant`. Do not point them back at `127.0.0.1:8771` on this computer, and do not open an SSH tunnel from this computer to reach the service.
+This PC may still have a logon task `MomQuantService` that runs `quant_service_watch.ps1` and listens on local port 8771. That process is not the book of record. The quant pages must keep talking to the trading server through `https://47.102.251.152/api/quant`. Do not point them back at `127.0.0.1:8771` on this computer, and do not open an SSH tunnel from this computer to reach the service.
 
 ## Do not send an order the server already sent
 

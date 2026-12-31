@@ -17,8 +17,9 @@ import app_paths
 import desk_update
 
 AUTH_URL = "https://8.154.33.143/api/auth/login"
-# Quant calls go through this host. The laptop does not SSH to the trading server.
-QUANT_API = "https://8.154.33.143/api/desk/quant"
+# Login stays on Hangzhou. Quant status and control go to Shanghai directly.
+QUANT_SESSION = "https://8.154.33.143/api/desk/quant"
+QUANT_API = "https://47.102.251.152/api/quant"
 REMEMBERED = app_paths.data_dir() / "desk_login.json"
 
 _session_lock = threading.Lock()
@@ -115,7 +116,7 @@ def _open_quant_session(identifier: str, password: str) -> None:
     global _session_token
     body = json.dumps({"identifier": identifier, "password": password}).encode("utf-8")
     request = urllib.request.Request(
-        QUANT_API + "/session",
+        QUANT_SESSION + "/session",
         data=body,
         headers={
             "Content-Type": "application/json",

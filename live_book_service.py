@@ -4,7 +4,8 @@
 This process reads the risk client on this machine. It keeps the latest
 snapshot on localhost and serves that book over HTTPS on this server. A
 client downloads the book only when it asks. The phone reads that HTTPS
-book with the same login token as 量化交易.
+book with the same login token as 量化交易. Quant status and control
+also come from this host, forwarded to the localhost quant service.
 
 The last complete book is written to disk while the session is open. After
 the close, or when Ronghang comes back without 持仓, that recorded book is
@@ -63,6 +64,9 @@ STORE_DIR = HERE / "runtime"
 LAST_PATH = STORE_DIR / "live_book_last.json.gz"
 CLOSE_PATH = STORE_DIR / "live_book_close.json.gz"
 SECRET_FILE = HERE / "quant_gate.secret"
+QUANT_UPSTREAM = "http://127.0.0.1:8771"
+QUANT_PREFIX = "/api/quant"
+QUANT_MAX_BODY = 20000
 CERT_FILE = HERE / "certs" / "fullchain.pem"
 KEY_FILE = HERE / "certs" / "privkey.pem"
 ACME_ROOT = HERE / "acme"
@@ -1119,6 +1123,44 @@ def _bearer(handler: BaseHTTPRequestHandler) -> str:
     return ""
 
 
+def _quant_inner(path: str, query: str) -> str | None:
+    """Map /api/quant/api/... onto the localhost quant service."""
+    if not path.startswith(QUANT_PREFIX + "/"):
+        return None
+    inner = path[len(QUANT_PREFIX):]
+    if not inner.startswith("/api/") or ".." in inner:
+        return None
+    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")
+    if any(ch not in allowed for ch in inner):
+        return None
+    if query:
+        if not query.startswith("account=") or any(
+            ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for ch in query[8:]
+        ):
+            return None
+        return inner + "?" + query
+    return inner
+
+
+def _quant_forward(method: str, target: str, body: bytes) -> tuple[int, bytes]:
+    headers = {"Accept": "application/json"}
+    data = None
+    if method == "POST":
+        headers["Content-Type"] = "application/json"
+        data = body
+    request = urllib.request.Request(
+        QUANT_UPSTREAM + target,
+        data=data,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            return response.getcode(), response.read(200000)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(200000)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 70
@@ -1145,6 +1187,42 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(packed)
+
+    def _send_plain(self, code: int, raw: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_quant_body(self) -> bytes:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length < 0 or length > QUANT_MAX_BODY:
+            raise ValueError("内容太长")
+        if length == 0:
+            return b""
+        return self.rfile.read(length)
+
+    def _quant(self, method: str) -> None:
+        path, _, query = self.path.partition("?")
+        target = _quant_inner(path, query)
+        if target is None:
+            self._send(404, {"ok": False, "error": "没有这个接口"})
+            return
+        try:
+            body = self._read_quant_body() if method == "POST" else b""
+        except ValueError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
+            return
+        try:
+            code, raw = _quant_forward(method, target, body)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            self._send(502, {"ok": False, "error": "交易服务器没连上"})
+            return
+        if not raw:
+            raw = json.dumps({"ok": False, "error": "交易服务器没连上"}, ensure_ascii=False).encode("utf-8")
+        self._send_plain(code, raw)
 
     def _send_book(self, tick: bool) -> None:
         want = _request_as_of(self)
@@ -1194,6 +1272,12 @@ class Handler(BaseHTTPRequestHandler):
 class PublicHandler(Handler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if path.startswith(QUANT_PREFIX + "/"):
+            if not _token_ok(_bearer(self)):
+                self._send(401, {"ok": False, "error": "请重新登录"})
+                return
+            self._quant("GET")
+            return
         allowed = (
             "/api/health", "/health",
             "/api/book", "/book", "/api/tick", "/tick", "/api/contracts", "/contracts",
@@ -1225,6 +1309,16 @@ class PublicHandler(Handler):
             self._send_book(tick=True)
             return
         self._send_book(tick=False)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if not path.startswith(QUANT_PREFIX + "/"):
+            self._send(404, {"ok": False, "error": "没有这个接口"})
+            return
+        if not _token_ok(_bearer(self)):
+            self._send(401, {"ok": False, "error": "请重新登录"})
+            return
+        self._quant("POST")
 
 
 class AcmeHandler(BaseHTTPRequestHandler):

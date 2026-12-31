@@ -1,7 +1,8 @@
 /* Shared login, HTTPS, formatting, tables, and charts for the phone desk. */
 (function (root) {
   const AUTH_URL = "https://8.154.33.143/api/auth/login";
-  const QUANT_API = "https://8.154.33.143/api/desk/quant";
+  const QUANT_SESSION = "https://8.154.33.143/api/desk/quant";
+  const QUANT_API = "https://47.102.251.152/api/quant";
   const BOOK_API = "https://47.102.251.152/api/tick";
   const HEALTH_API = "https://47.102.251.152/api/health";
   const CONTRACT_API = "https://47.102.251.152/api/contracts";
@@ -144,7 +145,7 @@
       return { ok: false, error: "投研系统未授权该账户" };
     }
     if (!tradingAllowed(user)) return { ok: false, error: "该账户没有交易权限" };
-    const sessionRes = await request("POST", QUANT_API + "/session", {
+    const sessionRes = await request("POST", QUANT_SESSION + "/session", {
       "Content-Type": "application/json",
       Accept: "application/json",
     }, JSON.stringify({ identifier: identifier, password: password }));
